@@ -62,11 +62,11 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 蓝牙 | 🟡 | 经典耳机/鼠标已验证；BLE VSC 0xFCE9 701 修复已合入 26C62 候选构建，待真机验证（#40） |
 | 隔空投送 | 🟡 | 参考构建可用；26C62 用户实测失败（AWDL/BLE，#33/#40），修复已暂存待真机验证 |
 | 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
-| 电池 | 🟡 | 电量、循环、健康度、最大容量和 PowerLog 记录正常；2026-12-21 已部署新 KC 包含带符号电流/EMA 回退，AC 满电字段（`Amperage=0`、`TimeRemaining=0`）已在新 KC 实测，拔电/充电验证待完成（#43）；低电量模式 CPU/GPU 上限已在新 KC 直接验证 |
-| OV02C10 前置摄像头 | 🟡 | 可选驱动和 CMIO 扩展；`X1E Camera.app` 直连录像与隐私开关已验证。维护启动（`macos-cmio`，`lp-sip0=2051`）已安装扩展为 `[activated waiting for user]`；需用户在系统设置启用 X1E Camera（`PENDING_USER`）后再验证 Photo Booth/FaceTime/腾讯会议 CMIO |
+| 电池 | 🟡 | 电量、循环、健康度、最大容量和 PowerLog 记录正常；2026-12-21 部署的新 KC 包含带符号电流/EMA 回退；新 KC 拔电平均 −3.07 A、剩余时间 137–195 分钟有效，充电 +1.81…+2.00 A（+16.74 W）、容量与充满时间上升，低电量 CPU/GPU 上限已验证；满电 `TimeRemaining=0`/`FullyCharged=Yes`（远程 #43 仍开放） |
+| OV02C10 前置摄像头 | 🟡 | 可选驱动和 CMIO 扩展；`X1E Camera.app` 直连录像与隐私开关已验证。`X1E Camera` 扩展已是 `[activated enabled]`；`X1E FaceTime HD Camera` 已枚举，CMIO 抓帧与 Photo Booth 预览干净；腾讯会议可选到并显示该相机，但预览出现不规则白色块渲染缺陷（未解决，不宣称修复） |
 | [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
 | 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测，不宣称硬件 4K HEVC 已修复 |
-| 外接显示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三口已实测；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 几何/取帧、1080p 宽高比适配回退与光标映射已进入已部署 26C62 KC；2026-12-21 部署会话中 SAC DM72u 未连接，4K 镜像/扩展/光标物理验证仍待完成（#36/#39） |
+| 外接显示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三口已实测；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 几何/取帧、宽高比适配回退与光标映射已进入已部署 26C62 KC；SAC DM72u 4K 镜像画面、`X1EExternalFetch=Yes`/外接 flips 增长/fallback 0、双独立屏扩展、镜像↔扩展切换、点击测试与热插拔恢复均已物理验证（远程 #36/#39 仍开放） |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
 | 雷电 / USB4 隧道 | 🔧 | 实验性独立构建（尚未合入日用 KC）：三口 Host Router 冷启与系统信息枚举、CL0 稳定建链、与 MacBook Pro 双向 XDomain 发现及 ThunderboltIP 雷电网桥 `en5`（双向 `ping` 0% 丢包，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 隧道与热插拔开发中 |
 | 睡眠与唤醒 | ⏳ | 待验证 |
@@ -75,6 +75,8 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 ✅ 已在实机验证 · 🟡 有条件验证或修复已暂存待真机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED，32 GB）上验证过，其他骁龙 X 机型尚未确认兼容。
 
 **26C62 实测说明（2026-12-21）：** 干净集成分支通过 18 项 host tests 并构建出集成 26C62 KC/ADT。**新 KC/ADT 与 CMIO 维护 TOML 已于 2026-12-21 UTC 经用户批准的 Ubuntu Live 会话部署并启动**（全量 ESP 备份、读回哈希、`BootOrder`/`BootNext` 未改、3 次正常重启）。低电量模式 CPU/GPU 上限、AC 满电电池字段与新 KC 配对的 NativeMetal bundle `0a65110c…`（`gl_mipmap_test`，旧备份 `c4b488cb…`）已直接验证，但不宣称 Weather 的 VFX/Swift 崩溃或观察到的 Photos `CAMetalLayer setPixelFormat` 崩溃已修。#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`；#31/#32/#33 上游修复后仍有 ALS `ambient_light:0`、早期时钟 Dec 2、AWDL/IPv4 残余；#42 离线修复已测但 live Preboot 未改；CMIO 扩展已安装为 `[activated waiting for user]`（待用户点击）；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 继续保持 opt-in/仅 26C60。SAC DM72u 4K 外接、拔电/充电、CMIO 启用及其它物理验收仍为 **PENDING_USER**；证据位于 `local-recovery/26c62/next-goal/` 与 [install.md](docs/zh-CN/install.md#9-免重装更新与版本升级)。
+
+**晚间真机验证更新（2026-12-21 UTC，同一已部署 KC/TOML）：** SAC DM72u 4K 镜像画面正常；外接 head 报告 `X1EExternalFetch=Yes`、flips/swaps 单调增长（6117→31435）、fallback 0/skips 0、cursor 561→26246，10–15 分钟 WindowServer 光标/type-11 错误为 0。Quartz 扩展模式得到两个独立显示器（DM72u 3840×2160@60 + Color LCD 2944×1840@90）；两轮镜像↔扩展切换与双屏点击测试通过（`ALL_DISPLAYS_CLICKED windows=2 distinct=2`），恢复镜像并完成热插拔恢复。电池放电平均 −3072 mA（raw 容量 −62 mAh、剩余 137–195 分钟）；充电平均 +1910 mA（+16.739 W、容量 8252→8264、充满时间 18→19 分钟）；扩展坞+充电下低电量上限（`2515200 kHz`/`gpuMaxOpp=2`）再次验证并恢复。CMIO 扩展经维护启动 `lp-sip0=2051` + 系统设置开关变为 `[activated enabled]`，默认 `2050` 重启保持；`X1E FaceTime HD Camera` 已枚举，TCC 授权后的 CMIO 应用抓到干净 1920×1080 帧（`phase7c-cmio-gui.png`），Photo Booth 预览干净。腾讯会议 3.50.0 在 TCC 允许后可选用并显示相机，但预览闪烁不规则白色块（`phase7c-tencent-stripes-screenshot.png`）——仅腾讯渲染/GPU 路径出现，**未修复**。新 KC+bundle 的 `gl_mipmap_test` 返回 `GL_MIPMAP_OK`；ALS/FastRPC 仍 `ambient_light:0`/`reports=0`/缺 `oemconfig.so`；#41 仍 `dec=4 decOk=0`；Photos（13，`CAMetalLayer setPixelFormat`）、Weather（7，VFX/Swift）与 cryptexd（33，live Preboot 未改）仍未解决。仍延后：3 次正常关机/`shutdown_stall`、AirPods/AirDrop/AWDL/IPv4 物理、live Preboot 修复（需单独批准）、USB/dock 除显示热插拔、远程 GitHub 更新。证据：`local-recovery/26c62/next-goal/phase7c-physical-results.md`。
 
 ## 快速开始
 

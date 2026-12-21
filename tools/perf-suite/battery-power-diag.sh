@@ -76,7 +76,7 @@ fi
 redact() {
     sed -E \
         -e 's/"(Serial|SerialString|USBSerialNumber)" ?= ?"[^"]*"/"\1"="<redacted>"/g' \
-        -e 's/"(Serial|SerialString)"="[^"]*"/"\1"="<redacted>"/g' \
+        -e 's/"Serial"="[^"]*"/"Serial"="<redacted>"/g' \
         -e 's/ser=[^ ]+/ser=<redacted>/g' \
         -e 's/\b(UUID|uuid|SSID|BSSID|IPv4Address|MACAddress)=[^ ,;]+/\1=<redacted>/g'
 }
@@ -169,11 +169,16 @@ if [ "$SAMPLES" -gt 0 ]; then
     awk -F, '
         NR == 1 { next }
         $9 ~ /^-?[0-9]+$/ && $8 ~ /^[0-9]+$/ && $8 > 0 {
+            # ioreg prints AppleSmartBattery Amperage as unsigned 64-bit
+            # twos-complement; convert high-bit values to negative mA.
+            ma = $9 + 0
+            if (ma >= 9223372036854775808.0)
+                ma -= 18446744073709551616.0
             n++
-            sum_ma += $9
-            sum_w += ($9 * $8) / 1000.0
-            if (n == 1 || $9 < min_ma) min_ma = $9
-            if (n == 1 || $9 > max_ma) max_ma = $9
+            sum_ma += ma
+            sum_w += (ma * $8) / 1000000.0
+            if (n == 1 || ma < min_ma) min_ma = ma
+            if (n == 1 || ma > max_ma) max_ma = ma
         }
         $7 ~ /^[0-9]+$/ && raw_n != 0 && raw_first_set {
             raw_last = $7

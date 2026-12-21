@@ -59,10 +59,10 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 
 ## 26C62 狀態快照（2026-12-21）
 
-- 乾淨整合分支通過 18 項 host tests；整合 26C62 KC `1955b26e…`/ADT `0158707a…` 與 CMIO 維護 TOML `e124835c…` **已於 2026-12-21 UTC 經一次核准 Ubuntu Live 會話部署並啟動**（全量 ESP 備份拉回/校驗、讀回雜湊、`BootOrder`/`BootNext` 未改、3 次正常重開機）。剩餘實體驗證仍為 **PENDING_USER**。
-- 外接 4K 幾何/取幀/游標修正與電池帶符號電流/EMA 剩餘時間回退已納入已部署 KC；低電量模式 CPU/GPU 上限與 AC 滿電電池欄位已在新 KC 直接驗證；SAC DM72u 4K 與拔電/充電測試仍為 **PENDING_USER**。
+- 乾淨整合分支通過 18 項 host tests；整合 26C62 KC `1955b26e…`/ADT `0158707a…` 與 CMIO 維護 TOML `e124835c…` **已於 2026-12-21 UTC 經一次核准 Ubuntu Live 會話部署並啟動**（全量 ESP 備份拉回/校驗、讀回雜湊、`BootOrder`/`BootNext` 未改、多次正常重開機）。仍延後：3 次正常關機、AirPods/AirDrop/AWDL/IPv4、live Preboot 修復（需單獨核准）、USB/dock 其餘實機、遠端 GitHub 更新。
+- 外接 DM72u 4K 實機驗證：鏡像視覺正常、`X1EExternalFetch=Yes`、外接 flips/swaps 持續增長、外接 fallback 0；Quartz 擴展模式得到獨立 DM72u 3840×2160@60 + Color LCD 2944×1840@90，鏡像↔擴展兩輪、雙螢幕點擊測試（`ALL_DISPLAYS_CLICKED windows=2 distinct=2`）與熱插拔恢復通過。電池放電平均 −3072 mA/剩餘時間有效，充電 +1910 mA（+16.739 W）/容量與充滿時間上升，擴充基座+充電下低電量上限再次驗證；完整證據 `phase7c-physical-results.md`。
 - 重建的 NativeMetal bundle（`0a65110c…`，舊備份 `c4b488cb…`）已與新 KC 配對並通過 `gl_mipmap_test`；**不宣稱** Weather 的 VFX/Swift 崩潰或觀察到的 Photos `CAMetalLayer setPixelFormat` 崩潰已修。#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測。
-- 上游 #31–#33 修正已納入，但實機探針仍有 ALS `ambient_light:0`/`reports=0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；新 ADT/KC 已出現 `IORTC`/platform-name；#42 `repair-preboot` 僅在離線根目錄驗證，未寫 live Preboot；CMIO 維護啟用已安裝延伸功能為 `[activated waiting for user]`，使用者啟用/驗證為 **PENDING_USER**；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 預設關閉且 U1 僅 26C60（`X1E_USB4=0`，顯式 `x1e-usb4=7`）。
+- 上游 #31–#33 修正已納入，但實機探針仍有 ALS `ambient_light:0`/`reports=0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；新 ADT/KC 已出現 `IORTC`/platform-name；#42 `repair-preboot` 僅在離線根目錄驗證，未寫 live Preboot；CMIO 維護啟動 `lp-sip0=2051` + 使用者系統設定開關已使延伸功能 `[activated enabled]`（預設 `2050` 重開機保持）；X1E FaceTime HD Camera 已列舉、CMIO 抓幀與 Photo Booth 乾淨，但騰訊會議預覽白塊僅出現在騰訊渲染/GPU 路徑，未解決；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 預設關閉且 U1 僅 26C60（`X1E_USB4=0`，顯式 `x1e-usb4=7`）。
 - 安全邊界：ESP 部署僅於明確核准、全量備份與還原保障下執行；後續 live Preboot/韌體/BootOrder 寫入仍需明確核准；更新/信任工具已做 dry-run/SHA-256/還原測試；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
 
 ## 安全設計
