@@ -147,6 +147,31 @@ command = "python3 -m unittest discover -s tests -p 'test_update.py' -v"
 timeout = 120
 
 [[test]]
+id = "update-incremental"
+description = "PR #55 ESP/userland lossless incremental updater and rollback"
+paths = [
+  "tools/update/incremental.py",
+  "tools/update/cli.py",
+  "tools/x1e-update.py",
+  "tools/check-bootargs-len.py",
+  "tests/test_incremental_update.py",
+]
+command = "python3 tests/test_incremental_update.py"
+timeout = 180
+
+[[test]]
+id = "cdsp-proxy"
+description = "PR #47 CDSP proxy release retains shared MXC vote for VPU33 (#41)"
+paths = [
+  "tools/stage1-kc/native-cdsp/X1ECdspPas.h",
+  "tools/stage1-kc/native-cdsp/test_cdsp_proxy.py",
+  "tools/stage1-kc/native-display/QcomRpmh.c",
+  "tools/stage1-kc/native-display/QcomRpmh.h",
+]
+command = "python3 tools/stage1-kc/native-cdsp/test_cdsp_proxy.py"
+timeout = 120
+
+[[test]]
 id = "triage"
 description = "Read-only log/evidence triage and redaction (YGAP-13)"
 paths = [

@@ -13,6 +13,10 @@ file's header or in the upstream project, for example:
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
   and applies them
+- tools/update/incremental.py and tests/test_incremental_update.py: integrated from
+  sqlsec/Snapdragon-Hackintosh PR #55 (MIT, author matyle); the PR's single-file
+  tools/update.py is not vendored — it lives in the tools/update package and the
+  single tools/x1e-update.py CLI
 
 No Apple, Qualcomm or Lenovo binaries are included or licensed here.
 

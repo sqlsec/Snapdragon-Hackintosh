@@ -401,6 +401,19 @@ sudo tools/deploy-esp.sh
 
 宿主 CLI `python3 tools/x1e-update.py` 實作 YGAP-01/02/03。它只操作目錄樹，逐檔驗證 SHA-256，支援 `--dry-run`，並刻意拒絕對真實區塊裝置替換 System/Preboot。可在 macOS 或 Ubuntu Live 執行；若 macOS 無法寫入 FAT ESP 子目錄，請從 Ubuntu Live 對已掛載 ESP 執行。
 
+**增量 ESP 與使用者態更新（PR #55，統一 CLI）。** PR #55 的無損更新器已併入同一個 CLI 的 `esp`、`macos`、`rollback` 子命令；不另設 `tools/update.py`，也不保留重複實作。所有子命令預設唯讀預覽，只有 `--execute` 才寫入。`esp` 驗證 PE32+、MH_FILESET KC、ADT/GpuAddon 一致性、trustcache 模組與 1,023 位元組 boot-args 上限，跳過 SHA-256 未變檔案，備份被替換檔案，把上一套一致核心輪換到 `Payloads.prev/`，保留 `[boot]` 設定並加入 `macos-prev` 回退項。`macos` 可在本機（`--root`）或透過 SSH（`--target`）更新已建構的使用者態元件，帶時間戳備份與可選 ad-hoc 簽名。`rollback` 還原 ESP 的 `.prev`/備份快照或使用者態備份快照。不會觸碰 APFS Data 或 `BootOrder`。
+
+```bash
+sudo python3 tools/x1e-update.py esp                 # 唯讀預覽
+sudo python3 tools/x1e-update.py esp --execute
+python3 tools/x1e-update.py macos --target user@<Yoga IP>
+python3 tools/x1e-update.py macos --target user@<Yoga IP> --execute
+sudo python3 tools/x1e-update.py rollback esp --execute
+python3 tools/x1e-update.py rollback macos --target user@<Yoga IP> --execute
+```
+
+宿主測試：`tests/test_incremental_update.py` 覆蓋 PR #55 的驗證器與可移植佈局；既有 `tests/test_update.py` 覆蓋 15 項本機 manifest/image/upgrade/trust/Preboot 測試。本機 Yoga 的真實 ESP 執行仍為 `PENDING_USER`。
+
 **更新前後版本核對：**
 
 ```bash

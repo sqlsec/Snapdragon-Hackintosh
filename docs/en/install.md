@@ -424,6 +424,19 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 
 The host CLI `python3 tools/x1e-update.py` implements YGAP-01/02/03. It operates on directory trees, verifies SHA-256 on every file, supports `--dry-run`, and intentionally refuses real block devices for System/Preboot replacement. Run it from macOS or Ubuntu Live; if macOS cannot write the FAT ESP subtree, run it from Ubuntu Live against the mounted ESP.
 
+**Incremental ESP and userland updates (PR #55, unified CLI).** The PR #55 lossless updater is integrated into this same CLI as `esp`, `macos` and `rollback`; there is no separate `tools/update.py` and no duplicate implementation. Every subcommand defaults to a read-only plan and writes only with `--execute`. `esp` validates PE32+, MH_FILESET KC, ADT/GpuAddon coherence, trustcache modules and the 1,023-byte boot-args limit, skips SHA-256-identical files, backs up replaced files, rotates the previous coherent kernel set to `Payloads.prev/`, preserves `[boot]` settings and adds a `macos-prev` fallback entry. `macos` updates built userland components locally (`--root`) or over SSH (`--target`), with timestamped backups and optional ad-hoc signing. `rollback` restores ESP `.prev`/backup snapshots or userland backup snapshots. APFS Data and `BootOrder` are never touched.
+
+```bash
+sudo python3 tools/x1e-update.py esp                 # read-only preview
+sudo python3 tools/x1e-update.py esp --execute
+python3 tools/x1e-update.py macos --target user@<Yoga IP>
+python3 tools/x1e-update.py macos --target user@<Yoga IP> --execute
+sudo python3 tools/x1e-update.py rollback esp --execute
+python3 tools/x1e-update.py rollback macos --target user@<Yoga IP> --execute
+```
+
+Host tests: `tests/test_incremental_update.py` covers the PR #55 validators/portable layout; the existing `tests/test_update.py` covers the 15 local manifest/image/upgrade/trust/Preboot tests. Live ESP execution on this Yoga remains `PENDING_USER`.
+
 **Version check before and after any update.**
 
 ```bash
