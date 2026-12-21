@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+# Prebuilt/derived artifact policy. Paths are build outputs or staging dirs and
+# are intentionally git-ignored. Audit with: python3 tools/update/pins_audit.py
+schema = 1
+
+[[artifacts]]
+id = "kernelcache"
+path = "build/**/kc-x1e.macho"
+tracked = false
+redistributable = false
+license = "Contains Apple kernel-derived material and local build identity"
+reason = "Local boot artifact only; never commit or upload."
+verify = "tools/stage1-kc/verify_stage1_kc.py"
+
+[[artifacts]]
+id = "adt"
+path = "build/**/kc-x1e.macho.adt"
+tracked = false
+redistributable = false
+license = "Local machine identity and Apple-derived properties"
+reason = "Machine-specific boot artifacts; contains serial/identity data after generation."
+verify = "tools/stage1-kc/verify_stage1_kc.py"
+
+[[artifacts]]
+id = "gpuaddon"
+path = "build/**/kc-x1e.macho.gpuaddon"
+tracked = false
+redistributable = false
+license = "Vendor/Apple-adjacent firmware and board data"
+reason = "Never redistribute bundled firmware or board files."
+
+[[artifacts]]
+id = "trustcache"
+path = "build/**/kc-x1e.macho.trustcache"
+tracked = false
+redistributable = false
+license = "Apple static trust cache modules + local custom CDHashes"
+reason = "Apple data plus local signatures; keep in build/ and share only through an approved local staging path."
+
+[[artifacts]]
+id = "native-metal-bundle"
+path = "build/stage4-native-metal/NativeAdrenoMetalV2.bundle"
+tracked = false
+redistributable = true
+license = "MIT (NativeMetal/Mesa) + BSD-2-Clause-Patent patches"
+reason = "Source-built, no Apple/Qualcomm firmware; ad-hoc signed locally. Keep source/patch provenance with any binary hand-off."
+verify = "codesign --verify --strict <bundle>"
+
+[[artifacts]]
+id = "host-tools-and-kexts"
+path = "build/stage1-kc/**, build/stage5-bt/**, build/stage5-camera/**, build/stage5-audio/**, build/stage1-display/**"
+tracked = false
+redistributable = true
+license = "Project MIT / BSD-2-Clause-Patent (per-file SPDX; GPL components excluded)"
+reason = "Locally built helpers from this repository; verify licenses of any third-party source before sharing."
+
+[[artifacts]]
+id = "project-image"
+path = "local-recovery/**/goal-staging/**/project-image.*"
+tracked = false
+redistributable = false
+license = "Mixed project components; manifest lists each source"
+reason = "Treat as local release candidate until its manifest and licenses are reviewed for the intended audience."
+
+[[artifacts]]
+id = "evidence-and-private-config"
+path = "local-recovery/**, config/machine.env"
+tracked = false
+redistributable = false
+license = "Private/device evidence and personal configuration"
+reason = "Never commit or publish serials, UUIDs, keys, Wi-Fi names, logs or diagnostics without sanitizing."

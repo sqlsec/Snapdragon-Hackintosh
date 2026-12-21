@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>macOS 27 booting straight from UEFI on a Snapdragon X Elite laptop</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
+  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C62)
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**,
 Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
 ```
 
-The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. See [Hardware results from December 19](docs/en/benchmarks.md#dec19) ([December 18](docs/en/benchmarks.md#dec18), [December 16](docs/en/benchmarks.md#dec16)).
+The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C62` profile uses matching 27.3 drivers. `26C62-control` uses the 27.2 drivers for comparison. See [Hardware results from December 19](docs/en/benchmarks.md#dec19) ([December 18](docs/en/benchmarks.md#dec18), [December 16](docs/en/benchmarks.md#dec16)).
 
 ## Benchmarks (Geekbench 7 best results, same Yoga Slim 7x 32 GB)
 
@@ -54,25 +54,29 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | --- | :---: | --- |
 | Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
 | Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute, optional [Photos XR / Color LCD compatibility](tools/stage4-native-metal/photos/README.en.md) (`X1E_PHOTOS_XR=1`, off by default; All Photos / Months / Years thumbnails fixed) |
-| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, [On-demand Dynamic Island](docs/en/install.md#dynamic-island) (optional), [lower menu bar with the island](docs/en/install.md#compact-menubar) (optional) |
+| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, True Tone, auto-brightness HID; on 26C62 the SNS/ALS stream is disabled until the #31 + ALS probe test (see update notes below) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
 | USB (xHCI) | ✅ | USB 2/3 peripherals |
 | Wi-Fi (WCN7850) | ✅ | WPA2 / WPA3, menu-bar network picker, auto-join at boot |
-| Bluetooth | ✅ | Headphones, mice and other peripherals |
-| AirDrop | ✅ | Fast two-way transfers with Macs |
+| Bluetooth | 🟡 | Classic headphones/mice verified; BLE VSC 0xFCE9 701 fix is staged in the 26C62 build and awaits device verification (#40) |
+| AirDrop | 🟡 | Works on the reference build; failed in the 26C62 user test (AWDL/BLE, #33/#40). Fixes are staged and awaiting device verification |
 | Speakers / microphone | ✅ | Four speakers, built-in mic recording |
-| Battery | ✅ | Charge, cycles, health, maximum capacity and PowerLog records. The 80% charge limit returned after a cold boot |
-| OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
+| Battery | 🟡 | Charge, cycles, health, maximum capacity and PowerLog records work. Integrated KC deployed 2026-12-21 includes signed-rate/EMA fallback; new-KC discharge averaged −3.07 A with valid 137–195 min remaining time, charging measured +1.81…+2.00 A (+16.74 W) with rising capacity/time-to-full, and low-power CPU/GPU caps verified; full AC shows `TimeRemaining=0`/`FullyCharged=Yes` (remote #43 still open) |
+| OV02C10 front camera | 🟡 | Optional driver and CMIO extension; `X1E Camera.app` direct recording and privacy shutter verified. `X1E Camera` extension is `[activated enabled]`; `X1E FaceTime HD Camera` is enumerated, CMIO frame capture and Photo Booth preview are clean; TencentMeeting selects/displays it but shows an irregular white-block rendering defect (unresolved, not claimed fixed) |
 | [Hexagon NPU](docs/en/npu.md) | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
-| 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
-| External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
+| 4K video hardware acceleration | 🟡 | Hardware H.264/HEVC encode and common decode sessions work; 4K HEVC paravirtual decode still fails (`decOpen failed`, #41). The `x1e-vtpv-dec-disabled` software-fallback switch toggle is verified; no hardware 4K HEVC fix is claimed |
+| External display (USB-C DP) | 🟡 | CYS 2560×1600@144 verified on all 3 ports. Generic EDID modes (SAC DM72u 3840×2160), external-head geometry/fetch, aspect-fit fallback and cursor mapping are in the deployed 26C62 KC; SAC DM72u 4K mirror visual, `X1EExternalFetch=Yes`/growing external flips/fallback 0, two-display extend mode, mirror↔extend cycles, click test and hotplug restore were verified physically (#36/#39 remain open remotely) |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
 | Thunderbolt / USB4 tunneling | 🔧 | Experimental standalone build (not yet in the daily KC): 3-port Host Router cold boot & System Information enumeration, stable CL0 link, bidirectional XDomain discovery with a MacBook Pro, and ThunderboltIP `en5` bridge (ping 0% loss, Yoga→Mac **3.189 Gbps**); RX 4096 B TSO reassembly, x2 20G, PCIe/USB3/DP tunneling & hot-plug in progress |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+✅ verified on real hardware · 🟡 verified with caveats or fix staged pending device verification · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+
+**26C62 measurement note (2026-12-21):** the clean integration branch passes 18 host tests and builds an integrated 26C62 KC/ADT. **The new KC/ADT and CMIO maintenance TOML were deployed and booted 2026-12-21 UTC via an approved Ubuntu Live session** (full ESP backups, readback hashes, unchanged `BootOrder`/`BootNext`, 3 normal reboots). Low-power CPU/GPU caps, AC-full battery fields and the rebuilt NativeMetal bundle `0a65110c…` paired with the new KC (`gl_mipmap_test`; backup `c4b488cb…`) were verified directly, but Weather's VFX/Swift crash and the observed Photos `CAMetalLayer setPixelFormat` crash are not fixed. #41 4K HEVC decode remains `decOk=0` / VT-DS `-12903`; #31/#32/#33 fixes still show ALS `ambient_light:0`, early clock Dec 2 and AWDL/IPv4 residuals; #42 offline repair is tested but live Preboot is untouched; CMIO extension is installed `[activated waiting for user]` (user toggle pending); PR #29 sleep remains disabled (`x1e_sleep_enable=0`); USB4 stays opt-in/26C60-only. External SAC DM72u 4K, battery unplug/charge, CMIO enable and other physical validation remain **PENDING_USER**; evidence is under `local-recovery/26c62/next-goal/` and [install.md](docs/en/install.md#9-updating-without-reinstalling).
+
+**Evening physical validation (2026-12-21 UTC, same deployed KC/TOML):** SAC DM72u 4K mirror looked normal; external head reported `X1EExternalFetch=Yes`, monotonic flips/swaps (6117→31435), fallback 0/skips 0, cursor updates 561→26246, and no WindowServer cursor/type-11 errors in 10–15 min. Quartz extend mode produced two independent displays (DM72u 3840×2160@60 + Color LCD 2944×1840@90); two extend↔mirror cycles and a two-display click test passed (`ALL_DISPLAYS_CLICKED windows=2 distinct=2`), then mirror was restored and cable hotplug returned online. Battery discharge averaged −3072 mA (raw capacity −62 mAh, remaining 137–195 min); charging averaged +1910 mA (+16.739 W, capacity 8252→8264, time-to-full 18→19 min); low-power caps (`2515200 kHz`/`gpuMaxOpp=2`) were re-verified on dock+charging and restored. CMIO extension is `[activated enabled]` after maintenance boot `lp-sip0=2051` + Settings toggle and persists on default `2050`; X1E FaceTime HD Camera is enumerated, a TCC-allowed CMIO app captured a clean 1920×1080 frame (`phase7c-cmio-gui.png`), and Photo Booth preview is clean. TencentMeeting 3.50.0 sees/uses the camera after TCC allow but its preview flashes irregular white blocks (`phase7c-tencent-stripes-screenshot.png`) — isolated to Tencent's rendering/GPU path, **not fixed**. `gl_mipmap_test` returns `GL_MIPMAP_OK` on the new KC+bundle; ALS/FastRPC still show `ambient_light:0`/`reports=0`/missing `oemconfig.so`; #41 remains `dec=4 decOk=0`; Photos (13, `CAMetalLayer setPixelFormat`), Weather (7, VFX/Swift) and cryptexd (33, live Preboot untouched) remain unresolved. Still deferred: 3 power-off shutdowns/`shutdown_stall`, AirPods/AirDrop/AWDL/IPv4 physical checks, live Preboot repair (separate approval), USB/dock beyond display hotplug, and remote GitHub updates. Evidence: `local-recovery/26c62/next-goal/phase7c-physical-results.md`.
 
 ## Quick start
 

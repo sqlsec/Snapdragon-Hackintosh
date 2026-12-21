@@ -97,9 +97,17 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     if (!display->fPanel) return kIOReturnBadArgument;
     if (!link) {
         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
         display->setExternalVsync(false);
         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
         display->fDpuPll = false;
+        display->fExternalWidth = display->fExternalHeight = 0u;
+        display->fDpuScaledW = display->fDpuScaledH = 0u;
+        display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
+        display->fExternalMfg[0] = '\0';
+        display->fExternalProduct = 0u;
+        display->fExternalName[0] = '\0';
+        display->setProperty("X1EExternalGeometry", "detached");
         display->hotPlug_notify(0);
         display->setProperty("X1EExternalOnline", false);
         display->setProperty("X1EExternalFetch", false);
@@ -107,9 +115,31 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     }
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
-    if (!total || mode.hdisplay != 2560u || mode.vdisplay != 1600u ||
-        !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
+    if (!total || !x1e_typec_dp::externalHeadModeSupported(mode) ||
+        !(link->activeOptions & (x1e_typec_dp::kMirOptDualFetch | x1e_typec_dp::kMirOptScale)))
+        return kIOReturnBadArgument;
+    __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
+    display->fExternalWidth = display->fExternalHeight = 0u;
+    display->fDpuScaledW = display->fDpuScaledH = 0u;
+    display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
+    display->fExternalMfg[0] = '\0';
+    display->fExternalProduct = 0u;
+    display->fExternalName[0] = '\0';
+    display->setProperty("X1EExternalGeometry", "pending");
     display->fDpuIntfOff = link->hardware().intfBase();
+    display->fPanelWidth = display->fRenderWidth = mode.hdisplay;
+    display->fPanelHeight = display->fRenderHeight = mode.vdisplay;
+    display->fVideo.v_width = mode.hdisplay;
+    display->fVideo.v_height = mode.vdisplay;
+    if (link->edidSum.valid) {
+        if (link->edidSum.mfg[0]) {
+            snprintf(display->fExternalMfg, sizeof(display->fExternalMfg), "%s", link->edidSum.mfg);
+        }
+        display->fExternalProduct = link->edidSum.product;
+        if (link->edidSum.monitorName[0]) {
+            snprintf(display->fExternalName, sizeof(display->fExternalName), "%s", link->edidSum.monitorName);
+        }
+    }
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
     display->setExternalTiming(mode);
@@ -256,17 +286,33 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
 {
     using namespace x1e_typec_dp;
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
+    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) ||
+        !fPanel->fDpuSmmuReady || !fDpuMdp)
         return false;
+    const uint32_t outW = static_cast<uint32_t>(fVideo.v_width);
+    const uint32_t outH = static_cast<uint32_t>(fVideo.v_height);
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height)) return false;
+        x1e_display_geometry::Geometry geo{};
+        if (!dpuExternalGeometry(fDpuMdp, options, width, height, outW, outH, &geo)) {
+            setProperty("X1EExternalGeometry", "rejected");
+            return false;
+        }
         fExternalWidth = width;
         fExternalHeight = height;
         dpuExternalCursorLayer(fDpuMdp, options, false);
+        char geoBuf[160];
+        snprintf(geoBuf, sizeof(geoBuf),
+                 "src=%ux%u dst=%ux%u+%u+%u out=%ux%u %s%s%s",
+                 width, height, geo.dst.w, geo.dst.h, geo.dst.x, geo.dst.y, outW, outH,
+                 geo.scaled ? "scaled" : "1:1",
+                 geo.letterbox ? " letterbox" : "",
+                 (options & kMirOptDualFetch) ? " dual" : " single");
+        setProperty("X1EExternalGeometry", geoBuf);
     }
     programVig01LinearLocked(iova, stride, fmt, unpack);
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] = mirrorPipeFlush(options);
+    const uint32_t control = mirrorCtl(options);
+    fDpuMdp[(control + kCtlFlush) / 4u] = mirrorPipeFlush(options);
     __asm__ volatile("dsb sy" ::: "memory");
     __atomic_store_n(&gX1EDp0Mirror, options | kIndependentFetch, __ATOMIC_RELEASE);
     return true;

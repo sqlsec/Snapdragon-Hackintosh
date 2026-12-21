@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: MIT
+# Path -> host test manifest for YOGA 83ED. Run with tools/run-host-tests.py.
+# Platform values: darwin, linux; omit to run on every host.
+schema = 1
+
+[[test]]
+id = "typec-dp"
+description = "DP/EDID/mirror fit + external-head capability (issue #36)"
+paths = [
+  "tools/stage1-kc/native-display/X1EDisplayGeometry.h",
+  "tools/stage1-kc/native-display/X1ETypecDp.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/X1EExternalDisplay.h",
+  "tools/stage1-kc/native-display/test_typec_dp.cpp",
+  "tools/stage1-kc/native-display/x1e-dp0d.c",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_typec_dp.cpp -o {tmp}/test_typec_dp && {tmp}/test_typec_dp"
+timeout = 120
+
+[[test]]
+id = "dp0d"
+description = "x1e-dp0d daemon state machine and attempt sequence"
+paths = [
+  "tools/stage1-kc/native-display/test_dp0d.c",
+  "tools/stage1-kc/native-display/x1e-dp0d.c",
+  "tools/stage1-kc/native-display/X1ETypecDp.h",
+]
+command = "clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_dp0d.c -o {tmp}/test_dp0d && {tmp}/test_dp0d"
+timeout = 60
+
+[[test]]
+id = "touch-native"
+description = "Goodix slot router and touch-native descriptor (issue #39)"
+paths = [
+  "tools/stage1-kc/native-input/touch-native.h",
+  "tools/stage1-kc/native-input/test_touch_native.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-input/test_touch_native.cpp -o {tmp}/test_touch_native && {tmp}/test_touch_native"
+timeout = 60
+
+ [[test]]
+ id = "board-profile"
+ description = "YOGA 83ED 32/16 GiB board profiles and ADT dram-size generation (YGAP-10)"
+ paths = [
+   "boards/yoga-83ed.toml",
+   "tools/stage1-kernel/build_x1e_adt.py",
+   "tools/test_board_profile.py",
+ ]
+ command = "python3 tools/test_board_profile.py"
+ timeout = 60
+
+ [[test]]
+ id = "lowpower-policy"
+ description = "CPU/GPU low-power ceiling policy with TSENS preservation (YGAP-05)"
+ paths = [
+   "tools/stage1-kc/native-display/X1ELowPower.h",
+   "tools/stage1-kc/native-display/test_lowpower_policy.cpp",
+ ]
+ command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_lowpower_policy.cpp -o {tmp}/test_lowpower_policy && {tmp}/test_lowpower_policy"
+ timeout = 60
+
+[[test]]
+id = "lowpowerd-compile"
+description = "Compile macOS Low Power Mode mirror daemon (YGAP-05)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/x1e-lowpowerd.m",
+  "tools/macos/build-lowpowerd-macos.sh",
+  "tools/macos/org.x1e.lowpowerd.plist",
+]
+command = "clang -O2 -fobjc-arc -framework Foundation tools/macos/x1e-lowpowerd.m -o {tmp}/x1e-lowpowerd"
+timeout = 60
+
+ [[test]]
+ id = "sensors-als"
+ description = "QMI_SNS_CLIENT ALS event decoder and fixed-point conversion (YGAP-04)"
+ paths = [
+   "tools/stage1-kc/native-display/X1ESensors.h",
+   "tools/stage1-kc/native-display/QcomQrtr.c",
+   "tools/stage1-kc/native-display/test_sensors_als.cpp",
+ ]
+ command = "clang -std=c11 -O1 -g -c tools/stage1-kc/native-display/QcomQrtr.c -o {tmp}/QcomQrtr.o && clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_sensors_als.cpp {tmp}/QcomQrtr.o -o {tmp}/test_sensors_als && {tmp}/test_sensors_als"
+ timeout = 60
+
+[[test]]
+id = "bt-vsc"
+description = "Apple/Broadcom LE-meta VSC 0xFCE9 replay (issue #40)"
+paths = [
+  "tools/stage1-kc/native-bt/X1EBtH4.c",
+  "tools/stage1-kc/native-bt/X1EBtH4.h",
+  "tools/stage5-bt/test_bt_h4_vsc.c",
+]
+command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-bt tools/stage5-bt/test_bt_h4_vsc.c tools/stage1-kc/native-bt/X1EBtH4.c -o {tmp}/test_bt_h4_vsc && {tmp}/test_bt_h4_vsc"
+timeout = 60
+
+[[test]]
+id = "bt-coex"
+description = "2.4 GHz BLE scan duty-cycle and single-credit coexistence host test (issue #40)"
+paths = [
+  "tools/stage1-kc/native-bt/X1EBtH4.c",
+  "tools/stage1-kc/native-bt/X1EBtH4.h",
+  "tools/stage5-wifi/test_bt_h4_coex.c",
+]
+command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-bt tools/stage5-wifi/test_bt_h4_coex.c tools/stage1-kc/native-bt/X1EBtH4.c -o {tmp}/test_bt_h4_coex && {tmp}/test_bt_h4_coex"
+timeout = 60
+
+[[test]]
+id = "sensor-snapshot"
+description = "FastRPC sensor firmware snapshot bounds and failure paths (issue #31)"
+paths = [
+  "tools/stage1-kc/native-display/X1ESensorSnapshot.h",
+  "tools/stage1-kc/native-display/test_sensor_snapshot.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_sensor_snapshot.cpp -o {tmp}/test_sensor_snapshot && {tmp}/test_sensor_snapshot"
+timeout = 60
+
+[[test]]
+id = "dynamic-island"
+description = "Dynamic Island MenuBarAgent patch/trust-module tests"
+paths = [
+  "tools/macos/dynamic_island.py",
+  "tools/macos/test_dynamic_island.py",
+]
+command = "python3 -m unittest tools/macos/test_dynamic_island.py -v"
+timeout = 60
+
+ [[test]]
+ id = "bootargs-len"
+ description = "UniXNU boot-args fit 1023-byte XNU BOOT_LINE_LENGTH limit (PR #26 / UX-17)"
+ paths = [
+   "config/unixnu.toml",
+   "tools/check-bootargs-len.py",
+   "tools/test_check_bootargs_len.py",
+ ]
+ command = "python3 tools/test_check_bootargs_len.py"
+ timeout = 30
+
+[[test]]
+id = "update-toolkit"
+description = "YGAP-01/02/03/11 update, upgrade, backup and trust toolkit"
+paths = [
+  "tools/update/**",
+  "tools/x1e-update.py",
+  "tests/test_update.py",
+]
+command = "python3 -m unittest discover -s tests -p 'test_update.py' -v"
+timeout = 120
+
+[[test]]
+id = "triage"
+description = "Read-only log/evidence triage and redaction (YGAP-13)"
+paths = [
+  "tools/perf-suite/x1e-triage.py",
+  "tests/test_triage.py",
+]
+command = "python3 -m unittest tests/test_triage.py -v"
+timeout = 60
+
+[[test]]
+id = "pins-audit"
+description = "Pins, license and distribution manifest audit"
+paths = [
+  "pins/**",
+  "tools/update/pins_audit.py",
+]
+command = "python3 tools/update/pins_audit.py --json"
+timeout = 60
+
+[[test]]
+id = "metal-probe-compile"
+description = "Compile the Metal mipmap/archive probe on a macOS host (issue #37/#38)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/probe_mipmap_archive.m",
+]
+command = "clang -fobjc-arc -framework Foundation -framework Metal tools/stage4-native-metal/probes/probe_mipmap_archive.m -o {tmp}/probe_mipmap_archive"
+timeout = 60
+
+[[test]]
+id = "battery-policy"
+description = "Signed battery rate decoding and EMA time-to-empty/full policy (issue #43)"
+paths = [
+  "tools/stage1-kc/native-display/X1EBatteryPolicy.h",
+  "tools/stage1-kc/native-display/X1EBattery.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/test_battery_policy.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tools/stage1-kc/native-display/test_battery_policy.cpp -o {tmp}/test_battery_policy && {tmp}/test_battery_policy"
+timeout = 60
+
+[[test]]
+id = "shell-syntax"
+description = "Syntax-check modified deployment/update shell helpers"
+paths = [
+  "tools/deploy-esp.sh",
+  "tools/stage4-native-metal/prepare-sources-on-mac.sh",
+  "tools/stage4-native-metal/build-bundle-on-mac.sh",
+  "tools/stage4-absentd/build.sh",
+  "tools/stage5-bt/build-bluetool-macos.sh",
+  "tools/macos/build-lowpowerd-macos.sh",
+  "tools/perf-suite/als-diag.sh",
+  "tools/perf-suite/audio-coldstart-diag.sh",
+  "tools/perf-suite/touch-cursor-diag.sh",
+  "tools/perf-suite/video-decode-diag.sh",
+  "tools/perf-suite/battery-power-diag.sh",
+  "tools/perf-suite/display-dp-diag.sh",
+]
+ command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh"
+timeout = 30

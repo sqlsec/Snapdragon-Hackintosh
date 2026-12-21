@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+name: host-tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install host compilers
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Run changed-path host tests
+        run: python3 tools/run-host-tests.py --changed
+      - name: Run complete host test manifest
+        run: python3 tools/run-host-tests.py --all

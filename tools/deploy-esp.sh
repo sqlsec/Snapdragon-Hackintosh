@@ -2,7 +2,7 @@
 # Copy UniXNU + DarwinBoot + the kernel collection onto the ESP from Linux on the Yoga, and arm a one-shot BootNext.
 # It never touches BootOrder, firmware partitions, or files outside <ESP>/EFI/UniXNU/ (which it backs up first).
 #
-#   sudo tools/deploy-esp.sh [--esp /boot] [--no-bootnext] [--kc-profile legacy|26C60|26C60-control]
+#   sudo tools/deploy-esp.sh [--esp /boot] [--no-bootnext] [--kc-profile legacy|26C60|26C60-control|26C62|26C62-control]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EFI_OUT="$ROOT/build/efi"
@@ -14,7 +14,7 @@ while [ $# -gt 0 ]; do
     --kc-profile)
       case "$2" in
         legacy) KC_OUT="$EFI_OUT" ;;
-        26C60|26C60-control) KC_OUT="$ROOT/build/xnu-x1e/$2/efi" ;;
+        26C60|26C60-control|26C62|26C62-control) KC_OUT="$ROOT/build/xnu-x1e/$2/efi" ;;
         *) echo "Unknown KC profile: $2" >&2; exit 2 ;;
       esac
       shift 2 ;;

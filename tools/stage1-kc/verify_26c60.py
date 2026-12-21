@@ -1,4 +1,4 @@
-"""离线核对 26C60 桌面 KC 中实际加载的内核、驱动和配套文件。"""
+"""离线核对 27.3（26C60/26C62）桌面 KC 中实际加载的内核、驱动和配套文件。"""
 import argparse
 import os
 import plistlib

@@ -16,7 +16,7 @@
 - **不取代 Gunyah**：XNU 與 Windows、Linux 一樣執行在 EL1。看門狗、DSP 啟動與部分 SMMU 由 Gunyah 或 TrustZone 處理，驅動程式透過 SCM / PAS 呼叫使用這些服務。
 - **DarwinBoot 記憶體視窗**（[問題 #4](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/4)）：ADT 要求 8 GiB。連續可用區至少有 8.5 GiB 時，優先在高位址依核心偏移對齊，頂端保留 256 MiB 給 DXE。配置失敗便回到原低位址。0035 僅接管視窗下方的合格頁面。83ED 32 GB 歷史實測接管 5,701,120 頁，拒絕 0 頁，`hw.memsize_usable` 為 31,941,722,112 位元組。
 - **ADT**：由 `tools/stage1-kernel/build_x1e_adt.py` 產生，包含 CPU 拓撲、GIC、PSCI、機型身分（Mac17,11），以及從 `config/machine.env` 讀取的序號與卷宗 UUID。
-- 預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。
+- 預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C62` 使用同版 27.3 驅動程式，`26C62-control` 用 27.2 驅動程式作對照。
 
 ## 核心修補（`patches/xnu-x1e/`）
 
@@ -27,7 +27,7 @@
 | CPU 啟動與 SMP | 0001（16 CPU、Aff2 三叢集）、0008、0031（快取幾何）、0032（SSBS） |
 | 主控台與診斷 | 0003、0004、0011–0014、0018、0019（NVMe 日誌環） |
 | 記憶體 | 0005、0027（16K 使用者 VA 對齊）、0035（DRAM 外區域、48 位元分頁表） |
-| macOS 27 相容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60)、0042 (VOLFS)、0043 (no-assert)、0044 (mockfs=24) |
+| macOS 27 相容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60/26C62)、0042 (VOLFS)、0043 (no-assert)、0044 (mockfs=24) |
 | 電源 | 0002、0020（重設追蹤）、0028、0029（開機卡住看門狗）、0038（S2Idle） |
 | 效能 | 0024（UI 關鍵執行緒群組）、0025（熱路徑快取與 idle）、0033、0037 |
 
@@ -54,6 +54,16 @@
 GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。
 
 三埠 USB4 / Thunderbolt 4 驅動原始碼（`tools/stage1-kc/native-usb4/`）與韌體唯讀擷取腳本（`tools/usb4/extract-uc-fw.sh`）已合入儲存庫，預設建置仍維持關閉（`X1E_USB4=0`），顯式設定 `X1E_USB4=1` 並搭配 `x1e-usb4=7` 可啟用三埠 Host Router 冷啟動、40 Gb/s CL0、雙向 XDomain、非阻塞面板與 ThunderboltIP 網路橋接；PCIe/USB3/DP 通道及多埠並發壓測仍在推進中。
+
+專案更新使用確定性 tar 映像 + JSON 清單，宿主 CLI `tools/x1e-update.py` 只對已掛載目標樹規劃/套用，逐檔驗證 SHA-256，保留備份並支援 `.x1e-prev` 還原，同時拒絕 Data 前綴。System/Preboot 跨版本僅支援離線根目錄（Tart VM 或磁碟映像）並做更新前後 Data 指紋比對；macOS 的 `msdos` 寫入 ESP 可能失敗，應從 Ubuntu Live 執行。trust-cache 模組由掃描產生並在部署前驗證；Preboot 的 `com.apple.security.cryptexd` 狀態目錄可離線檢查/修復（#42）。
+
+## 26C62 狀態快照（2026-12-21）
+
+- 乾淨整合分支通過 18 項 host tests；整合 26C62 KC `1955b26e…`/ADT `0158707a…` 與 CMIO 維護 TOML `e124835c…` **已於 2026-12-21 UTC 經一次核准 Ubuntu Live 會話部署並啟動**（全量 ESP 備份拉回/校驗、讀回雜湊、`BootOrder`/`BootNext` 未改、多次正常重開機）。仍延後：3 次正常關機、AirPods/AirDrop/AWDL/IPv4、live Preboot 修復（需單獨核准）、USB/dock 其餘實機、遠端 GitHub 更新。
+- 外接 DM72u 4K 實機驗證：鏡像視覺正常、`X1EExternalFetch=Yes`、外接 flips/swaps 持續增長、外接 fallback 0；Quartz 擴展模式得到獨立 DM72u 3840×2160@60 + Color LCD 2944×1840@90，鏡像↔擴展兩輪、雙螢幕點擊測試（`ALL_DISPLAYS_CLICKED windows=2 distinct=2`）與熱插拔恢復通過。電池放電平均 −3072 mA/剩餘時間有效，充電 +1910 mA（+16.739 W）/容量與充滿時間上升，擴充基座+充電下低電量上限再次驗證；完整證據 `phase7c-physical-results.md`。
+- 重建的 NativeMetal bundle（`0a65110c…`，舊備份 `c4b488cb…`）已與新 KC 配對並通過 `gl_mipmap_test`；**不宣稱** Weather 的 VFX/Swift 崩潰或觀察到的 Photos `CAMetalLayer setPixelFormat` 崩潰已修。#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測。
+- 上游 #31–#33 修正已納入，但實機探針仍有 ALS `ambient_light:0`/`reports=0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；新 ADT/KC 已出現 `IORTC`/platform-name；#42 `repair-preboot` 僅在離線根目錄驗證，未寫 live Preboot；CMIO 維護啟動 `lp-sip0=2051` + 使用者系統設定開關已使延伸功能 `[activated enabled]`（預設 `2050` 重開機保持）；X1E FaceTime HD Camera 已列舉、CMIO 抓幀與 Photo Booth 乾淨，但騰訊會議預覽白塊僅出現在騰訊渲染/GPU 路徑，未解決；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 預設關閉且 U1 僅 26C60（`X1E_USB4=0`，顯式 `x1e-usb4=7`）。
+- 安全邊界：ESP 部署僅於明確核准、全量備份與還原保障下執行；後續 live Preboot/韌體/BootOrder 寫入仍需明確核准；更新/信任工具已做 dry-run/SHA-256/還原測試；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
 
 ## 安全設計
 

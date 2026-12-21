@@ -57,19 +57,37 @@ static bool plugged(int orientation, int policy, int changes)
            readValue(changesKey) == changes;
 }
 
+struct DpAttempt {
+    int rate;
+    int mode;
+};
+
+/* Rate/mode order is deliberate: 144 Hz and 120 Hz are opt-in modes for sinks
+ * that advertise them, while the generic desktop mode (16) is attempted at
+ * HBR2 first, then HBR and RBR. ctrl=16 now chooses the EDID preferred timing
+ * when the TUs fit the trained link (e.g. 3840x2160@60 on HBR2) and otherwise
+ * falls back to 1920x1080@60 for letterboxed mirror output. */
+static const struct DpAttempt kAttempts[] = {
+    {4, 18}, /* HBR2, desktop 144 Hz */
+    {4, 17}, /* HBR2, desktop 120 Hz */
+    {4, 16}, /* HBR2, EDID preferred / fallback */
+    {5, 16}, /* HBR,  EDID preferred / fallback */
+    {6, 16}, /* RBR,  EDID preferred / fallback */
+};
+
 static bool connectDisplay(int orientation, int policy, int changes)
 {
     if (!plugged(orientation, policy, changes) || !control(2)) return false;
     sleep(1);
     usleep(500000);
-    const int rates[] = {4, 4, 4, 5, 4, 5};
-    const int modes[] = {18, 17, 17, 16, 16, 16};
-    for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index < sizeof(rates) / sizeof(rates[0]); ++index) {
+    const size_t first = policy == 3 ? 0u : policy == 2 ? 1u : 2u;
+    for (size_t index = first; index < sizeof(kAttempts) / sizeof(kAttempts[0]); ++index) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
         if (control(3)) {
             usleep(250000);
-            if (plugged(orientation, policy, changes) && control(rates[index]) && plugged(orientation, policy, changes) &&
-                control(modes[index]) && plugged(orientation, policy, changes) && control(13) &&
+            if (plugged(orientation, policy, changes) && control(kAttempts[index].rate) &&
+                plugged(orientation, policy, changes) && control(kAttempts[index].mode) &&
+                plugged(orientation, policy, changes) && control(13) &&
                 plugged(orientation, policy, changes))
                 return true;
             if (!control(14)) break;

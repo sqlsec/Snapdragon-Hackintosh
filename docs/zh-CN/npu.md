@@ -2,7 +2,7 @@
 
 **简体中文** · [繁體中文](../zh-TW/npu.md) · [English](../en/npu.md)
 
-适用范围为 Yoga Slim 7x 83ED、32 GB、macOS 27.3 (26C60)。先建立可回退的 [macOS 环境](install.md)。在备用机上使用受信任的管理员账户。除特别说明，命令从同一提交的仓库根目录运行，遇错即停。
+适用范围为 Yoga Slim 7x 83ED、32 GB、macOS 27.3 (26C60/26C62)。先建立可回退的 [macOS 环境](install.md)。在备用机上使用受信任的管理员账户。除特别说明，命令从同一提交的仓库根目录运行，遇错即停。
 
 ## 实测基线和限制
 
@@ -138,7 +138,7 @@
 
 ## 1. Linux 编译与离线验证
 
-按[安装指南](install.md)第 6.1、7 节使用本分支的 `26C60` 内核与驱动。先备份 ESP 和 GPT，只用一次性 BootNext，保留 Windows 和 Linux 回退项。不要写固件分区。默认 `legacy` 缺少此驱动。以下命令只生成本地文件。需要带 Hexagon 后端的 Clang、LLD、LLVM 工具、C++17、ASan、UBSan 和支持 v73 的 QEMU。
+按[安装指南](install.md)第 6.1、7 节使用本分支的 `26C60`/`26C62` 内核与驱动。先备份 ESP 和 GPT，只用一次性 BootNext，保留 Windows 和 Linux 回退项。不要写固件分区。默认 `legacy` 缺少此驱动。以下命令只生成本地文件。需要带 Hexagon 后端的 Clang、LLD、LLVM 工具、C++17、ASan、UBSan 和支持 v73 的 QEMU。
 
 ```bash
 git rev-parse HEAD
@@ -320,7 +320,7 @@ sudo bash tools/cdsp-npu/runtime.sh restore
 
 ## 已有自动启动任务的升级与回退
 
-仅适用于已经在 Yoga 83ED、26C60 上运行配套 NPU 服务、具备 VPU 驱动的机器。检查 `org.x1e.cdsp-npu` 使用 `x1e-cdsp-npu-boot.sh` 且仅在加载时执行一次，`com.x1e.npud` 使用 `x1e-npud-launch.sh`。保留原启动项和备用内核。此步骤独立于第 3 节的前台流程。
+仅适用于已经在 Yoga 83ED、26C60/26C62 上运行配套 NPU 服务、具备 VPU 驱动的机器。检查 `org.x1e.cdsp-npu` 使用 `x1e-cdsp-npu-boot.sh` 且仅在加载时执行一次，`com.x1e.npud` 使用 `x1e-npud-launch.sh`。保留原启动项和备用内核。此步骤独立于第 3 节的前台流程。
 
 运行 `sudo bash tools/cdsp-npu/manage-boot.sh install`。它把原脚本备份到 `/private/var/db/x1e-cdsp-boot.previous` 并替换两个启动脚本，保留原 plist 和服务启用状态。变更下次启动生效。回退用 `sudo bash tools/cdsp-npu/manage-boot.sh restore`。实机已验证安装、拒绝重复安装、按摘要恢复和再次安装。
 

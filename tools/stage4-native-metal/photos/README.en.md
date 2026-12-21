@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [繁體中文](README.zh-TW.md)
 
-[Issue #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) reports that Photos exits when setting an extended CAMetalLayer format on the built-in display with Color LCD. This option is off by default. The test platform uses the Yoga 83ED, Adreno X1-85 and kernel build 26C60. On systems with a different kernel and user space, check `sysctl -n kern.osversion` first.
+[Issue #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) reports that Photos exits when setting an extended CAMetalLayer format on the built-in display with Color LCD. This option is off by default. `Policy.hpp` currently accepts kernel builds 26C60 and 26C62; the upstream test platform uses the Yoga 83ED, Adreno X1-85 and kernel build 26C60, and 26C62 has also been verified to launch Photos without crashing on a Yoga 83ED. On systems with a different kernel and user space, check `sysctl -n kern.osversion` first.
 
 ## Build and rollback
 
