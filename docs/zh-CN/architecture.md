@@ -59,11 +59,12 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 
 ## 26C62 状态快照（2026-12-21）
 
-- 干净集成分支通过 18 项 host tests；集成 26C62 KC `1955b26e…`/ADT `0158707a…` 与 CMIO 维护 TOML `e124835c…` **已于 2026-12-21 UTC 经一次获准 Ubuntu Live 会话部署并启动**（全量 ESP 备份拉回/校验、读回哈希、`BootOrder`/`BootNext` 未改、多次正常重启）。仍延后：3 次正常关机、AirPods/AirDrop/AWDL/IPv4、live Preboot 修复（需单独批准）、USB/dock 其余物理、远程 GitHub 更新。
+- 干净集成分支通过 30 项 host tests；集成 26C62 KC `1955b26e…`/ADT `0158707a…` 与 CMIO 维护 TOML `e124835c…` **已于 2026-12-21 UTC 经一次获准 Ubuntu Live 会话部署并启动**（全量 ESP 备份拉回/校验、读回哈希、`BootOrder`/`BootNext` 未改、多次正常重启）。仍延后：3 次正常关机、AirPods/AirDrop/AWDL/IPv4、live Preboot 修复（需单独批准）、USB/dock 其余物理、远程 GitHub 更新。
 - 外接 DM72u 4K 物理验证：镜像视觉正常、`X1EExternalFetch=Yes`、外接 flips/swaps 持续增长、外接 fallback 0；Quartz 扩展模式得到独立 DM72u 3840×2160@60 + Color LCD 2944×1840@90，镜像↔扩展两轮、双屏点击测试（`ALL_DISPLAYS_CLICKED windows=2 distinct=2`）与热插拔恢复通过。电池放电平均 −3072 mA/剩余时间有效，充电 +1910 mA（+16.739 W）/容量与充满时间上升，扩展坞+充电下低电量上限再次验证；完整证据 `phase7c-physical-results.md`。
 - 重建的 NativeMetal bundle（`0a65110c…`，旧备份 `c4b488cb…`）已与新 KC 配对并通过 `gl_mipmap_test`；**不宣称** Weather 的 VFX/Swift 崩溃或观察到的 Photos `CAMetalLayer setPixelFormat` 崩溃已修。#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测。
 - 上游 #31–#33 修复已采纳，但真机探针仍有 ALS `ambient_light:0`/`reports=0`、早期时钟 `Dec 2`、AWDL/IPv4 残余；新 ADT/KC 已出现 `IORTC`/platform-name；#42 `repair-preboot` 仅在离线根目录验证，未写 live Preboot；CMIO 维护启动 `lp-sip0=2051` + 用户系统设置开关已使扩展 `[activated enabled]`（默认 `2050` 重启保持）；X1E FaceTime HD Camera 已枚举、CMIO 抓帧与 Photo Booth 干净，但腾讯会议预览白块仅出现在腾讯渲染/GPU 路径，未解决；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 默认关闭且 U1 仅 26C60（`X1E_USB4=0`，显式 `x1e-usb4=7`）。
 - 安全边界：ESP 部署仅在明确批准、全量备份与回滚保障下执行；后续 live Preboot/固件/BootOrder 写入仍需明确批准；更新/信任工具已做 dry-run/SHA-256/回滚测试；不宣称 Sealed/SSV/FileVault/在线 OTA/SEP。
+- **2026-12-21 night-goal 增量：** PR #47（CDSP 共享 MXC）与 PR #55（增量更新器并入 `tools/x1e-update.py`，不重复 CLI）已合入集成分支并通过 host tests；PR #47 的 KC 仅 staging，待用户部署。CMIO 0.2 增加 BT.709 420v、24 缓冲 Metal 兼容池与单调 PTS；host/真机探针通过，但已激活的系统扩展仍为 0.1，直到用户通过 `macos-cmio` 维护启动启用。NativeMetal bundle `724c1f76…2790d`（XR + OPP Apple1..3 家族策略）已安装，探针显示 Apple1–3 为真、Apple4+/Metal3 为假、`gl_mipmap_test` OK；Photos/Weather GUI 复测仍 `PENDING_USER`。`YogaStatus.app`（`0c3b90e615`/`af4e7427ac`，已安装二进制 `80aad1f0…486f`）由 `boards/yoga-83ed.status-profile.json5` 驱动，host 测试、真机快照与回滚均已验证；无 boot-switch/旋转控制，不修改 Dynamic Island/圆角文件。残余只读取证：ALS 因缺少 `/private/var/firmware/.../sensors` 目录而阻塞（`oemconfig.so` miss、`reports=0`）；#42 live Preboot 只读且缺 `com.apple.security.cryptexd`（离线修复通过）；#41 仍 `dec=2 decOk=0`；`x1e_sleep_enable=0` 未改。
 
 ## 安全设计
 
