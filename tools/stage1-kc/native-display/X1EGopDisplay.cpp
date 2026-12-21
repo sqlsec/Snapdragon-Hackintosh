@@ -2756,11 +2756,15 @@ static uint32_t gX1EBattPollTicks = 0u;
 static x1e_batt::BattSnapshot gX1EBattSnap = {
     .timeToEmptySec = x1e_batt::kUnknownTime,
     .timeToFullSec = x1e_batt::kUnknownTime,
+    .rawTimeToEmptySec = x1e_batt::kUnknownTime,
+    .rawTimeToFullSec = x1e_batt::kUnknownTime,
     .desiredStop = 100u,
     .desiredResume = 95u,
     .appliedStop = 100u,
     .appliedResume = 95u,
 };
+static x1e_batt_policy::Estimator gX1EBattEstimator;
+static uint64_t gX1EBattLastStatusTime = 0;
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
 static int32_t gX1ETypecPanEnable = 0;
 static bool gX1EUcsiDeferred = false;
@@ -2797,6 +2801,36 @@ static void x1eBattScheduleSeconds(uint64_t &deadline, uint32_t seconds)
     clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 }
 
+static void x1eBattRefreshTimesLocked()
+{
+    x1e_batt_policy::Inputs in;
+    in.external = gX1EBattSnap.external;
+    in.charging = gX1EBattSnap.charging;
+    in.full = gX1EBattSnap.full;
+    in.discharging = (gX1EBattSnap.batState & 1u) != 0;
+    in.rawTteValid = gX1EBattSnap.rawTimeToEmptyValid;
+    in.rawTteSec = gX1EBattSnap.rawTimeToEmptySec;
+    in.rawTtfValid = gX1EBattSnap.rawTimeToFullValid;
+    in.rawTtfSec = gX1EBattSnap.rawTimeToFullSec;
+    in.curCap = gX1EBattSnap.curCap;
+    in.fullCap = gX1EBattSnap.fullCap;
+    in.powerUnit = gX1EBattSnap.powerUnit;
+    in.voltageMv = gX1EBattSnap.voltageMv;
+    const uint64_t now = mach_absolute_time();
+    if (gX1EBattLastStatusTime == 0 || now < gX1EBattLastStatusTime) {
+        in.estimatorStale = true;
+    } else {
+        uint64_t ageNs = 0;
+        absolutetime_to_nanoseconds(now - gX1EBattLastStatusTime, &ageNs);
+        in.estimatorStale = ageNs > 30ULL * 1000000000ULL;
+    }
+    const x1e_batt_policy::Estimate est = x1e_batt_policy::computeEstimate(in, gX1EBattEstimator);
+    gX1EBattSnap.timeToEmptySec = est.tteValid ? est.tteSec : x1e_batt::kUnknownTime;
+    gX1EBattSnap.timeToEmptyValid = est.tteValid;
+    gX1EBattSnap.timeToFullSec = est.ttfValid ? est.ttfSec : x1e_batt::kUnknownTime;
+    gX1EBattSnap.timeToFullValid = est.ttfValid;
+}
+
 static void x1eBattInvalidateTelemetryLocked()
 {
     if (gX1EBattSnap.desiredStop < 55u || gX1EBattSnap.desiredStop > 100u) {
@@ -2811,6 +2845,12 @@ static void x1eBattInvalidateTelemetryLocked()
     gX1EBattSnap.timeToFullValid = false;
     gX1EBattSnap.timeToEmptySec = x1e_batt::kUnknownTime;
     gX1EBattSnap.timeToFullSec = x1e_batt::kUnknownTime;
+    gX1EBattSnap.rawTimeToEmptySec = x1e_batt::kUnknownTime;
+    gX1EBattSnap.rawTimeToFullSec = x1e_batt::kUnknownTime;
+    gX1EBattSnap.rawTimeToEmptyValid = false;
+    gX1EBattSnap.rawTimeToFullValid = false;
+    x1e_batt_policy::estimatorReset(gX1EBattEstimator);
+    gX1EBattLastStatusTime = 0;
     gX1EBattSnap.appliedStop = 100u;
     gX1EBattSnap.appliedResume = 95u;
     gX1EBattSnap.limitHeld = false;
@@ -3186,21 +3226,19 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
             if (pct > 100) pct = 100;
             if (pct < 0) pct = 0;
         }
-        int ma = 0;
-        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
-            if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
-                ma = (int)(((uint64_t)st.rate * 1000ULL) / st.battery_voltage);
-            } else {
-                ma = (int)st.rate;
-            }
-            if (disch && ma > 0) ma = -ma;
-        }
+        x1e_batt_policy::RateSample rate = x1e_batt_policy::decodeRate(
+            st.rate, gX1EBattSnap.powerUnit, st.battery_voltage, disch);
+        const int ma = rate.valid ? rate.milliamps : 0;
+        if (rate.valid) x1e_batt_policy::estimatorObserve(gX1EBattEstimator, ma);
+        else x1e_batt_policy::estimatorReset(gX1EBattEstimator);
         gX1EBattSnap.percent = pct;
         gX1EBattSnap.external = ext;
         gX1EBattSnap.charging = chg;
         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
         gX1EBattSnap.amperageMa = ma;
         gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
+        gX1EBattLastStatusTime = mach_absolute_time();
+        x1eBattRefreshTimesLocked();
         gX1EBattNeedStatus = false;
         x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
         publish = true;
@@ -3209,12 +3247,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         uint32_t seconds = x1e_batt::kUnknownTime;
         memcpy(&seconds, payload, sizeof(seconds));
         if (hdr.opcode == x1e_batt::kOpDischargeTime) {
-            gX1EBattSnap.timeToEmptySec = seconds;
-            gX1EBattSnap.timeToEmptyValid = seconds != x1e_batt::kUnknownTime;
+            gX1EBattSnap.rawTimeToEmptySec = seconds;
+            gX1EBattSnap.rawTimeToEmptyValid = seconds != x1e_batt::kUnknownTime && seconds != 0u;
         } else {
-            gX1EBattSnap.timeToFullSec = seconds;
-            gX1EBattSnap.timeToFullValid = seconds != x1e_batt::kUnknownTime;
+            gX1EBattSnap.rawTimeToFullSec = seconds;
+            gX1EBattSnap.rawTimeToFullValid = seconds != x1e_batt::kUnknownTime && seconds != 0u;
         }
+        x1eBattRefreshTimesLocked();
         gX1EBattSnap.timeRxCount++;
         publish = true;
     } else if (hdr.opcode == x1e_batt::kOpChargeLimit && plen >= sizeof(uint32_t)) {
@@ -3233,10 +3272,10 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
 static void x1eBattPublishIoreg()
 {
     if (!gX1EDisplay) return;
-    char buf[768];
+    char buf[1024];
     snprintf(buf, sizeof(buf),
         "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
-        "tte/ttf=%u/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
+        "tte/ttf=%u/%u raw=%u/%u ema=%d/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
         "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u)",
         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
         gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
@@ -3244,6 +3283,9 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.stableSerial[0] ? gX1EBattSnap.stableSerial : "-",
         gX1EBattSnap.timeToEmptyValid ? gX1EBattSnap.timeToEmptySec : x1e_batt::kUnknownTime,
         gX1EBattSnap.timeToFullValid ? gX1EBattSnap.timeToFullSec : x1e_batt::kUnknownTime,
+        gX1EBattSnap.rawTimeToEmptyValid ? gX1EBattSnap.rawTimeToEmptySec : x1e_batt::kUnknownTime,
+        gX1EBattSnap.rawTimeToFullValid ? gX1EBattSnap.rawTimeToFullSec : x1e_batt::kUnknownTime,
+        gX1EBattEstimator.avgMa, gX1EBattEstimator.samples,
         gX1EBattSnap.notificationCount, gX1EBattSnap.notificationAckCount, gX1EBattSnap.invalidInfoCount,
         gX1EBattSnap.desiredStop, gX1EBattSnap.desiredResume, gX1EBattSnap.limitAckCount,
         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,

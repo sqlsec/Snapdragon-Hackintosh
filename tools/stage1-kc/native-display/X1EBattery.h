@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "X1EBatteryPolicy.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -233,6 +234,10 @@ struct BattSnapshot {
     uint32_t timeToFullSec;
     bool timeToEmptyValid;
     bool timeToFullValid;
+    uint32_t rawTimeToEmptySec;
+    uint32_t rawTimeToFullSec;
+    bool rawTimeToEmptyValid;
+    bool rawTimeToFullValid;
     int percent;
     bool external;
     bool charging;
@@ -379,12 +384,15 @@ public:
         if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
             setNum("Temperature", (int64_t)s.tempDeciK * 10);
         }
-        const uint32_t remaining = s.charging ? s.timeToFullSec : s.timeToEmptySec;
-        const bool remainingValid = s.charging ? s.timeToFullValid : s.timeToEmptyValid;
-        const int remainingMinutes = remainingValid ? static_cast<int>((remaining + 59u) / 60u) : 65535;
-        setTimeRemaining(remainingMinutes);
-        setNum("AvgTimeToEmpty", s.timeToEmptyValid ? (s.timeToEmptySec + 59u) / 60u : 65535u);
-        setNum("AvgTimeToFull", s.timeToFullValid ? (s.timeToFullSec + 59u) / 60u : 65535u);
+        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.timeToEmptySec, s.timeToEmptyValid);
+        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.timeToFullSec, s.timeToFullValid);
+        const bool wantFull = s.charging || (s.external && s.full);
+        const uint32_t remainingMinutes = wantFull
+            ? (s.timeToFullValid ? ttfMinutes : x1e_batt_policy::kUnknownMinutes)
+            : (s.timeToEmptyValid ? tteMinutes : x1e_batt_policy::kUnknownMinutes);
+        setTimeRemaining(static_cast<int>(remainingMinutes));
+        setNum("AvgTimeToEmpty", tteMinutes);
+        setNum("AvgTimeToFull", ttfMinutes);
         setNum("DesignCycleCount9C", 1000);
         setNum("PermanentFailureStatus", 0);
         setNum("FeatureFlags", 1024);

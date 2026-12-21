@@ -156,6 +156,18 @@ command = "clang -fobjc-arc -framework Foundation -framework Metal tools/stage4-
 timeout = 60
 
 [[test]]
+id = "battery-policy"
+description = "Signed battery rate decoding and EMA time-to-empty/full policy (issue #43)"
+paths = [
+  "tools/stage1-kc/native-display/X1EBatteryPolicy.h",
+  "tools/stage1-kc/native-display/X1EBattery.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/test_battery_policy.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tools/stage1-kc/native-display/test_battery_policy.cpp -o {tmp}/test_battery_policy && {tmp}/test_battery_policy"
+timeout = 60
+
+[[test]]
 id = "shell-syntax"
 description = "Syntax-check modified deployment/update shell helpers"
 paths = [
@@ -169,6 +181,7 @@ paths = [
   "tools/perf-suite/audio-coldstart-diag.sh",
   "tools/perf-suite/touch-cursor-diag.sh",
   "tools/perf-suite/video-decode-diag.sh",
+  "tools/perf-suite/battery-power-diag.sh",
 ]
- command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh"
+ command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh"
 timeout = 30
