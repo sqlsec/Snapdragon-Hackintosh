@@ -64,6 +64,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 揚聲器 / 麥克風 | ✅ | 四揚聲器外放，內建麥克風錄音 |
 | 電池 | 🟡 | 電量、循環、健康度、最大容量與 PowerLog 紀錄正常；2026-12-21 部署的新 KC 包含帶符號電流/EMA 回退；新 KC 拔電平均 −3.07 A、剩餘時間 137–195 分鐘有效，充電 +1.81…+2.00 A（+16.74 W）、容量與充滿時間上升，低電量 CPU/GPU 上限已驗證；滿電 `TimeRemaining=0`/`FullyCharged=Yes`（遠端 #43 仍開放） |
 | OV02C10 前置相機 | 🟡 | 選配驅動程式和 CMIO 延伸功能；`X1E Camera.app` 直連錄影與隱私開關已驗證。`X1E Camera` 延伸功能已是 `[activated enabled]`；`X1E FaceTime HD Camera` 已列舉，CMIO 抓幀與 Photo Booth 預覽乾淨；騰訊會議可選用並顯示該相機，但預覽出現不規則白色區塊渲染缺陷（未解決，不宣稱修復） |
+| YogaStatus 選單列（選用） | ✅ | 從 OPP `userland/menubar` 移植的 profile 驅動 `YogaStatus.app`（BSD-2-Clause-Patent）：顯示 CPU 三叢集、記憶體、網路、電池、GPU 頻率/溫度、90 Hz 重新整理率與亮度；省略無硬體 boot-switch/旋轉控制；實機快照已驗證，登入項目已暫存 |
 | [Hexagon NPU](docs/zh-TW/npu.md) | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
 | 4K 影片硬體加速 | 🟡 | 硬體 H.264/HEVC 編碼與一般解碼工作階段可用；4K HEVC 半虛擬化解碼仍失敗（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測，不宣稱硬體 4K HEVC 已修復 |
 | 外接顯示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三埠已實測；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 幾何/取幀、寬高比適配退回與游標映射已納入已部署 26C62 KC；SAC DM72u 4K 鏡像畫面、`X1EExternalFetch=Yes`/外接 flips 增長/fallback 0、雙獨立螢幕擴展、鏡像↔擴展切換、點擊測試與熱插拔恢復均已實機驗證（遠端 #36/#39 仍開放） |

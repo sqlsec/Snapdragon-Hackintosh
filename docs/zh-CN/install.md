@@ -395,6 +395,12 @@ sudo tools/deploy-esp.sh
 | **共享 Metal 着色器 / PCM 缓存** | 可选：在 macOS 上运行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 预热 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒进程只读复用），并用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 缓存 |
 
 
+### YogaStatus 菜单栏（可选）
+
+[YogaStatus.app](../../tools/macos/yogastatus/) 是从 OPP `userland/menubar` 移植的 profile 驱动菜单栏监控（BSD-2-Clause-Patent，版权归 yzddmr6 与贡献者；见 `tools/macos/yogastatus/ORIGIN.toml`、`LICENSE`、`AppIcon.icns.license`）。它通过 `boards/yoga-83ed.status-profile.json5` 显示 CPU（3 簇频率）、内存、网络、电池、GPU 频率/温度、刷新率与亮度；已省略 SM8750 的 boot-switch 与自动旋转控制。
+
+在 Mac 上运行 `tools/macos/build-yogastatus-macos.sh build/yogastatus` 构建并 ad-hoc 签名（构建内含 `codesign --verify --deep --strict`）。宿主测试：`python3 tools/run-host-tests.py yogastatus-build yogastatus-format yogastatus-version yogastatus-localization yogastatus-popover`。在 Yoga 上以 root 运行暂存的 `install-yogastatus-macos.sh`：它会把已有路径备份为 `.old-YYYYMMDD`，安装 `/Applications/YogaStatus.app`、`/Library/Application Support/YogaStatus/{profile.json5,VERSION,NOTICE}` 与 `/Library/LaunchAgents/org.x1e.status.plist`，并校验签名、plist 与二进制 SHA-256。回滚运行 `rollback-yogastatus-macos.sh [YYYYMMDD]`。可通过 SSH 做无界面快照：`YogaStatus -ProfilePath "/Library/Application Support/YogaStatus/profile.json5" -SnapshotPath /tmp/status.png -SnapshotExpanded YES`。YogaStatus 只用普通 `NSStatusItem`，不修改 Dynamic Island 或圆角文件。
+
 > **被禁用守护进程的替身（`x1e-absentd`，必需）**。在 Mac 上运行 `tools/stage4-absentd/build.sh`（或在 Linux 上把 `MACOS_SDK` 指向 macOS SDK 后运行），把产物安装到 `/usr/local/libexec/x1e-absentd`（`root:wheel`，权限 `755`），并做 ad-hoc 签名：`sudo codesign --force --sign - /usr/local/libexec/x1e-absentd`。缺少这个 `k27-deny-exec` 替身时，被禁用的 `dasd`、`mobileactivationd`、`ospredictiond` 不会回应它们的 Mach 服务，邮件、信息、日历、TV、音乐等 App 会在启动时卡死。
 
 ## 9. 免重装更新与版本升级

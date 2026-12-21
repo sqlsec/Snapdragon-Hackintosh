@@ -64,6 +64,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
 | 电池 | 🟡 | 电量、循环、健康度、最大容量和 PowerLog 记录正常；2026-12-21 部署的新 KC 包含带符号电流/EMA 回退；新 KC 拔电平均 −3.07 A、剩余时间 137–195 分钟有效，充电 +1.81…+2.00 A（+16.74 W）、容量与充满时间上升，低电量 CPU/GPU 上限已验证；满电 `TimeRemaining=0`/`FullyCharged=Yes`（远程 #43 仍开放） |
 | OV02C10 前置摄像头 | 🟡 | 可选驱动和 CMIO 扩展；`X1E Camera.app` 直连录像与隐私开关已验证。`X1E Camera` 扩展已是 `[activated enabled]`；`X1E FaceTime HD Camera` 已枚举，CMIO 抓帧与 Photo Booth 预览干净；腾讯会议可选到并显示该相机，但预览出现不规则白色块渲染缺陷（未解决，不宣称修复） |
+| YogaStatus 状态栏（可选） | ✅ | 从 OPP `userland/menubar` 移植的 profile 驱动 `YogaStatus.app`（BSD-2-Clause-Patent）：显示 CPU 三簇、内存、网络、电池、GPU 频率/温度、90 Hz 刷新率与亮度；省略无硬件 boot-switch/旋转控制；真机快照已验证，登录项已暂存 |
 | [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
 | 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测，不宣称硬件 4K HEVC 已修复 |
 | 外接显示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三口已实测；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 几何/取帧、宽高比适配回退与光标映射已进入已部署 26C62 KC；SAC DM72u 4K 镜像画面、`X1EExternalFetch=Yes`/外接 flips 增长/fallback 0、双独立屏扩展、镜像↔扩展切换、点击测试与热插拔恢复均已物理验证（远程 #36/#39 仍开放） |

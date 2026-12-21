@@ -250,6 +250,75 @@ command = "clang -fobjc-arc -O2 -framework Foundation -framework Metal -framewor
 timeout = 60
 
 [[test]]
+id = "yogastatus-build"
+description = "Build and ad-hoc sign YogaStatus.app on a macOS host (Phase N4)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/build-yogastatus-macos.sh",
+  "tools/macos/yogastatus/",
+  "boards/yoga-83ed.status-profile.json5",
+]
+command = "bash tools/macos/build-yogastatus-macos.sh {tmp}/yogastatus"
+timeout = 120
+
+[[test]]
+id = "yogastatus-format"
+description = "YogaStatus status format host unit tests (Phase N4)"
+platforms = ["darwin", "linux"]
+paths = [
+  "tools/macos/yogastatus/StatusFormat.h",
+  "tools/macos/yogastatus/tests/format_test.c",
+]
+command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/macos/yogastatus tools/macos/yogastatus/tests/format_test.c -lm -o {tmp}/westatus_format && {tmp}/westatus_format"
+timeout = 60
+
+[[test]]
+id = "yogastatus-version"
+description = "YogaStatus release version parser host unit tests (Phase N4)"
+platforms = ["darwin", "linux"]
+paths = [
+  "tools/macos/yogastatus/YogaVersion.h",
+  "tools/macos/yogastatus/tests/version_test.c",
+]
+command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/macos/yogastatus tools/macos/yogastatus/tests/version_test.c -o {tmp}/westatus_version && {tmp}/westatus_version"
+timeout = 60
+
+[[test]]
+id = "yogastatus-localization"
+description = "YogaStatus en/zh-Hans localization key parity (Phase N4)"
+paths = [
+  "tools/macos/yogastatus/en.lproj/Localizable.strings",
+  "tools/macos/yogastatus/zh-Hans.lproj/Localizable.strings",
+  "tools/macos/yogastatus/tests/localization_test.py",
+]
+command = "python3 tools/macos/yogastatus/tests/localization_test.py"
+timeout = 30
+
+[[test]]
+id = "yogastatus-popover"
+description = "YogaStatus panel layout/truncation tests against the 83ED profile (Phase N4)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/yogastatus/StatusPopoverView.h",
+  "tools/macos/yogastatus/StatusPopoverView.m",
+  "tools/macos/yogastatus/Controls.h",
+  "tools/macos/yogastatus/Controls.m",
+  "tools/macos/yogastatus/Prefs.h",
+  "tools/macos/yogastatus/Prefs.m",
+  "tools/macos/yogastatus/Profile.h",
+  "tools/macos/yogastatus/Profile.m",
+  "tools/macos/yogastatus/Registry.h",
+  "tools/macos/yogastatus/Registry.m",
+  "tools/macos/yogastatus/SystemMetrics.h",
+  "tools/macos/yogastatus/SystemMetrics.m",
+  "tools/macos/yogastatus/StatusFormat.h",
+  "tools/macos/yogastatus/tests/popover_test.m",
+  "boards/yoga-83ed.status-profile.json5",
+]
+command = "mkdir -p {tmp}/yogastatus-popover && xcrun clang -isysroot $(xcrun --show-sdk-path) -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -Itools/macos/yogastatus tools/macos/yogastatus/tests/popover_test.m tools/macos/yogastatus/StatusPopoverView.m tools/macos/yogastatus/Controls.m tools/macos/yogastatus/Prefs.m tools/macos/yogastatus/Profile.m tools/macos/yogastatus/Registry.m tools/macos/yogastatus/SystemMetrics.m -framework AppKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework IOKit -framework ApplicationServices -framework SystemConfiguration -o {tmp}/yogastatus-popover/popover_test && cp -R tools/macos/yogastatus/en.lproj tools/macos/yogastatus/zh-Hans.lproj {tmp}/yogastatus-popover/ && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(en)' -ProfilePath boards/yoga-83ed.status-profile.json5 && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(zh-Hans)' -ProfilePath boards/yoga-83ed.status-profile.json5"
+timeout = 120
+
+[[test]]
 id = "metal-probe-compile"
 description = "Compile the Metal mipmap/archive probe on a macOS host (issue #37/#38)"
 platforms = ["darwin"]

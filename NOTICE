@@ -17,6 +17,10 @@ file's header or in the upstream project, for example:
   sqlsec/Snapdragon-Hackintosh PR #55 (MIT, author matyle); the PR's single-file
   tools/update.py is not vendored — it lives in the tools/update package and the
   single tools/x1e-update.py CLI
+- tools/macos/yogastatus/: ported and adapted from onepluspad-2pro-macos
+  userland/menubar (commit 70ef6ee1, BSD-2-Clause-Patent, Copyright (c) 2026
+  yzddmr6 and contributors; see tools/macos/yogastatus/{LICENSE,ORIGIN.toml,
+  AppIcon.icns.license}); adapted for YOGA 83ED without the boot-switch
 
 No Apple, Qualcomm or Lenovo binaries are included or licensed here.
 

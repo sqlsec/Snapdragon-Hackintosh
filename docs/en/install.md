@@ -418,6 +418,12 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 | **Shared Metal shader / PCM cache** | Optional: run `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` on macOS to pre-seed `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` for sandboxed apps (Chromium/WebKit), and `tools/stage4-native-metal/sync-shared-air-cache.sh` to share compiled IR3 shaders |
 
 
+### YogaStatus menu bar (optional)
+
+[YogaStatus.app](../../tools/macos/yogastatus/) is a profile-driven menu bar monitor ported from OPP `userland/menubar` (BSD-2-Clause-Patent, copyright yzddmr6 and contributors; see `tools/macos/yogastatus/ORIGIN.toml`, `LICENSE`, `AppIcon.icns.license`). It displays CPU (three clusters), memory, network, battery, GPU clock/temperature, display refresh and brightness using `boards/yoga-83ed.status-profile.json5`; the SM8750 boot-switch and auto-rotate control are omitted.
+
+On a Mac, build and ad-hoc sign it with `tools/macos/build-yogastatus-macos.sh build/yogastatus` (`codesign --verify --deep --strict` is part of the build). Host tests: `python3 tools/run-host-tests.py yogastatus-build yogastatus-format yogastatus-version yogastatus-localization yogastatus-popover`. Install on the Yoga as root with the staged `install-yogastatus-macos.sh`, which backs up existing paths as `.old-YYYYMMDD`, copies `/Applications/YogaStatus.app`, `/Library/Application Support/YogaStatus/{profile.json5,VERSION,NOTICE}` and `/Library/LaunchAgents/org.x1e.status.plist`, verifies signatures/plists and the binary SHA-256. Roll back with `rollback-yogastatus-macos.sh [YYYYMMDD]`. A headless snapshot works over SSH: `YogaStatus -ProfilePath "/Library/Application Support/YogaStatus/profile.json5" -SnapshotPath /tmp/status.png -SnapshotExpanded YES`. YogaStatus only creates a normal `NSStatusItem`; it does not alter Dynamic Island or rounded-corner files.
+
 > **Denied-daemon stand-ins (`x1e-absentd`, required).** Build `tools/stage4-absentd/build.sh` on a Mac (or on Linux with `MACOS_SDK` pointing at a macOS SDK), install the output to `/usr/local/libexec/x1e-absentd` as `root:wheel` mode `755`, and sign it ad-hoc: `sudo codesign --force --sign - /usr/local/libexec/x1e-absentd`. Without this stand-in for `k27-deny-exec`, the denied daemons (`dasd`, `mobileactivationd`, `ospredictiond`) never answer their Mach services and apps such as Mail, Messages, Calendar, TV and Music hang on launch.
 
 ## 9. Updating without reinstalling

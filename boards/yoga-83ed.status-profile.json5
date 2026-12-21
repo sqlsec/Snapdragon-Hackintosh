@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// YOGA 83ED YogaStatus device profile, staged to /Library/Application Support/YogaStatus/profile.json5.
+// Hardware sources are derived from the 83ED X1E-78-100 kernel interfaces (X1EGopDisplay.cpp,
+// X1EAdrenoService.cpp, X1EBacklight.h, X1ETsens.h, X1EGpuTlbBatch.h); no SM8750 values are copied.
+// A driver that renames a property or sysctl named here changes this file in the same commit.
+{
+  schema: 1,
+  // 83ED is a laptop with an internal display and battery.
+  device: { symbol: "laptopcomputer", name: "YOGA Air 14s 83ED" },
+  platform: {
+    github: "sqlsec/Snapdragon-Hackintosh",
+    // Installed release metadata; the installer stages VERSION and NOTICE here.
+    directory: "/Library/Application Support/YogaStatus",
+    // In the repository.
+    upgrade: { en: "docs/en/install.md#yogastatus", "zh-Hans": "docs/zh-CN/install.md#yogastatus" },
+    // The user installs YogaStatus explicitly; the app is not embedded in the kernel/image payload.
+    manages_app: true,
+  },
+  hardware: {
+    // X1E-78-100 exposes three cpufreq clusters via debug.x1e_cpufreq_c{0,1,2}_khz (kHz).
+    cluster_names: { en: ["Prime", "Performance", "Efficiency"], "zh-Hans": ["超大核", "性能核", "能效核"] },
+    cluster_freq: { sysctl: "debug.x1e_cpufreq_c{i}_khz", scale: 0.001 },
+    // TSENS hotspot in millidegrees Celsius (debug.x1e_tsens_max_mc) and GPU channel in debug.x1e_tsens.
+    cpu_temp: { sysctl: "debug.x1e_tsens_max_mc", scale: 0.001 },
+    gpu_name: { iokit: "NativeAdrenoGpuPublished", key: "model" },
+    gpu_freq: { iokit: "NativeAdrenoGpuPublished", key: "X1EGpuFreqMHz" },
+    // X1E-78-100 speed bin 2 => effective max OPP 11 = 1250 MHz (X1EGpuTlbBatch.h, X1EAdrenoGmu.h).
+    gpu_max_freq: 1250,
+    gpu_temp: { sysctl: "debug.x1e_tsens", match: "gpu=" },
+    // X1EGopDisplay publishes the active panel timing; CoreGraphics is the fallback.
+    refresh_rate: { iokit: "AppleParavirtDisplay", key: "X1EDpuPanelMilliHz", scale: 0.001 },
+    // X1EBacklight publishes IODisplayParameters.brightness {min,max,value}; the reader returns a percentage.
+    brightness: { iokit: "X1EBacklight", key: "IODisplayParameters/brightness" },
+    network_classes: {
+      X1EWifiInterface: "wifi",
+      X1EEthernet: "wifi",
+      X1EUsbNet: "usb",
+    },
+    fast_charge: "PD",
+  },
+  // No automatic-rotation control on a laptop; no boot-switch IOKit mailbox on 83ED.
+  controls: [],
+  default_prefs: {},
+}
