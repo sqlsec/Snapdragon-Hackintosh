@@ -457,6 +457,22 @@ python3 tools/x1e-update.py repair-preboot --root <mounted-preboot> --apply
 
 `repair-preboot` 创建 `com.apple.security.cryptexd` 状态目录（`0705`、`root:wheel`），避免 cryptexd 在只读 Preboot 上执行 `mkdirat` 失败。先确认目标挂载点；在在线系统上先 dry-run，确认只读状态后再决定是否重新挂载。同版本更新器尚未在本机 Yoga 的真实 ESP 上执行；宿主测试与离线根目录升级测试已验证，真机部署在测试包中标为 `PENDING_USER`。
 
+### 诊断脚本与 26C62 状态快照（2026-12-21）
+
+只读诊断脚本（输出脱敏证据，不写 ESP/ADT/NVRAM）：
+
+```bash
+bash tools/perf-suite/display-dp-diag.sh                      # #36/#39 几何、X1EExternal*、光标/WindowServer 计数
+bash tools/perf-suite/battery-power-diag.sh --samples 12 --interval 5  # #43 充放电电流、容量、功耗汇总
+bash tools/perf-suite/als-diag.sh                            # YGAP-04 SNS/FastRPC/ALS 状态；--enable 仅写易失 debug sysctl
+bash tools/perf-suite/audio-coldstart-diag.sh                # ADSP/音频 HAL/扬声器/麦克风冷启动状态
+bash tools/perf-suite/video-decode-diag.sh                   # #41 VPU/VT-DS/回退标记证据
+bash tools/perf-suite/touch-cursor-diag.sh                   # #39 触控/光标证据
+python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # 日志签名计数与脱敏
+```
+
+当前集成分支状态：18 项 host tests 通过，集成 26C62 KC/ADT 已暂存。外接 4K 几何/取帧/光标修复与电池带符号电流/EMA 剩余时间回退待新 KC 启动验证；低电量模式 CPU/GPU 上限已在运行系统上直接验证。NativeMetal bundle `0a65110c…` 通过 `gl_mipmap_test`（旧备份 `c4b488cb…`），不宣称 Weather 的 VFX/Swift 崩溃已修；#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`，`x1e-vtpv-dec-disabled` 软件回退开关已实测。上游 #31–#33 修复后仍有 ALS `ambient_light:0`、早期时钟 `Dec 2`、AWDL/IPv4 残余；#42 `repair-preboot` 仅在离线根目录测试（live Preboot 未改）；CMIO 仍为 0 个启用扩展，待 PR #25 激活；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 保持 opt-in 且 U1 仅 26C60（`X1E_USB4=0`）。Ubuntu Live ESP 写入与物理验收为 **PENDING_USER**，需备份/回滚；不宣称 Sealed/SSV/FileVault/在线 OTA/SEP。
+
 ## 10. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。

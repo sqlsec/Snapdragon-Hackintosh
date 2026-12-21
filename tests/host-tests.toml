@@ -203,6 +203,7 @@ paths = [
   "tools/perf-suite/touch-cursor-diag.sh",
   "tools/perf-suite/video-decode-diag.sh",
   "tools/perf-suite/battery-power-diag.sh",
+  "tools/perf-suite/display-dp-diag.sh",
 ]
- command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh"
+ command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh"
 timeout = 30

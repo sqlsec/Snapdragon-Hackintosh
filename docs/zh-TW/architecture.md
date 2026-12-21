@@ -57,6 +57,14 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 
 專案更新使用確定性 tar 映像 + JSON 清單，宿主 CLI `tools/x1e-update.py` 只對已掛載目標樹規劃/套用，逐檔驗證 SHA-256，保留備份並支援 `.x1e-prev` 還原，同時拒絕 Data 前綴。System/Preboot 跨版本僅支援離線根目錄（Tart VM 或磁碟映像）並做更新前後 Data 指紋比對；macOS 的 `msdos` 寫入 ESP 可能失敗，應從 Ubuntu Live 執行。trust-cache 模組由掃描產生並在部署前驗證；Preboot 的 `com.apple.security.cryptexd` 狀態目錄可離線檢查/修復（#42）。
 
+## 26C62 狀態快照（2026-12-21）
+
+- 乾淨整合分支通過 18 項 host tests；整合 26C62 KC/ADT 已建置並暫存。Ubuntu ESP 部署與實體驗證仍為 **PENDING_USER**。
+- 外接 4K 幾何/取幀/游標修正與電池帶符號電流/EMA 剩餘時間回退已納入下一版 KC；低電量模式 CPU/GPU 上限已在執行系統上直接驗證。
+- 重建的 NativeMetal bundle（`0a65110c…`，舊備份 `c4b488cb…`）通過 `gl_mipmap_test`；**不宣稱** Weather 的 VFX/Swift 崩潰已修。#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測。
+- 上游 #31–#33 修正已納入，但實機探針仍有 ALS `ambient_light:0`/`reports=0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘。#42 `repair-preboot` 僅在離線根目錄驗證，未寫 live Preboot；CMIO 仍為 0 個啟用延伸功能，待 PR #25 啟用；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 預設關閉且 U1 僅 26C60（`X1E_USB4=0`，顯式 `x1e-usb4=7`）。
+- 安全邊界：live ESP/Preboot/韌體/BootOrder 寫入必須取得明確核准、完整備份與還原；更新/信任工具已做 dry-run/SHA-256/還原測試；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
+
 ## 安全設計
 
 - NVMe 驅動程式只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 區間內、且位於 Apple APFS 或 iSC 分割區之內的寫入。區間外的寫入一律拒絕，找不到符合條件的分割區時整顆磁碟維持唯讀。

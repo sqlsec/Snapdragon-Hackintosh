@@ -3,16 +3,16 @@
 # Keep hashes/commits current when a build input changes; never put Apple,
 # vendor firmware, serial numbers or personal paths in this file.
 schema = 1
-verified_at = "2026-12-20"
+verified_at = "2026-12-21"
 
 [[inputs]]
 id = "project"
 kind = "project"
 url = "https://github.com/sqlsec/Snapdragon-Hackintosh"
-commit = "f3b09b6423285ada8f43e8861f366564e156e82c"
+commit = "c0d3d9870e02ab16f64d8cd9a497426002b2ec89"
 license = "MIT"
 redistributable = true
-notes = "Original project work; third-party portions keep their own SPDX header/license."
+notes = "Upstream main snapshot (2026-12-21) used as clean integration base; local review branch adds YOGA-specific fixes/tests. Third-party portions keep their own SPDX header/license."
 
 [[inputs]]
 id = "native-metal"
@@ -117,5 +117,5 @@ id = "local-26c62-artifacts"
 kind = "local-artifact"
 license = "Project licenses plus non-redistributable Apple/vendor inputs"
 redistributable = false
-used_by = "local-recovery/26c62/goal-staging"
+used_by = "local-recovery/26c62/goal-staging; local-recovery/26c62/next-goal/staging"
 notes = "Built KC/ADT/gpuaddon/trustcache and evidence are local release candidates; hashes live beside the artifacts, not in git."

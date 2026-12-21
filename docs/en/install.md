@@ -480,6 +480,22 @@ python3 tools/x1e-update.py repair-preboot --root <mounted-preboot> --apply
 
 `repair-preboot` creates the `com.apple.security.cryptexd` state directory (`0705`, `root:wheel`) that cryptexd otherwise tries to create on a read-only Preboot mount. Verify the target mount first; on the live system, run dry-run and confirm whether it is read-only before remounting. The same-version updater has not yet been exercised against this Yoga's live ESP; host tests and the offline-root fixture are verified, live deployment is marked `PENDING_USER` in the test package.
 
+### Diagnostics and 26C62 status snapshot (2026-12-21)
+
+Read-only diagnostic scripts (all print redacted evidence; no ESP/ADT/NVRAM writes):
+
+```bash
+bash tools/perf-suite/display-dp-diag.sh                      # #36/#39 geometry, X1EExternal*, cursor/WindowServer counts
+bash tools/perf-suite/battery-power-diag.sh --samples 12 --interval 5  # #43 AC/unplugged current, capacity, power summary
+bash tools/perf-suite/als-diag.sh                            # YGAP-04 SNS/FastRPC/ALS status; --enable writes volatile debug sysctls only
+bash tools/perf-suite/audio-coldstart-diag.sh                # ADSP/audio HAL/speaker/mic cold-start state
+bash tools/perf-suite/video-decode-diag.sh                   # #41 VPU/VT-DS/fallback-marker evidence
+bash tools/perf-suite/touch-cursor-diag.sh                   # #39 touch/cursor evidence
+python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # signature counts and log redaction
+```
+
+Current integrated branch status: 18 host tests pass and the integrated 26C62 KC/ADT is staged. External 4K geometry/fetch/cursor fixes and battery signed-rate/EMA time fallback await the new-KC boot; low-power CPU/GPU caps were verified directly on the running system. NativeMetal bundle `0a65110c…` passes `gl_mipmap_test` (old backup `c4b488cb…`), Weather's VFX/Swift crash is not claimed fixed, and #41 4K HEVC decode remains `decOk=0` / VT-DS `-12903` with the `x1e-vtpv-dec-disabled` software-fallback toggle verified. Upstream #31–#33 fixes leave ALS `ambient_light:0`, early clock `Dec 2`, and AWDL/IPv4 residuals; #42 `repair-preboot` is tested on an offline root only (live Preboot untouched); CMIO has 0 active extensions pending PR #25 activation; PR #29 sleep stays disabled (`x1e_sleep_enable=0`); USB4 remains opt-in and U1 26C60-only (`X1E_USB4=0`). Ubuntu Live ESP writes and physical validation are **PENDING_USER** and require backup/rollback; Sealed/SSV/FileVault/online OTA/SEP are not claimed.
+
 ## 10. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.
