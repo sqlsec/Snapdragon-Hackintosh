@@ -240,6 +240,16 @@ command = "clang -fobjc-arc -O2 -framework Foundation -framework CoreMedia -fram
 timeout = 120
 
 [[test]]
+id = "metal-caps-probe"
+description = "Metal capability/CoreImage probe host compile and run (UX-34/UX-35/UX-15)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/metal_caps_probe.m",
+]
+command = "clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework QuartzCore -framework CoreImage -framework CoreVideo tools/stage4-native-metal/probes/metal_caps_probe.m -o {tmp}/metal_caps_probe && {tmp}/metal_caps_probe"
+timeout = 60
+
+[[test]]
 id = "metal-probe-compile"
 description = "Compile the Metal mipmap/archive probe on a macOS host (issue #37/#38)"
 platforms = ["darwin"]
