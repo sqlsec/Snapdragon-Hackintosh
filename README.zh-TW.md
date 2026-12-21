@@ -62,11 +62,11 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 藍牙 | 🟡 | 經典耳機/滑鼠已驗證；BLE VSC 0xFCE9 701 修正已納入 26C62 候選建置，待真機驗證（#40） |
 | AirDrop | 🟡 | 參考建置可用；26C62 使用者實測失敗（AWDL/BLE，#33/#40），修正已暫存待真機驗證 |
 | 揚聲器 / 麥克風 | ✅ | 四揚聲器外放，內建麥克風錄音 |
-| 電池 | 🟡 | 電量、循環、健康度、最大容量與 PowerLog 紀錄正常；帶符號放電電流與有界 EMA 剩餘時間回退（#43）已納入下一版整合 KC，待新 KC 真機驗證；低電量模式 CPU/GPU 上限已直接驗證 |
-| OV02C10 前置相機 | 🟡 | 選配驅動程式和 CMIO 延伸功能；`X1E Camera.app` 錄影與隱私開關已驗證，系統 Photo Booth/FaceTime 啟用與簽章仍未驗證（PR #25 / `install.md`） |
+| 電池 | 🟡 | 電量、循環、健康度、最大容量與 PowerLog 紀錄正常；2026-12-21 已部署新 KC 包含帶符號電流/EMA 回退，AC 滿電欄位（`Amperage=0`、`TimeRemaining=0`）已在新 KC 實測，拔電/充電驗證待完成（#43）；低電量模式 CPU/GPU 上限已在新 KC 直接驗證 |
+| OV02C10 前置相機 | 🟡 | 選配驅動程式和 CMIO 延伸功能；`X1E Camera.app` 直連錄影與隱私開關已驗證。維護啟動（`macos-cmio`，`lp-sip0=2051`）已安裝延伸功能為 `[activated waiting for user]`；需使用者在系統設定啟用 X1E Camera（`PENDING_USER`）後再驗證 Photo Booth/FaceTime/騰訊會議 CMIO |
 | [Hexagon NPU](docs/zh-TW/npu.md) | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
 | 4K 影片硬體加速 | 🟡 | 硬體 H.264/HEVC 編碼與一般解碼工作階段可用；4K HEVC 半虛擬化解碼仍失敗（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測，不宣稱硬體 4K HEVC 已修復 |
-| 外接顯示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三埠已實測；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 幾何/取幀、1080p 寬高比適配退回與游標映射已納入下一版整合 26C62 KC（host tests 通過；SAC DM72u 實機驗證待完成，#36/#39） |
+| 外接顯示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三埠已實測；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 幾何/取幀、1080p 寬高比適配退回與游標映射已納入已部署 26C62 KC；2026-12-21 部署會話中 SAC DM72u 未連接，4K 鏡像/擴展/游標實機驗證仍待完成（#36/#39） |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
 | Thunderbolt / USB4 通道 | 🔧 | 實驗性獨立建置（尚未合入日用 KC）：三埠 Host Router 冷啟動與系統資訊列舉、CL0 穩定建鏈、與 MacBook Pro 雙向 XDomain 發現及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 0% 遺失，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 通道與熱插拔開發中 |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
@@ -74,7 +74,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 
 ✅ 已在實機驗證 · 🟡 有條件驗證或修正已暫存待真機驗證 · 🔧 除錯中 · ⏳ 待驗證。目前只在 Yoga Slim 7x（83ED，32 GB）上驗證過，其他驍龍 X 機型尚未確認相容。
 
-**26C62 實測說明（2026-12-21）：** 乾淨整合分支通過 18 項 host tests 並建置出整合 26C62 KC/ADT。外接 4K 幾何/取幀/游標準確映射與帶符號電池電流/EMA 剩餘時間修正已**暫存**待下次開機；低電量模式 CPU/GPU 上限已在執行系統上直接驗證。重建的 NativeMetal bundle `0a65110c…` 通過 `gl_mipmap_test`（舊備份 `c4b488cb…`），但不宣稱 Weather 的 VFX/Swift 崩潰已修。為 #41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`；#31/#32/#33 上游修正後仍有 ALS `ambient_light:0`、早期時鐘 Dec 2、AWDL/IPv4 殘餘；#42 離線修正已測但 live Preboot 未改；CMIO 仍為 0 個啟用延伸功能，待 PR #25 啟用；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 維持 opt-in/僅 26C60。Ubuntu ESP 部署與實體驗證仍為 **PENDING_USER**；證據位於 `local-recovery/26c62/next-goal/` 與 [install.md](docs/zh-TW/install.md#9-免重裝更新與版本升級)。
+**26C62 實測說明（2026-12-21）：** 乾淨整合分支通過 18 項 host tests 並建置出整合 26C62 KC/ADT。**新 KC/ADT 與 CMIO 維護 TOML 已於 2026-12-21 UTC 經使用者核准的 Ubuntu Live 會話部署並啟動**（全量 ESP 備份、讀回雜湊、`BootOrder`/`BootNext` 未改、3 次正常重開機）。低電量模式 CPU/GPU 上限、AC 滿電電池欄位與新 KC 配對的 NativeMetal bundle `0a65110c…`（`gl_mipmap_test`，舊備份 `c4b488cb…`）已直接驗證，但不宣稱 Weather 的 VFX/Swift 崩潰或觀察到的 Photos `CAMetalLayer setPixelFormat` 崩潰已修。#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`；#31/#32/#33 上游修正後仍有 ALS `ambient_light:0`、早期時鐘 Dec 2、AWDL/IPv4 殘餘；#42 離線修正已測但 live Preboot 未改；CMIO 延伸功能已安裝為 `[activated waiting for user]`（待使用者點擊）；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 維持 opt-in/僅 26C60。SAC DM72u 4K 外接、拔電/充電、CMIO 啟用及其它實體驗證仍為 **PENDING_USER**；證據位於 `local-recovery/26c62/next-goal/` 與 [install.md](docs/zh-TW/install.md#9-免重裝更新與版本升級)。
 
 ## 快速開始
 

@@ -59,11 +59,11 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 
 ## 26C62 状态快照（2026-12-21）
 
-- 干净集成分支通过 18 项 host tests；集成 26C62 KC/ADT 已构建并暂存。Ubuntu ESP 部署与物理验收仍为 **PENDING_USER**。
-- 外接 4K 几何/取帧/光标修复与电池带符号电流/EMA 剩余时间回退已进入下一版 KC；低电量模式 CPU/GPU 上限已在运行系统上直接验证。
-- 重建的 NativeMetal bundle（`0a65110c…`，旧备份 `c4b488cb…`）通过 `gl_mipmap_test`；**不宣称** Weather 的 VFX/Swift 崩溃已修。#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测。
-- 上游 #31–#33 修复已采纳，但真机探针仍有 ALS `ambient_light:0`/`reports=0`、早期时钟 `Dec 2`、AWDL/IPv4 残余。#42 `repair-preboot` 仅在离线根目录验证，未写 live Preboot；CMIO 仍为 0 个启用扩展，待 PR #25 激活；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 默认关闭且 U1 仅 26C60（`X1E_USB4=0`，显式 `x1e-usb4=7`）。
-- 安全边界：live ESP/Preboot/固件/BootOrder 写入必须获得明确批准、完整备份与回滚；更新/信任工具已做 dry-run/SHA-256/回滚测试；不宣称 Sealed/SSV/FileVault/在线 OTA/SEP。
+- 干净集成分支通过 18 项 host tests；集成 26C62 KC `1955b26e…`/ADT `0158707a…` 与 CMIO 维护 TOML `e124835c…` **已于 2026-12-21 UTC 经一次获准 Ubuntu Live 会话部署并启动**（全量 ESP 备份拉回/校验、读回哈希、`BootOrder`/`BootNext` 未改、3 次正常重启）。剩余物理验收仍为 **PENDING_USER**。
+- 外接 4K 几何/取帧/光标修复与电池带符号电流/EMA 剩余时间回退已进入部署 KC；低电量模式 CPU/GPU 上限与 AC 满电电池字段已在新 KC 直接验证；SAC DM72u 4K 与拔电/充电测试仍为 **PENDING_USER**。
+- 重建的 NativeMetal bundle（`0a65110c…`，旧备份 `c4b488cb…`）已与新 KC 配对并通过 `gl_mipmap_test`；**不宣称** Weather 的 VFX/Swift 崩溃或观察到的 Photos `CAMetalLayer setPixelFormat` 崩溃已修。#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测。
+- 上游 #31–#33 修复已采纳，但真机探针仍有 ALS `ambient_light:0`/`reports=0`、早期时钟 `Dec 2`、AWDL/IPv4 残余；新 ADT/KC 已出现 `IORTC`/platform-name；#42 `repair-preboot` 仅在离线根目录验证，未写 live Preboot；CMIO 维护激活已安装扩展为 `[activated waiting for user]`，用户启用/验证为 **PENDING_USER**；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 默认关闭且 U1 仅 26C60（`X1E_USB4=0`，显式 `x1e-usb4=7`）。
+- 安全边界：ESP 部署仅在明确批准、全量备份与回滚保障下执行；后续 live Preboot/固件/BootOrder 写入仍需明确批准；更新/信任工具已做 dry-run/SHA-256/回滚测试；不宣称 Sealed/SSV/FileVault/在线 OTA/SEP。
 
 ## 安全设计
 

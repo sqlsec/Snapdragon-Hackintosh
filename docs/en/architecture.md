@@ -59,11 +59,11 @@ Project updates use a deterministic tar image plus JSON manifest, with a host CL
 
 ## 26C62 status snapshot (2026-12-21)
 
-- Clean integration branch: 18 host tests pass; integrated 26C62 KC/ADT is built and staged. Ubuntu ESP deployment and physical validation remain **PENDING_USER**.
-- External 4K geometry/head-fetch/cursor fixes and battery signed-rate/EMA remaining-time fallback are staged in the next KC. Low-power CPU/GPU caps were verified directly on the running system.
-- The rebuilt NativeMetal bundle (`0a65110c…`, backup `c4b488cb…`) passes `gl_mipmap_test`; Weather's VFX/Swift crash is **not claimed fixed**. #41 4K HEVC decode remains `decOk=0` / VT-DS `-12903`; the `x1e-vtpv-dec-disabled` software-fallback toggle is verified.
-- Upstream #31–#33 fixes are included, but live probes still show ALS `ambient_light:0`/`reports=0`, early clock `Dec 2`, and AWDL/IPv4 residuals. #42 `repair-preboot` is verified on an offline root only; live Preboot was not written. CMIO has 0 active extensions pending PR #25 activation. PR #29 sleep stays disabled (`x1e_sleep_enable=0`); USB4 defaults off and U1 is 26C60-only (`X1E_USB4=0`, opt-in `x1e-usb4=7`).
-- Safety boundary: live ESP/Preboot/firmware/BootOrder writes require explicit approval, full backup and rollback; update/trust tooling is dry-run/SHA-256/rollback tested; Sealed/SSV/FileVault/online OTA/SEP are not claimed.
+- Clean integration branch: 18 host tests pass; integrated 26C62 KC `1955b26e…`/ADT `0158707a…` and CMIO maintenance TOML `e124835c…` were **deployed and booted 2026-12-21 UTC** via one approved Ubuntu Live session (full ESP backups pulled/verified, readback hashes, unchanged `BootOrder`/`BootNext`, 3 normal reboots). Remaining physical validation is **PENDING_USER**.
+- External 4K geometry/head-fetch/cursor fixes and battery signed-rate/EMA remaining-time fallback are in the deployed KC. Low-power CPU/GPU caps and AC-full battery fields were verified directly on the new KC; SAC DM72u 4K and unplug/charge tests remain **PENDING_USER**.
+- The rebuilt NativeMetal bundle (`0a65110c…`, backup `c4b488cb…`) is paired with the new KC and passes `gl_mipmap_test`; Weather's VFX/Swift crash and an observed Photos `CAMetalLayer setPixelFormat` crash are **not claimed fixed**. #41 4K HEVC decode remains `decOk=0` / VT-DS `-12903`; the `x1e-vtpv-dec-disabled` software-fallback toggle is verified.
+- Upstream #31–#33 fixes are included, but live probes still show ALS `ambient_light:0`/`reports=0`, early clock `Dec 2`, and AWDL/IPv4 residuals. `IORTC`/platform-name now appear on the new ADT/KC; #42 `repair-preboot` is verified on an offline root only and live Preboot was not written. CMIO maintenance activation installed `[activated waiting for user]`; user toggle/verification is **PENDING_USER**. PR #29 sleep stays disabled (`x1e_sleep_enable=0`); USB4 defaults off and U1 is 26C60-only (`X1E_USB4=0`, opt-in `x1e-usb4=7`).
+- Safety boundary: ESP deployment was performed only with explicit approval, full backups and rollback; further live Preboot/firmware/BootOrder writes still require explicit approval; update/trust tooling is dry-run/SHA-256/rollback tested; Sealed/SSV/FileVault/online OTA/SEP are not claimed.
 
 ## Safety design
 

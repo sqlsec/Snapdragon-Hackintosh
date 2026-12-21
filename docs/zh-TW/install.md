@@ -471,7 +471,7 @@ bash tools/perf-suite/touch-cursor-diag.sh                   # #39 觸控/游標
 python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # 日誌簽章計數與脫敏
 ```
 
-目前整合分支狀態：18 項 host tests 通過，整合 26C62 KC/ADT 已暫存。外接 4K 幾何/取幀/游標修正與電池帶符號電流/EMA 剩餘時間回退待新 KC 開機驗證；低電量模式 CPU/GPU 上限已在執行系統上直接驗證。NativeMetal bundle `0a65110c…` 通過 `gl_mipmap_test`（舊備份 `c4b488cb…`），不宣稱 Weather 的 VFX/Swift 崩潰已修；#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`，`x1e-vtpv-dec-disabled` 軟體回退開關已實測。上游 #31–#33 修正後仍有 ALS `ambient_light:0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；#42 `repair-preboot` 僅在離線根目錄測試（live Preboot 未改）；CMIO 仍為 0 個啟用延伸功能，待 PR #25 啟用；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 維持 opt-in 且 U1 僅 26C60（`X1E_USB4=0`）。Ubuntu Live ESP 寫入與實體驗證為 **PENDING_USER**，需備份/還原；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
+目前整合分支狀態：18 項 host tests 通過；整合 26C62 KC/ADT + CMIO 維護 TOML（`macos-cmio`，`lp-sip0=2051`，預設仍 `macos-dp`）已於 **2026-12-21 UTC 經一次核准 Ubuntu Live 會話部署並啟動**（全量 ESP 備份、讀回雜湊、`BootOrder`/`BootNext` 未改、3 次正常重開機）。低電量模式 CPU/GPU 上限與 AC 滿電電池欄位已在新 KC 直接驗證；SAC DM72u 4K 外接與拔電測試仍為 **PENDING_USER**。NativeMetal bundle `0a65110c…` 與新 KC 配對通過 `gl_mipmap_test`（舊備份 `c4b488cb…`），不宣稱 Weather 的 VFX/Swift 崩潰或觀察到的 Photos `CAMetalLayer setPixelFormat` 崩潰已修；#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`，`x1e-vtpv-dec-disabled` 軟體回退開關已實測。上游 #31–#33 修正後仍有 ALS `ambient_light:0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；新 ADT/KC 已出現 `IORTC`/platform-name；#42 `repair-preboot` 僅在離線根目錄測試（live Preboot 未改）；CMIO 延伸功能已安裝為 `[activated waiting for user]`，使用者啟用/驗證為 **PENDING_USER**；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 維持 opt-in 且 U1 僅 26C60（`X1E_USB4=0`）。其它實體驗證為 **PENDING_USER**；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
 
 ## 10. 還原與疑難排解
 
