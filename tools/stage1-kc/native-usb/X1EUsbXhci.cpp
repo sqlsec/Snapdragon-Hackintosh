@@ -19,12 +19,11 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDInterface.h>
 #include <kern/clock.h>
-#if X1E_USB_TOUCH_TEST
 #include <sys/sysctl.h>
-#endif
 #include "X1EUsbTouch.h"
 #include "X1EUsbXhciABI.h"
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1EBoardPower.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -332,6 +331,11 @@ static void usbU3GuardianThread(void *, wait_result_t)
     }
 
     for (;;) {
+        X1EPlatformShared *sh = x1ePlatformShared();
+        if (sh && __atomic_load_n(&sh->systemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(500);
+            continue;
+        }
         for (uint32_t i = 0; i < 3u; i++) {
             volatile uint32_t *base = bases[i];
             if (!base || capLens[i] < 0x20u) continue;
@@ -551,6 +555,193 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
 
 } // namespace
 
+
+// M2: USB xHCI 4 档自适应轮询退避（1ms -> 4ms -> 16ms -> 50ms，系统睡眠 500ms 停触 MMIO），消灭 3000 次/秒空转唤醒
+static volatile uint32_t gUsbIdleBackoff = 1u;
+static volatile uint64_t gUsbPollWakeups[3] = { 0, 0, 0 };
+static volatile uint64_t gUsbPollEvents[3]  = { 0, 0, 0 };
+static volatile uint32_t gUsbPollCurMs[3]   = { 1u, 1u, 1u };
+static bool gUsbIdleSysctlsRegistered = false;
+
+// Campaign B1: DWC3 USB3 睡眠期时钟门控与 U2/U3 SUSPHY 恢复（默认 2 已实机验证，可 boot-arg/sysctl 热退回 0..1）
+static volatile uint32_t gUsbSleepMode = 2u;
+static volatile uint32_t gUsbSleepActive = 0u;
+static volatile uint64_t gUsbSleepEntries = 0ULL;
+static volatile uint64_t gUsbWakeEntries = 0ULL;
+static volatile uint32_t gUsbHaltedMask = 0u;
+static x1e_board_pwr::Dwc3SleepSave gDwc3SleepSave[3] = {};
+
+static uint32_t x1eUsbMmioRd32(void *ctx, uint32_t off)
+{
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
+    return mmioRead32(base, off);
+}
+
+static void x1eUsbMmioWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(ctx);
+    mmioWrite32(base, off, val);
+}
+
+static void x1eUsbDelayUs(void *, uint32_t us)
+{
+    IODelay(us);
+}
+
+static void x1eUsbPreSleep()
+{
+    const uint32_t mode = __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gUsbSleepActive, 1u, __ATOMIC_RELEASE);
+    if (mode == 0u)
+        return;
+
+    uint32_t haltedMask = 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+            kControllers[i].phys, kDwc3ProbeBytes, kIODirectionInOut);
+        if (!md) continue;
+        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+        md->release();
+        if (!map) continue;
+
+        volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        uint32_t capLen = mmioRead32(base, 0x00u) & 0xFFu;
+        uint32_t maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xFFu;
+        bool hasConn = false;
+        if (capLen >= 0x20u && capLen <= 0x100u && maxPorts > 0u && maxPorts <= 16u) {
+            for (uint32_t p = 0u; p < maxPorts; ++p) {
+                if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u) {
+                    hasConn = true;
+                    break;
+                }
+            }
+        }
+
+        x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+        x1e_board_pwr::dwc3EnterSleep(bus, mode, hasConn, gDwc3SleepSave[i]);
+        if (gDwc3SleepSave[i].haltedXhci)
+            haltedMask |= (1u << i);
+        map->release();
+    }
+    __atomic_store_n(&gUsbHaltedMask, haltedMask, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gUsbSleepEntries, 1ULL, __ATOMIC_RELAXED);
+    if (X1EPlatformShared *sh = x1ePlatformShared())
+        __atomic_fetch_or(&sh->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
+    IOLog("[x1e-usb] PreSleep DWC3 gate done (mode=%u halted_mask=%#x)\n", mode, haltedMask);
+}
+
+static void x1eUsbPostWake()
+{
+    uint32_t restored = 0u;
+    for (int i = 2; i >= 0; --i) {
+        if (!gDwc3SleepSave[i].saved)
+            continue;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+            kControllers[i].phys, kDwc3ProbeBytes, kIODirectionInOut);
+        if (!md) continue;
+        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+        md->release();
+        if (!map) continue;
+
+        volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+        x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i]);
+        restored |= (1u << static_cast<uint32_t>(i));
+        map->release();
+    }
+    __atomic_store_n(&gUsbHaltedMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUsbSleepActive, 0u, __ATOMIC_RELEASE);
+    if (restored != 0u) {
+        __atomic_add_fetch(&gUsbWakeEntries, 1ULL, __ATOMIC_RELAXED);
+        IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x)\n", restored);
+    }
+}
+
+static int x1eUsbSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val < 0 || val > 2)
+        return EINVAL;
+    __atomic_store_n(&gUsbSleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    IOLog("[x1e-usb] debug.x1e_usb_sleep_mode -> %d\n", val);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_sleep_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbSleepModeSysctl, "I",
+                  "X1E Campaign B1: DWC3 sleep gate (0=off, 1=SUSPHY+ClkGate, 2=+halt idle xHCI)");
+
+static int x1eUsbSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    char buf[256];
+    int n = snprintf(
+        buf, sizeof(buf),
+        "mode=%u active=%u sleep_ok=%llu wake_ok=%llu halted_mask=%#x c0(gctl=%#x,p2=%#x,p3=%#x)",
+        __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbSleepEntries, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbWakeEntries, __ATOMIC_RELAXED)),
+        __atomic_load_n(&gUsbHaltedMask, __ATOMIC_ACQUIRE),
+        gDwc3SleepSave[0].origGctl, gDwc3SleepSave[0].origPhy2, gDwc3SleepSave[0].origPipe3);
+    if (n < 0)
+        return EIO;
+    size_t outLen = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) + 1u : sizeof(buf);
+    return SYSCTL_OUT(req, buf, outLen);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_sleep_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbSleepStatsSysctl, "A",
+                  "X1E Campaign B1: DWC3 sleep clock/PHY gating telemetry");
+
+static int x1eUsbIdleBackoffSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gUsbIdleBackoff, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gUsbIdleBackoff, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_idle_backoff,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbIdleBackoffSysctl, "I",
+                  "X1E M2: USB xHCI adaptive poll backoff (0=1ms fixed, 1=1/4/16/50ms)");
+
+static int x1eUsbIdleStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    char buf[256];
+    int n = snprintf(
+        buf, sizeof(buf),
+        "backoff=%u bus0(w=%llu ev=%llu cur=%ums) bus1(w=%llu ev=%llu cur=%ums) bus2(w=%llu ev=%llu cur=%ums)",
+        __atomic_load_n(&gUsbIdleBackoff, __ATOMIC_ACQUIRE),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollWakeups[0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollEvents[0], __ATOMIC_RELAXED)),
+        __atomic_load_n(&gUsbPollCurMs[0], __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollWakeups[1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollEvents[1], __ATOMIC_RELAXED)),
+        __atomic_load_n(&gUsbPollCurMs[1], __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollWakeups[2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUsbPollEvents[2], __ATOMIC_RELAXED)),
+        __atomic_load_n(&gUsbPollCurMs[2], __ATOMIC_RELAXED));
+    if (n < 0)
+        return EIO;
+    size_t outLen = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) + 1u : sizeof(buf);
+    return SYSCTL_OUT(req, buf, outLen);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_idle_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbIdleStatsSysctl, "A",
+                  "X1E M2: USB xHCI adaptive poll wakeup and event telemetry");
+
 // ---------------------------------------------------------------------------
 // X1EUsbXhciNub: minimal IOService provider for AppleUSBXHCI
 // ---------------------------------------------------------------------------
@@ -717,7 +908,24 @@ void X1EUsbXhciNub::pollLoop()
         }
     }
 
+    const uint32_t idx = (fBusNum < 3u) ? fBusNum : 0u;
+    uint32_t idleMs = 0u;
     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&gUsbPollWakeups[idx], 1ULL, __ATOMIC_RELAXED);
+        X1EPlatformShared *shared = x1ePlatformShared();
+        const bool sysSleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
+        if (sysSleeping) {
+            // M3: 系统睡眠期间彻底停止触碰 xHCI MMIO，拉长静默等待至 500 ms 并标记 USB 静默位
+            if (idx == 0u)
+                __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUsbPollCurMs[idx], 500u, __ATOMIC_RELAXED);
+            IOSleep(500);
+            continue;
+        } else if (shared && idx == 0u &&
+                   (__atomic_load_n(&shared->sleepQuiesceMask, __ATOMIC_RELAXED) & (1u << 4)) != 0u) {
+            __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 4), __ATOMIC_RELEASE);
+        }
+        bool hadEvent = false;
         for (int s = 0; s < 3; s++) {
             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
                 bool fire = true;
@@ -734,6 +942,8 @@ void X1EUsbXhciNub::pollLoop()
                     }
                 }
                 if (fire) {
+                    hadEvent = true;
+                    __atomic_add_fetch(&gUsbPollEvents[idx], 1ULL, __ATOMIC_RELAXED);
                     IOInterruptAction fn = fIrq[s].handler;
                     OSObject *tgt = fIrq[s].target;
                     void *ref = fIrq[s].refCon;
@@ -745,7 +955,27 @@ void X1EUsbXhciNub::pollLoop()
                 }
             }
         }
-        IOSleep(1);
+        uint32_t sleepMs = 1u;
+        if (hadEvent) {
+            idleMs = 0u;
+            sleepMs = 1u;
+        } else if (__atomic_load_n(&gUsbIdleBackoff, __ATOMIC_ACQUIRE) != 0u) {
+            if (idleMs < 200u)
+                sleepMs = 1u;
+            else if (idleMs < 1000u)
+                sleepMs = 4u;
+            else if (idleMs < 3000u)
+                sleepMs = 16u;
+            else
+                sleepMs = 50u;
+            if (idleMs < 10000u)
+                idleMs += sleepMs;
+        } else {
+            idleMs = 0u;
+            sleepMs = 1u;
+        }
+        __atomic_store_n(&gUsbPollCurMs[idx], sleepMs, __ATOMIC_RELAXED);
+        IOSleep(sleepMs);
     }
 
     if (map)
@@ -1286,6 +1516,13 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
             gUsbTouchTestRegistered = true;
         }
 #endif
+        if (!gUsbIdleSysctlsRegistered) {
+            sysctl_register_oid(&sysctl__debug_x1e_usb_idle_backoff);
+            sysctl_register_oid(&sysctl__debug_x1e_usb_idle_stats);
+            sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_mode);
+            sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_stats);
+            gUsbIdleSysctlsRegistered = true;
+        }
         self->logUsbDiagnostics(tags[i]);
     }
     self->release();
@@ -1443,7 +1680,15 @@ bool X1EUsbManager::start(IOService *provider)
     uint32_t enableHost = 1;
     uint32_t touchMode = 0;
     PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
+    uint32_t backoff = 1u;
+    if (PE_parse_boot_argn("x1e-usb-idle-backoff", &backoff, sizeof(backoff)))
+        __atomic_store_n(&gUsbIdleBackoff, backoff ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t usbSleep = 0u;
+    if (PE_parse_boot_argn("x1e-usb-sleep", &usbSleep, sizeof(usbSleep)) && usbSleep <= 2u)
+        __atomic_store_n(&gUsbSleepMode, usbSleep, __ATOMIC_RELEASE);
     if (auto *shared = x1ePlatformSharedInit()) {
+        __atomic_store_n(&shared->usbPreSleepFn, x1eUsbPreSleep, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->usbPostWakeFn, x1eUsbPostWake, __ATOMIC_RELEASE);
         __atomic_store_n(&shared->displayTouchMode, touchMode <= 2u ? int(touchMode) : 0, __ATOMIC_RELEASE);
         const char *classes[] = {"IOUSBHostDevice", "IOHIDDevice", "IOHIDEventService"};
         for (const char *name : classes) {

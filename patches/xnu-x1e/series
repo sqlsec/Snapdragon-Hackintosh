@@ -42,3 +42,4 @@
 0042-x1e-enable-config-volfs.patch
 0043-x1e-dev-no-assertions.patch
 0044-x1e-mockfs-small-typenum.patch
+0045-x1e-deep-sleep-psci-rpmh-pdc.patch
