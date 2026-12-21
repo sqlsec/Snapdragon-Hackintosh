@@ -49,7 +49,7 @@ static void feed(YogaStatusPopoverController *c, double totalGiB, double swapGiB
                             .clusterCount = 3, .cpuTempValid = YES, .cpuTempC = 45, .speedLimitValid = YES,
                             .speedLimitPct = 100, .loadValid = YES, .load = { 11.5, 1.2, 0.9 }, .swapValid = YES,
                             .swapUsedBytes = (uint64_t)(swapGiB * gib), .pressureValid = YES,
-                            .pressureLevel = pressure, .addressInterface = "en10", .address = "192.168.177.200",
+                            .pressureLevel = pressure, .addressInterface = "en10", .address = "192.0.2.10",
                             .gpuIrqActive = NO, .gpuTempValid = YES, .gpuTempC = 38, .skinTempValid = YES,
                             .skinTempC = 40, .gpuFreqValid = YES, .gpuCurValid = YES, .gpuCurMhz = 390,
                             .gpuMaxMhz = 1250, .gpuLimitMhz = 1250,
