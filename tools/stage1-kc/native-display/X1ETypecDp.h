@@ -1125,6 +1125,33 @@ static inline bool fastMirrorMode(const uint8_t edid[128], const VideoMode &pref
     return false;
 }
 
+/* If the sink's preferred DTD cannot be driven on the trained link, fall back to
+ * CEA-861 VIC 16 (1920x1080@60), which virtually every DP display accepts. The
+ * mirror path letterboxes the full internal image instead of cropping it. */
+static inline bool mirrorFallbackMode(const VideoMode &preferred, VideoMode &out)
+{
+    if (preferred.hdisplay == 1920u && preferred.vdisplay == 1080u) return false;
+    out = VideoMode{};
+    out.pclkKhz = 148500u;
+    out.hdisplay = 1920u; out.hsyncStart = 2008u; out.hsyncEnd = 2052u; out.htotal = 2200u;
+    out.vdisplay = 1080u; out.vsyncStart = 1084u; out.vsyncEnd = 1089u; out.vtotal = 1125u;
+    out.hNeg = false;
+    out.vNeg = false;
+    return true;
+}
+
+/* Modes that the secondary X1EExternalDisplay framebuffer may publish through
+ * the independent external head. This is intentionally a capability bound,
+ * not a sink allow-list: the CYS 2560x1600@144 path remains the validated
+ * multi-rate case, while generic DP sinks can publish their preferred mode
+ * (e.g. SAC DM72u 3840x2160@60). */
+static inline bool externalHeadModeSupported(const VideoMode &mode)
+{
+    return mode.pclkKhz > 0u && mode.pclkKhz <= 600000u &&
+           mode.hdisplay >= 1280u && mode.hdisplay <= 4096u &&
+           mode.vdisplay >= 720u && mode.vdisplay <= 2304u;
+}
+
 static inline bool cta144Mode(const uint8_t *edid, uint32_t length, const VideoMode &preferred, VideoMode &out)
 {
     if (!edid || length < 256u || !edid[126] || preferred.hdisplay != 2560u || preferred.vdisplay != 1600u)
@@ -1497,15 +1524,48 @@ static inline bool dpuMirrorCrop(uint32_t imgW, uint32_t imgH, uint32_t outW, ui
 
 struct MirrorReport {
     uint32_t ctl0Layer = 0, ctlLayer = 0, imgSize = 0, sx = 0, sy = 0, w = 0, h = 0;
+    uint32_t outW = 0, outH = 0, outX = 0, outY = 0;
     uint32_t vbifLimBefore = 0, vbifLimAfter = 0, vbifHaltBefore = 0, vbifHaltAfter = 0;
     uint32_t lmOp = 0, intfCfg = 0, panelFmt = 0;
 };
 
+struct MirrorFitRect {
+    uint32_t x = 0, y = 0, w = 0, h = 0;
+};
+
+/* Aspect-fit the internal image into a target mode without cropping and without
+ * upscaling. The full internal framebuffer is preserved; unused output area is
+ * filled by the mixer border (pillarbox/letterbox). Downscaling is validated for
+ * 1920x1080 and 2560x1600; 3840x2160 keeps the source at 1:1 centred in the 4K
+ * timing because the DPU mirror scaler path is only validated for downscale. */
+static inline bool dpuMirrorFitRect(uint32_t imgW, uint32_t imgH, uint32_t targetW, uint32_t targetH,
+                                    MirrorFitRect &r)
+{
+    if (!imgW || !imgH || !targetW || !targetH || imgW > 5120u || imgH > 4096u ||
+        targetW > 3840u || targetH > 2160u) return false;
+    uint32_t w = 0u, h = 0u;
+    if (uint64_t(imgW) * targetH <= uint64_t(imgH) * targetW) {
+        h = targetH;
+        w = static_cast<uint32_t>(uint64_t(imgW) * targetH / imgH);
+    } else {
+        w = targetW;
+        h = static_cast<uint32_t>(uint64_t(imgH) * targetW / imgW);
+    }
+    if (w > imgW || h > imgH) { w = imgW; h = imgH; }
+    w &= ~1u;
+    h &= ~1u;
+    if (!w || !h || w > targetW || h > targetH) return false;
+    uint32_t x = ((targetW - w) / 2u) & ~1u;
+    uint32_t y = ((targetH - h) / 2u) & ~1u;
+    if (x + w > targetW || y + h > targetH) return false;
+    r = {x, y, w, h};
+    return true;
+}
+
 static inline bool dpuMirrorFit(uint32_t width, uint32_t height, uint32_t targetWidth, uint32_t targetHeight)
 {
-    return width && height && targetWidth && targetHeight && width <= 5120u && height <= 4096u &&
-           targetWidth <= 2560u && targetHeight <= 4096u && width >= targetWidth && width <= 2u * targetWidth &&
-           width * targetHeight == height * targetWidth;
+    MirrorFitRect r{};
+    return dpuMirrorFitRect(width, height, targetWidth, targetHeight, r);
 }
 
 static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32_t source, uint32_t target)
@@ -1607,11 +1667,16 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
     const uint32_t glyphWidth = glyph & 0xffffu, glyphHeight = glyph >> 16;
     const uint32_t clipLeft = left < 0 ? uint32_t(-left) : 0u;
     const uint32_t clipTop = top < 0 ? uint32_t(-top) : 0u;
-    const uint32_t destLeft = left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth;
-    const uint32_t destTop = top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight;
+    const uint32_t lmOut = mdp[(kMdpLm2 + kLmOutSize) / 4u];
+    const uint32_t mixerW = lmOut & 0xffffu, mixerH = lmOut >> 16;
+    const uint32_t displayW = (opts & kMirOptSplit) ? mixerW * 2u : mixerW;
+    const uint32_t fitX = displayW > width ? (displayW - width) / 2u : 0u;
+    const uint32_t fitY = mixerH > height ? (mixerH - height) / 2u : 0u;
+    const uint32_t destLeft = (left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth) + fitX;
+    const uint32_t destTop = (top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight) + fitY;
     const bool show = (mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] & 1u) &&
         glyphWidth <= 128u && glyphHeight <= 128u && clipLeft < glyphWidth && clipTop < glyphHeight &&
-        destLeft < width && destTop < height;
+        destLeft < fitX + width && destTop < fitY + height;
     const uint32_t active = mdp[control + kCtlFetchActive / 4u];
     const bool staged = (active & 2u) != 0;
     if (!show && !staged) return;
@@ -1670,18 +1735,29 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
         rep.imgSize = ((src >> 16) << 16) | ((src & 0xFFFFu) * 2u);
     }
     const uint32_t imgW = rep.imgSize & 0xFFFFu, imgH = rep.imgSize >> 16;
-    dpuMirrorCrop(imgW, imgH, m.hdisplay, m.vdisplay, !(opts & kMirOptCropOrigin), rep.sx, rep.sy, rep.w, rep.h);
-    const bool scale = !dma && (opts & kMirOptScale) && dpuMirrorFit(imgW, imgH, m.hdisplay, m.vdisplay);
+    MirrorFitRect fit{};
+    const bool scale = !dma && (opts & kMirOptScale) &&
+        dpuMirrorFitRect(imgW, imgH, m.hdisplay, m.vdisplay, fit);
     if (scale) {
         rep.sx = rep.sy = 0u;
         rep.w = imgW;
         rep.h = imgH;
+        rep.outX = fit.x;
+        rep.outY = fit.y;
+        rep.outW = fit.w;
+        rep.outH = fit.h;
+    } else {
+        dpuMirrorCrop(imgW, imgH, m.hdisplay, m.vdisplay, !(opts & kMirOptCropOrigin), rep.sx, rep.sy, rep.w, rep.h);
+        rep.outX = rep.outY = 0u;
+        rep.outW = rep.w;
+        rep.outH = rep.h;
     }
     const uint32_t pipeCount = dual ? 2u : 1u;
     const uint32_t srcWidth = rep.w / pipeCount;
-    const uint32_t dstWidth = (scale ? m.hdisplay : rep.w) / pipeCount;
+    const uint32_t dstWidth = rep.outW / pipeCount;
     const uint32_t srcSize = (rep.h << 16) | srcWidth;
-    const uint32_t outSize = ((scale ? uint32_t(m.vdisplay) : rep.h) << 16) | dstWidth;
+    const uint32_t outSize = (rep.outH << 16) | dstWidth;
+    const uint32_t mixerWidth = split ? m.hdisplay / 2u : m.hdisplay;
     for (uint32_t part = 0; !borderOnly && part < pipeCount; ++part) {
         const uint32_t pipe = dma ? kMdpDma1 : (dual && !part ? kMdpVig2 : kMdpVig3);
         W(pipe + kSsppClkCtrl, R(kMdpVig0 + kSsppClkCtrl));
@@ -1692,7 +1768,11 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
         W(pipe + kSsppImgSize, rep.imgSize);
         W(pipe + kSsppSrcXy, (rep.sy << 16) | (rep.sx + part * srcWidth));
         W(pipe + kSsppOutSize, outSize);
-        W(pipe + kSsppOutXy, part * dstWidth);
+        const uint32_t outX = scale
+            ? ((split && dual) ? rep.outX + part * dstWidth : rep.outX)
+            : part * dstWidth;
+        const uint32_t outY = scale ? rep.outY : 0u;
+        W(pipe + kSsppOutXy, (outY << 16) | outX);
         if (!dma) dpuMirrorScaler(mdp, pipe, srcSize, outSize);
         for (uint32_t c = 0; c < 3u; ++c) {            /* SW pixel extension: none, fetch the rectangle */
             W(pipe + 0x100u + 0x10u * c, 0u);
@@ -1703,7 +1783,6 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
 
     /* LM_2: LM_0's blend configuration, full-width output, left mixer */
     rep.lmOp = opaque ? 2u : (R(kMdpLm0 + kLmOpMode) & ~(1u << 31));
-    const uint32_t mixerWidth = split ? m.hdisplay / 2u : m.hdisplay;
     for (uint32_t side = 0; side <= static_cast<uint32_t>(split); ++side) {
         const uint32_t base = side ? kMdpLm3 : kMdpLm2;
         for (uint32_t off = 0x20u; off < kLmCopyEnd; off += 4u) W(base + off, R(kMdpLm0 + off));
@@ -1764,6 +1843,7 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
     if (!borderOnly && opaque) rep.ctlLayer = kCtlBorderOut | (2u << kCtlVig3Shift);
     if (!borderOnly && dma) rep.ctlLayer = kCtlBorderOut | (2u << 21);
     if (!borderOnly && dual) rep.ctlLayer |= ((rep.ctlLayer >> kCtlVig3Shift) & 7u) << 6;
+    if (scale && (rep.outW < m.hdisplay || rep.outH < m.vdisplay)) rep.ctlLayer |= kCtlBorderOut;
     const uint32_t C = mirrorCtl(opts);
     W(C + kCtlTop, kCtlTopVideoGroup);
     W(C + kCtlLayerLm2, rep.ctlLayer);
@@ -2761,6 +2841,28 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
             return EINVAL;
         }
         vm = high;
+    }
+    if (desktop && hz == 0u) {
+        TuParams probe{};
+        const bool fits = vm.hdisplay <= 3840u && vm.vdisplay <= 2160u &&
+            dpComputeTu(vm.pclkKhz, 24u, st->linkLanes, st->linkMbps, probe);
+        if (!fits) {
+            VideoMode fallback{};
+            if (!mirrorFallbackMode(vm, fallback) ||
+                !dpComputeTu(fallback.pclkKhz, 24u, st->linkLanes, st->linkMbps, probe)) {
+                snprintf(st->status, sizeof(st->status), "desktop err=no_mode_for_link");
+                return EINVAL;
+            }
+            DpRate rate{};
+            if (!dpRateFor(st->linkMbps, rate) ||
+                !rcgComputeMn(rate.vcoDivKhz, fallback.pclkKhz, pixelNumerator, pixelDenominator)) {
+                snprintf(st->status, sizeof(st->status), "desktop err=fallback_rcg");
+                return EINVAL;
+            }
+            vm = fallback;
+            st->pixM = pixelNumerator;
+            st->pixN = pixelDenominator;
+        }
     }
     volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
     IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);

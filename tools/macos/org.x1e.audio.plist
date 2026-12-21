@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.x1e.audio</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/x1e-audio-boot.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/x1e-audio-launchd.out</string>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/x1e-audio-launchd.err</string>
+</dict>
+</plist>

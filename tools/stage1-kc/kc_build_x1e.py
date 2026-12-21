@@ -23,7 +23,7 @@ exec(compile(source, spec.origin, "exec"), module.__dict__)
 layout = json.loads(SEGADDRS_JSON.read_text())
 module.DATA_CONST_START = layout["DATA_CONST_START"]
 module.DATA_START = layout["DATA_START"]
-native_273 = os.environ.get("X1E_KC_PROFILE") == "26C60"
+native_273 = os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C62")
 
 
 def page_shift_slot(path):

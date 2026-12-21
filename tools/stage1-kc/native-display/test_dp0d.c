@@ -194,7 +194,7 @@ int main(void)
     simulate(failTraining);
     assert(sim.attempts == 2 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
-    assert(sim.starts == 3 && sim.probes == 15 && sim.releases == 3 && !sim.activations);
+    assert(sim.starts == 3 && sim.probes == 12 && sim.releases == 3 && !sim.activations);
     simulate(changeDuringTraining);
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1);
     simulate(manual);

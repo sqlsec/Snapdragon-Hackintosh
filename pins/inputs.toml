@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: MIT
+# Auditable source/input pins for the YOGA 83ED (X1E-78-100) port.
+# Keep hashes/commits current when a build input changes; never put Apple,
+# vendor firmware, serial numbers or personal paths in this file.
+schema = 1
+verified_at = "2026-12-20"
+
+[[inputs]]
+id = "project"
+kind = "project"
+url = "https://github.com/sqlsec/Snapdragon-Hackintosh"
+commit = "f3b09b6423285ada8f43e8861f366564e156e82c"
+license = "MIT"
+redistributable = true
+notes = "Original project work; third-party portions keep their own SPDX header/license."
+
+[[inputs]]
+id = "native-metal"
+kind = "source"
+url = "https://github.com/UniXNU/NativeMetal"
+commit = "f884d7ea60213e366d6b3da4d3427ac151b41ad2"
+observed_main = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+license = "MIT"
+redistributable = true
+used_by = "tools/stage4-native-metal/prepare-sources-on-mac.sh"
+notes = "v59/RGhA/gl-mipmap-targetinfo patches are applied locally; observed main is recorded for upgrade tracking, not used by the pinned build."
+
+[[inputs]]
+id = "mesa"
+kind = "source"
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+license = "MIT"
+redistributable = true
+used_by = "tools/stage4-native-metal/prepare-sources-on-mac.sh"
+notes = "Static compiler archives only; mesa-85fda3b-x1e-ir3.patch keeps the upstream license."
+
+[[inputs]]
+id = "unixnu"
+kind = "source"
+url = "https://github.com/UniXNU/UniXNU"
+commit = "60f73051caf28c05c8833412d10a07d5dab2943e"
+license = "BSD-2-Clause-Patent"
+redistributable = true
+used_by = "tools/fetch-refs.sh; tools/build-unixnu-efi.sh"
+notes = "Pinned in tools/fetch-refs.sh; package/ is used by the UEFI build."
+
+[[inputs]]
+id = "darwinboot"
+kind = "source"
+url = "https://github.com/UniXNU/DarwinBoot"
+commit = "5243c68ec332a227fe3680cd5da6d5a0e127035c"
+license = "BSD-2-Clause-Patent"
+redistributable = true
+used_by = "tools/fetch-refs.sh"
+notes = "patches/efi/* apply at this commit."
+
+[[inputs]]
+id = "unixnu-xiaomipad8pro"
+kind = "reference-pin"
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "223b22cc92e5acff648c715b906cb41df5c450a1"
+license = "BSD-2-Clause-Patent"
+redistributable = true
+used_by = "tools/stage1-kc/build-kc-x1e.sh (xhci ABI generator/fixtures)"
+notes = "Only the ABI data/generator is consumed; no device constants are copied into YOGA sources."
+
+[[inputs]]
+id = "ath12kwifi"
+kind = "source"
+url = "https://github.com/UniXNU/Ath12kWifi"
+commit = "61c3fac122ccfdc54c4adc70eae93c545918928c"
+license = "GPL-2.0-only"
+redistributable = true
+used_by = "tools/stage5-wifi/prepare-ath12k.sh"
+notes = "Separate GPL-2.0-only component; Linux/mac80211/wpa_supplicant sources are locked further by its tools/source-lock.json. Do not mix GPL source into MIT/BSD/APSL files."
+
+[[inputs]]
+id = "macOS-DroidVM"
+kind = "build-host-input"
+url = "https://github.com/Droid-VM/macOS-DroidVM"
+commit = "local checkout (patches verified on k27 base 2681bf7)"
+license = "No license granted by upstream"
+redistributable = false
+used_by = "tools/stage1-kernel/prepare-tree.sh (DVM_DIR); tools/stage1-kc/kc_layout_x1e.py"
+notes = "Used locally as a build host/reference only. Do not copy or redistribute its source or patches."
+
+[[inputs]]
+id = "onepluspad-2pro-macos"
+kind = "reference-only"
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "190aa67ffd3069f0e4b33e0123f2e9b8c246e615"
+license = "See upstream repository; reference only"
+redistributable = false
+used_by = "docs/onepluspad-2pro-macos-INDEX.md; local analysis"
+notes = "Read-only architecture/test reference for SM8750. No board values, firmware, calibration or device identity may be transplanted."
+
+[[inputs]]
+id = "apple-macos-26c62-ipsw"
+kind = "apple-proprietary-input"
+url = "https://ipsw.me/"
+license = "Apple EULA; no redistribution"
+redistributable = false
+used_by = "tools/build-trustcache.py; tools/stage1-kc/build-kc-x1e.sh"
+notes = "User must download the 26C62 UniversalMac IPSW. Kernelcache/trust cache/modules extracted from it stay local and are never committed."
+
+[[inputs]]
+id = "acpi-and-firmware-83ed"
+kind = "vendor-proprietary-input"
+license = "Vendor / platform firmware; no redistribution"
+redistributable = false
+used_by = "local-recovery/26c62/firmware/83ED; deployment staging"
+notes = "GPU/ADSP/CDSP and other 83ED firmware are read locally on the device or from the user's package. Never commit firmware blobs, calibration data or private keys."
+
+[[inputs]]
+id = "local-26c62-artifacts"
+kind = "local-artifact"
+license = "Project licenses plus non-redistributable Apple/vendor inputs"
+redistributable = false
+used_by = "local-recovery/26c62/goal-staging"
+notes = "Built KC/ADT/gpuaddon/trustcache and evidence are local release candidates; hashes live beside the artifacts, not in git."

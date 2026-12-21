@@ -36,7 +36,7 @@ case ${1:-} in
     install) ;;
     *) fail 'Usage: runtime.sh install | restore' ;;
 esac
-[[ $(sw_vers -buildVersion) == 26C60 ]] || fail 'Only tested with 26C60.'
+case $(sw_vers -buildVersion) in 26C60|26C62) ;; *) fail 'Only tested with 26C60/26C62.' ;; esac
 sysctl -n debug.x1e_cdsp_stats | grep -q 'activeNpu=0 ' || fail 'CDSP driver unavailable or in use.'
 for f in "$fw/qccdsp8380.mbn" "$fw/cdsp_dtbs.elf" "$out/libx1e_npu_skel.so"; do
     [[ -s $f ]] || fail "Missing $f"

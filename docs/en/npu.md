@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/npu.md) · [繁體中文](../zh-TW/npu.md) · **English**
 
-Use a spare Yoga Slim 7x 83ED with 32 GB, macOS 27.3 (26C60), a trusted administrator account and a [working recovery path](install.md). Run commands from the repository root at the same commit on each machine. Stop on error.
+Use a spare Yoga Slim 7x 83ED with 32 GB, macOS 27.3 (26C60 or 26C62), a trusted administrator account and a [working recovery path](install.md). Run commands from the repository root at the same commit on each machine. Stop on error.
 
 ## Measured baselines and limitations
 
@@ -138,7 +138,7 @@ This Yoga already ran custom services. We restored the original bundle, runtime,
 
 ## 1. Linux build and offline tests
 
-Use the `26C60` kernel and drivers from this branch per [installation](install.md) steps 6.1 and 7. Back up the ESP and GPT first, keep Windows and Linux available and use one-shot BootNext only. Never write firmware partitions. The default `legacy` profile lacks this driver. The commands below create local files only. Install Clang with Hexagon support, LLD, LLVM tools, C++17, ASan, UBSan and QEMU with v73 support.
+Use the `26C60` or `26C62` kernel and drivers from this branch per [installation](install.md) steps 6.1 and 7. Back up the ESP and GPT first, keep Windows and Linux available and use one-shot BootNext only. Never write firmware partitions. The default `legacy` profile lacks this driver. The commands below create local files only. Install Clang with Hexagon support, LLD, LLVM tools, C++17, ASan, UBSan and QEMU with v73 support.
 
 ```bash
 git rev-parse HEAD
@@ -320,7 +320,7 @@ sudo bash tools/cdsp-npu/runtime.sh restore
 
 ## Updating existing startup jobs and rolling back
 
-Use this only on an 83ED running 26C60 with a working VPU driver and matching NPU services already installed. Verify that `org.x1e.cdsp-npu` runs `x1e-cdsp-npu-boot.sh` once at load and `com.x1e.npud` runs `x1e-npud-launch.sh`. Keep the original boot entry and a recovery kernel. Use this procedure separately from the foreground steps in section 3.
+Use this only on an 83ED running 26C60 or 26C62 with a working VPU driver and matching NPU services already installed. Verify that `org.x1e.cdsp-npu` runs `x1e-cdsp-npu-boot.sh` once at load and `com.x1e.npud` runs `x1e-npud-launch.sh`. Keep the original boot entry and a recovery kernel. Use this procedure separately from the foreground steps in section 3.
 
 Run `sudo bash tools/cdsp-npu/manage-boot.sh install`. It backs up both wrappers in `/private/var/db/x1e-cdsp-boot.previous` and replaces them for the next boot. The plists and enabled states stay intact. To roll back, run `sudo bash tools/cdsp-npu/manage-boot.sh restore`. The Yoga passed installation, duplicate rejection, hash-checked rollback and reinstallation.
 

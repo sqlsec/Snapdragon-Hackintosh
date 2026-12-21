@@ -42,6 +42,7 @@
 #include "X1EDpuPcc.h"
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
+#include "X1ELowPower.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
@@ -420,6 +421,9 @@ private:
     volatile uint32_t fExternalIrqBit = 0;
     void setExternalVsync(bool enabled);
     uint32_t fExternalWidth = 0, fExternalHeight = 0;
+    char fExternalMfg[4] = {};
+    uint32_t fExternalProduct = 0;
+    char fExternalName[14] = {};
     x1e_typec_dp::ExternalTimings fExternalTimings{};
     IOReturn switchExternalRate(uint32_t hz);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
@@ -1587,6 +1591,7 @@ static x1e_tsens::Snapshot gX1ETsensLastSnap = {};
 static volatile int32_t gX1EThermalLimitC = 95;
 static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(806MHz+GPU390)
 static volatile uint32_t gX1EThermalMaxLvl = 12u;
+static volatile int32_t gX1ELowPowerMode = 0; // debug.x1e_lowpower (mirrors macOS Low Power Mode; default off)
 
 static bool x1eCpuFreqEnsureMappedLocked()
 {
@@ -1947,7 +1952,9 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
             }
             sGpuThermalOpp = gpuThermalOpp;
         }
-        __atomic_store_n(&x1e_gpu_thermal_max_opp, gpuThermalOpp, __ATOMIC_RELEASE);
+        const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+        const int32_t effectiveGpuOpp = x1e_lowpower::clampGpu(gpuThermalOpp, lowPower);
+        __atomic_store_n(&x1e_gpu_thermal_max_opp, effectiveGpuOpp, __ATOMIC_RELEASE);
     }
 
     x1e_tsens::Snapshot copy = gX1ETsensLastSnap;
@@ -2061,6 +2068,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
+    const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    thermalMaxLvl = x1e_lowpower::clampCpu(thermalMaxLvl, lowPower);
 
     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
     bool uiActive = (frames != gX1ECpuGovLastFrames);
@@ -2237,15 +2246,17 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | 
 
 static int x1eCpuFreqClustersSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "c0=%ukHz(%u%%) c1=%ukHz(%u%%) c2=%ukHz(%u%%) thr=%d",
+    char buf[192];
+    snprintf(buf, sizeof(buf), "c0=%ukHz(%u%%) c1=%ukHz(%u%%) c2=%ukHz(%u%%) thr=%d lp=%d gpuMaxOpp=%d",
              __atomic_load_n(&gX1EClusterCurKhz[0], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[0], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterCurKhz[1], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[1], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterCurKhz[2], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[2], __ATOMIC_RELAXED),
-             __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED));
+             __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED),
+             __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_RELAXED),
+             __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_clusters, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -2265,6 +2276,28 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c1_khz, CTLTYPE_INT | CTLFLAG_RD
                   nullptr, 1, x1eCpuFreqClusterKhzSysctl, "I", "X1E CPU cluster 1 current frequency (kHz)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c2_khz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 2, x1eCpuFreqClusterKhzSysctl, "I", "X1E CPU cluster 2 current frequency (kHz)");
+
+static int x1eLowPowerSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gX1ELowPowerMode, val, __ATOMIC_RELEASE);
+    (void)x1eTsensSampleAndUpdate();
+    x1eWakeCpuGovAsync();
+    char buf[128];
+    snprintf(buf, sizeof(buf), "enabled=%d cpuMaxLvl=%u gpuMaxOpp=%d", val,
+             x1e_lowpower::clampCpu(__atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE), val != 0),
+             __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_ACQUIRE));
+    if (gX1EDisplay) gX1EDisplay->setProperty("X1ELowPower", buf);
+    IOLog("[x1e-lowpower] %s\n", buf);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lowpower, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eLowPowerSysctl, "I",
+            "X1E low-power ceiling switch (0=off, 1=cap CPU/GPU below thermal; readback)");
 
 // ============================================================================
 // X1E80100 CPUCP SCMI Vendor Protocol 0x80 MEMLAT (DDR/LLCC/DDR_QOS scaling)
@@ -4650,8 +4683,14 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
 #endif
         __atomic_store_n(&gX1ECpuGovSleeping, 0, __ATOMIC_RELEASE);
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
-        if (gX1ECpuFreqReady && gov >= 1)
-            (void)x1eCpuFreqSetAllClustersKhz(gov == 2 ? gX1ECpuMaxKhz : 2515200u);
+        if (gX1ECpuFreqReady && gov >= 1) {
+            uint32_t wakeKhz = (gov == 2) ? gX1ECpuMaxKhz : 2515200u;
+            if (__atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0) {
+                const uint32_t capLvl = x1e_lowpower::clampCpu(12u, true);
+                if (wakeKhz > kX1EOppKhz[capLvl]) wakeKhz = kX1EOppKhz[capLvl];
+            }
+            (void)x1eCpuFreqSetAllClustersKhz(wakeKhz);
+        }
         if (shared) {
             if (auto gpuFn = __atomic_load_n(&shared->gpuPostWakeFn, __ATOMIC_ACQUIRE))
                 gpuFn();
@@ -4724,6 +4763,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c2_khz);
+    sysctl_register_oid(&sysctl__debug_x1e_lowpower);
     sysctl_register_oid(&sysctl__debug_x1e_memlat);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
@@ -5186,6 +5226,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
+            sysctl_unregister_oid(&sysctl__debug_x1e_lowpower);
             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
@@ -9557,9 +9598,15 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     } else {
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+        /* 1080p fallback mirror uses a single 1920-wide VIG_3 output; keeping the
+         * split LM path together with the DMA1 hardware cursor overlay produced a
+         * flashing horizontal line on the external sink while dragging windows.
+         * A single mixer output was validated stable at 60 fps with the cursor on. */
+        if (st->mode.hdisplay == 1920u && st->mode.vdisplay == 1080u)
+            opts &= ~kMirOptSplit;
         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
-            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
-            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+            fExternalHead->fDpuRefreshGate && externalHeadModeSupported(st->mode) &&
+            opts == kDesktopOptions;
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
@@ -9567,7 +9614,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
-        const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
+        const bool supported = st->mode.hdisplay <= 3840u && st->mode.vdisplay <= 2160u &&
             (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
         if (rc != 0) {
@@ -9616,9 +9663,10 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
                                !(fsr & kDpuSmmuFaultMask) && fDpuUnderrunCount == undInt0;
             snprintf(st->status, sizeof(st->status),
                      "mirror %s port=%u intf=%u opt=0x%x te=%u frames/s=%u line=%u->%u und0=%d intr=0x%x flush=0x%x fsr=0x%x undInt=%llu "
-                     "src=%ux%u+%u+%u img=0x%x ctl0L=0x%x extL=0x%x lmOp=0x%x cfg=0x%x fmt=0x%x vbif(lim %x->%x halt %x->%x) %s %s",
+                     "src=%ux%u+%u+%u dst=%ux%u+%u+%u img=0x%x ctl0L=0x%x extL=0x%x lmOp=0x%x cfg=0x%x fmt=0x%x vbif(lim %x->%x halt %x->%x) %s %s",
                      valid ? "on" : "failed", st->portIndex, hw.intf, opts, te, f1 - f0, l0, l1, (intr & hw.underrun) ? 1 : 0, intr, flush, fsr,
-                     (unsigned long long)(fDpuUnderrunCount - undInt0), rep.w, rep.h, rep.sx, rep.sy, rep.imgSize,
+                     (unsigned long long)(fDpuUnderrunCount - undInt0), rep.w, rep.h, rep.sx, rep.sy,
+                     rep.outW, rep.outH, rep.outX, rep.outY, rep.imgSize,
                      rep.ctl0Layer, rep.ctlLayer, rep.lmOp, rep.intfCfg, rep.panelFmt, rep.vbifLimBefore, rep.vbifLimAfter,
                      rep.vbifHaltBefore, rep.vbifHaltAfter, dh, err);
             snapshot(true);
@@ -10455,10 +10503,16 @@ bool XnuDisplay::createDisplayAttributes()
         }
         if (!timingsOk)
             break;
-        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
-              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
+        const bool genericExternal = fPanel && fExternalMfg[0] && strcmp(fExternalMfg, "CYS") != 0;
+        const char *productMfg = fPanel ? (genericExternal ? fExternalMfg : "CYS") : "APP";
+        const uint32_t productId = fPanel ? (fExternalProduct ? fExternalProduct : 0xbc5au) : 0xa068u;
+        const char *productName = fPanel
+            ? ((genericExternal && fExternalName[0]) ? fExternalName : "TYPEC")
+            : "Built-in PROLED XDR Display";
+        if (!(appendString(product, "ManufacturerID", productMfg) &&
+              appendNumber(product, "ProductID", productId) &&
               appendNumber(product, "SerialNumber", displaySerial) &&
-              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
+              appendString(product, "ProductName", productName) &&
               appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
               appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
             break;

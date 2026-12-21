@@ -880,6 +880,53 @@ void testDpuMirror()
     assert(dpuMirrorCrop(1920u, 1200u, 2560u, 1600u, true, sx, sy, w, h) && sx == 0u && w == 1920u && h == 1200u);
 
     /* Enable on a register mock */
+    assert(dpuMirrorFit(2944u, 1840u, 1920u, 1080u));
+    assert(dpuMirrorFit(2944u, 1840u, 2560u, 1440u));
+    assert(dpuMirrorFit(2944u, 1840u, 3840u, 2160u));
+    MirrorFitRect fitRect{};
+    assert(dpuMirrorFitRect(2944u, 1840u, 1920u, 1080u, fitRect) &&
+           fitRect.x == 96u && fitRect.y == 0u && fitRect.w == 1728u && fitRect.h == 1080u);
+    assert(dpuMirrorFitRect(2944u, 1840u, 3840u, 2160u, fitRect) &&
+           fitRect.x == 448u && fitRect.y == 160u && fitRect.w == 2944u && fitRect.h == 1840u);
+    /* Real SAC DM72u block 0 captured from the 83ED: preferred 3840x2160@60, 594 MHz. */
+    static const uint8_t dm72u[128] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x4c, 0x23, 0x65, 0x27, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x23, 0x01, 0x04, 0xb5, 0x3c, 0x21, 0x78, 0xf9, 0x8d, 0xc5, 0xae, 0x4f, 0x42, 0xad, 0x23,
+        0x0d, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0xd1, 0xc0, 0x81, 0x80, 0x71, 0x4f, 0xa9, 0xc0, 0xb3, 0x00,
+        0xb3, 0x3c, 0xd1, 0xfc, 0x95, 0x00, 0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58,
+        0x4a, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0xa0, 0xff,
+        0xff, 0x95, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x44,
+        0x4d, 0x37, 0x32, 0x75, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff,
+        0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x02, 0x1f,
+    };
+    EdidSummary dm{};
+    assert(parseEdidBlock0(dm72u, dm) && strcmp(dm.mfg, "SAC") == 0 && dm.product == 0x2765u &&
+           dm.hActive == 3840u && dm.vActive == 2160u && dm.pixelClkKhz == 594000u);
+    VideoMode preferred{};
+    assert(videoModeFromEdid(dm, preferred) && preferred.hdisplay == 3840u &&
+           preferred.vdisplay == 2160u && preferred.pclkKhz == 594000u);
+    assert(externalHeadModeSupported(preferred));
+    {
+        TuParams tu{};
+        assert(dpComputeTu(preferred.pclkKhz, 24u, 4u, 5400u, tu) && tu.ratioPpm > 800000u);
+    }
+    VideoMode cys{};
+    cys.pclkKhz = 535620u; cys.hdisplay = 2560u; cys.vdisplay = 1600u;
+    assert(externalHeadModeSupported(cys));
+    VideoMode tooBig = preferred;
+    tooBig.hdisplay = 5120u;
+    assert(!externalHeadModeSupported(tooBig));
+    tooBig = preferred;
+    tooBig.pclkKhz = 650000u;
+    assert(!externalHeadModeSupported(tooBig));
+    VideoMode fallback{};
+    assert(mirrorFallbackMode(preferred, fallback) && fallback.hdisplay == 1920u &&
+           fallback.vdisplay == 1080u && fallback.pclkKhz == 148500u);
+    preferred.hdisplay = 2560u; preferred.vdisplay = 1600u;
+    assert(mirrorFallbackMode(preferred, fallback));
+    preferred.hdisplay = 1920u; preferred.vdisplay = 1080u;
+    assert(!mirrorFallbackMode(preferred, fallback));
+
     static uint32_t mdp[0x8F000 / 4];
     static uint32_t vbif[0x2008 / 4];
     memset(mdp, 0, sizeof(mdp));
@@ -943,7 +990,7 @@ void testDpuMirror()
     assert(mdp[(kMdpIntf0 + kIntfTimingEn) / 4] == 0u && mdp[(kMdpCtl2 + kCtlIntfActive) / 4] == 0u);
     assert((mdp[(kMdpCtl2 + kCtlFlush) / 4] & (1u << 17)) != 0u);
     assert(dpuMirrorFit(2944, 1840, 2560, 1600));
-    assert(!dpuMirrorFit(2944, 1840, 2560, 1440));
+    assert(dpuMirrorFit(2944, 1840, 2560, 1440));
     assert(!dpuMirrorFit(2944, 1840, 0, 0));
     const uint32_t flags = kMirOptSplit | kMirOptOpaque | kMirOptMisr | kMirOptScale;
     dpuMirrorEnable(mdp, vbif, m, flags, rep);

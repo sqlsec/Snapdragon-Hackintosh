@@ -103,6 +103,7 @@ static int setStream(int mode)
     uint8_t *acc = calloc((size_t)OW * OH, 4u);
     CFAbsoluteTime tick = CFAbsoluteTimeGetCurrent();
     while (self.running) {
+      @autoreleasepool {
         const int want = self.bars ? 2 : 1;
         if (mode != want) {
             if (mode) setStream(0);
@@ -144,6 +145,11 @@ static int setStream(int mode)
             isp->exposure = 1.0f;
         }
         NSMutableData *px = [NSMutableData dataWithLength:(size_t)OW * OH * 4u];
+        if (!px || !px.mutableBytes) {
+            [self status:@"frame allocation failed"];
+            usleep(100000);
+            continue;
+        }
         x1e_isp_process(isp, raw, h->stride, h->width, h->height, (h->width - OW) / 2, (h->height - OH) / 2, OW, OH,
                         px.mutableBytes, OW * 4u, X1E_ISP_BGRA, self.mirror);
         /* dark scene (digital boost after the sensor's maxima): average over a few frames */
@@ -180,6 +186,7 @@ static int setStream(int mode)
             frames = 0;
             tick = now;
         }
+      }
     }
     setStream(0);
     CGColorSpaceRelease(cs);

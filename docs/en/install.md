@@ -21,7 +21,8 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
    - [6.3 Lower menu bar](#compact-menubar)
 7. [Deploy and boot](#7-deploy-and-boot)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
-9. [Recovery and troubleshooting](#9-recovery-and-troubleshooting)
+9. [Updating without reinstalling](#9-updating-without-reinstalling)
+10. [Recovery and troubleshooting](#10-recovery-and-troubleshooting)
 
 ---
 
@@ -44,7 +45,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
   - `qcom/gen70500_gmu.bin`, `qcom/gen70500_sqe.fw` (GPU, from linux-firmware)
   - `qcom/x1e80100/LENOVO/83ED/` (GPU ZAP, ADSP, CDSP, …, from your distro's X1E support package or extracted from the Windows drivers)
   - `ath12k/WCN7850/hw2.0/` and `qca/` (Wi-Fi / Bluetooth, from linux-firmware)
-- The macOS **27.3 (26C60)** UniversalMac IPSW. **26C60** is the tested baseline ([Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) notes that `ipsw.me` now defaults `27.3` queries to `26C62`). If you use `26C62` or another point build, generate the matching `trustcache` (`X1E_MACOS_BUILD=custom`) and verify `vma2` kernelcache symbols from the same IPSW—do not mix builds with `26C60`. [blacktop/ipsw](https://github.com/blacktop/ipsw) lists the latest download URL:
+- The macOS **27.3 (26C62)** UniversalMac IPSW. **26C62** is the tested baseline ([Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) notes that `ipsw.me` now defaults `27.3` queries to `26C62`). If you use `26C60` or another point build, generate the matching `trustcache` (`X1E_MACOS_BUILD=custom`) and verify `vma2` kernelcache symbols from the same IPSW—do not mix builds with `26C62`. [blacktop/ipsw](https://github.com/blacktop/ipsw) lists the latest download URL:
 
 ```bash
 ipsw download ipsw --macos --version 27.3 --urls
@@ -111,20 +112,20 @@ Follow DroidVM's `REPO-LAYOUT.md` for these two steps:
 | Build environment | `scripts/setup-env.py toolchain`, `x12377`, `sources` | `toolchains/`, `out/x12377/`, `out/k27/xnu` |
 | Apple kernelcache | `scripts/product.py inputs` with DroidVM's own `configs/macos-27.2-26B123.json` | `out/kc/kc27.bin` |
 
-- The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison.
+- The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C62` profile uses matching 27.3 drivers. `26C62-control` uses the 27.2 drivers for comparison.
 - DroidVM has no license, so this project does not ship any of its code or patches. The maintainer's local changes to it are host tweaks only: the distribution's LLVM path, no Darling / AppleClang, and `-Wno-unused-but-set-global` for newer clang. Which Apple kexts the KC keeps (`tools/stage1-kc/kc-keep-x1e.txt`) and the `__BOOTDATA` segment layout are handled by `build-kc-x1e.sh` itself, so DroidVM's `kc-keep.txt` and `kc27-layout.py` need no changes.
 
 ### 4.2 System disk (made on an Apple Silicon Mac)
 
 The system disk is **not** made with DroidVM's `product.py disk`. What the maintainer did (measured):
 
-1. On the Mac, install a VM with [tart](https://github.com/cirruslabs/tart) from a `UniversalMac_27.3_26C60_Restore.ipsw` you downloaded yourself. This runs Apple's own installer (Virtualization.framework). Keep the disk no larger than `pA` from step 3:
+1. On the Mac, install a VM with [tart](https://github.com/cirruslabs/tart) from a `UniversalMac_27.3_26C62_Restore.ipsw` you downloaded yourself. This runs Apple's own installer (Virtualization.framework). Keep the disk no larger than `pA` from step 3:
 
    ```bash
-   tart create x1e-mac --from-ipsw UniversalMac_27.3_26C60_Restore.ipsw --disk-size 100
+   tart create x1e-mac --from-ipsw UniversalMac_27.3_26C62_Restore.ipsw --disk-size 100
    ```
 
-   The resulting `~/.tart/vms/x1e-mac/disk.img` has the full Apple Silicon layout. Partition 1 is the iBootSystemContainer, holding three volumes (iSCPreboot, xART, Hardware), all made by Apple's installer; this project does not build them. Partition 2 is the main APFS container (System, Data, and Preboot with the cryptexes). Partition 3 is Recovery, which is not needed. The maintainer first installed an earlier build and later upgraded it offline to 26C60 on the Mac. Installing from the 26C60 IPSW directly should give the same result (inferred).
+   The resulting `~/.tart/vms/x1e-mac/disk.img` has the full Apple Silicon layout. Partition 1 is the iBootSystemContainer, holding three volumes (iSCPreboot, xART, Hardware), all made by Apple's installer; this project does not build them. Partition 2 is the main APFS container (System, Data, and Preboot with the cryptexes). Partition 3 is Recovery, which is not needed. The maintainer first installed an earlier build and later upgraded it offline to 26C62 on the Mac. Installing from the 26C62 IPSW directly should give the same result (inferred).
 2. Customize the Data volume with [xnulinux](https://github.com/AFK-surf/xnulinux)'s `scripts/mk-macvm-disk.sh` (GPL-2.0, runs on the Mac). It sets up:
    - the local user and automatic login, with Setup Assistant skipped;
    - daemons for missing hardware turned off;
@@ -216,10 +217,10 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-ath12k.sh` clones UniXNU/Ath12kWifi at the pinned commit `61c3fac`, applies [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch) (the AWDL / AirDrop engine and WCN7850 datapath fixes), downloads the locked Linux and wpa_supplicant sources and lays out `build/ath12k/src`. The X1EWifi driver and wpa_supplicant are both built from it.
 - `build-kc-x1e.sh` compiles the kernel and every native kext, links them with Apple's kexts into `build/efi/kc-x1e.macho`, and writes the `.adt` (device tree, which carries your serial) and the `.gpuaddon` (Wi-Fi / Bluetooth firmware package).
 - `build-kc-x1e.sh` clones Apple's open-source [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) headers into `build/` by itself (APSL; point `IONETWORKING_DIR` at a copy you already have).
-- `X1E_MACOS_BUILD=custom` skips the hash check that only matches the maintainer's own 26C60 trust cache. The trust cache must be from the same macOS build as the system disk, so make it from the IPSW used in 4.2. Keep it in your local `build/`; don't commit or share it:
+- `X1E_MACOS_BUILD=custom` skips the hash check that only matches the maintainer's own 26C62 trust cache. The trust cache must be from the same macOS build as the system disk, so make it from the IPSW used in 4.2. Keep it in your local `build/`; don't commit or share it:
 
 ```bash
-tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw
+tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw
 ```
 
   It extracts three trust caches from the IPSW (StaticTrustCache, plus the Cryptex1 SystemOS and AppOS ones) and writes them to `build/efi/kc-x1e.macho.trustcache`.
@@ -228,32 +229,32 @@ tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw
 
 > The build scripts refuse to run while a hosted `xnu.ko` is loaded, so a heavy build can't freeze the host.
 
-### 6.1 Optional 26C60 kernel and drivers
+### 6.1 Optional 26C62 kernel and drivers
 
-After preparing dependencies and the source tree, substitute the following for the default KC build. For an existing tree, back up local edits and recreate it with `FORCE=1 tools/stage1-kernel/prepare-tree.sh` to apply 0040–0042. Extract `kernelcache.release.vma2` from your 27.3 IPSW, decompress the LZFSE payload inside IM4P and save it as `build/26C60/kc-26C60-vma2.bin`. The build checks its SHA-256. For camera support, first export `X1E_CAMERA_LINUX` pointing to a local Linux v7.3.8 source root. The build reads two hardware register specifications and generates tables in the build directory.
+After preparing dependencies and the source tree, substitute the following for the default KC build. For an existing tree, back up local edits and recreate it with `FORCE=1 tools/stage1-kernel/prepare-tree.sh` to apply 0040–0042. Extract `kernelcache.release.vma2` from your 27.3 IPSW, decompress the LZFSE payload inside IM4P and save it as `build/26C62/kc-26C62-vma2.bin`. The build checks its SHA-256. For camera support, first export `X1E_CAMERA_LINUX` pointing to a local Linux v7.3.8 source root. The build reads two hardware register specifications and generates tables in the build directory.
 
 ```bash
-profile=26C60
-tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --out "build/xnu-x1e/$profile/efi/kc-x1e.macho.trustcache"
+profile=26C62
+tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw --out "build/xnu-x1e/$profile/efi/kc-x1e.macho.trustcache"
 X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 ```
 
-For the control, set `profile` to `26C60-control` and repeat both commands with the input from step 4.1. Each profile writes to `build/xnu-x1e/<profile>/efi/`. Back up as in step 2 and use `sudo tools/deploy-esp.sh --kc-profile 26C60` in step 7 to select the experimental build. To roll back, boot Linux and use the default command with a prepared `legacy` build. The first hardware boot had an unexpected reset. See [measurements](benchmarks.md).
+For the control, set `profile` to `26C62-control` and repeat both commands with the input from step 4.1. Each profile writes to `build/xnu-x1e/<profile>/efi/`. Back up as in step 2 and use `sudo tools/deploy-esp.sh --kc-profile 26C62` in step 7 to select the experimental build. To roll back, boot Linux and use the default command with a prepared `legacy` build. The first hardware boot had an unexpected reset. See [measurements](benchmarks.md).
 
 - **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. To query or adjust charge thresholds from the CLI, compile and ad-hoc sign `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` on the Yoga. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
-- **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. Without a paid Apple Developer signing certificate, the following ad-hoc activation flow has been measured on two Yoga 83ED (`26C60`) units:
+- **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. System camera access requires signing and approval in System Settings; activation under default settings remains unverified. Without a paid Apple Developer signing certificate, the following ad-hoc activation flow has been measured on two Yoga 83ED (`26C60`) units:
   1. Keep your default `unixnu.toml` entry (`lp-sip0=2050`) untouched and add a non-default maintenance entry changing only `lp-sip0=2050` to `lp-sip0=2051` (sets `CSR_ALLOW_UNTRUSTED_KEXTS`, allowing `sysextd` to accept ad-hoc signing without enabling `systemextensionsctl developer on`).
   2. To prevent `WindowServer` from aborting in `CASecureIndicatorLayer` when rendering the privacy indicator without an `ExclaveOS` cryptex, mount `/System/Volumes/Preboot` read-write and symlink the stock system framework (no Apple binaries modified; `Preboot` remounts read-only automatically on reboot):
      `sudo ln -s /System/Library/PrivateFrameworks/SILManagerAssets.framework /System/Volumes/Preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/PrivateFrameworks/SILManagerAssets.framework` (create parent directories with `mkdir -p` first).
   3. Boot the temporary `lp-sip0=2051` entry once, run `"/Applications/X1E Camera Extension.app/Contents/MacOS/X1ECameraInstaller"`, and enable **X1E Camera** in System Settings → General → Login Items & Extensions → Camera Extensions.
   4. Reboot back into the unchanged default `lp-sip0=2050` entry: `systemextensionsctl list` retains `[activated enabled]` and enumerates `X1E FaceTime HD Camera`, with zero permanent SIP downgrade.
-- **NPU experiments**. Both 26C60 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch. [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
+- **NPU experiments**. Both 26C62 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch. [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
 
 <a id="dynamic-island"></a>
 
 **Experimental GPU dependency tracking** is off by default. Page-table recycling and the larger buffer limit work without it. For cross-ring diagnostics only, add `x1e-gpu-raw=1` to a separate test entry. Heavy concurrent work can cause the dependency wait to time out and reject a submission. Check `X1EGpuRawWaitTimeout` in IORegistry. Remove the option and reboot to restore the normal path. Explicit fences remain active in both modes.
 
-### 6.2 Optional on-demand Dynamic Island (26C60 only)
+### 6.2 Optional on-demand Dynamic Island (26C62 only)
 
 **Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).
 
@@ -295,14 +296,14 @@ sudo umount "$SYS" && hdiutil detach /dev/diskN
 ```bash
 out=build/efi
 export X1E_MACOS_BUILD=custom
-tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw \
+tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw \
   --extra build/dynamic-island/MenuBarAgent.module \
   --out "$out/kc-x1e.macho.trustcache"
 ```
 
-Check for `26C60` and `4 modules` in the output. Back up the ESP and GPT as in step 2 and deploy the selected profile as in step 7. Rebuild the cache after each re-sign. Keep the image, app and cache local.
+Check for `26C62` and `4 modules` in the output. Back up the ESP and GPT as in step 2 and deploy the selected profile as in step 7. Rebuild the cache after each re-sign. Keep the image, app and cache local.
 
-**Verify and roll back.** In Terminal on the Yoga running macOS, expect `26C60`, `Mac17,11` and a process ID, respectively.
+**Verify and roll back.** In Terminal on the Yoga running macOS, expect `26C62`, `Mac17,11` and a process ID, respectively.
 
 ```bash
 sw_vers -buildVersion
@@ -394,6 +395,7 @@ Reboot and the UniXNU menu appears:
 
 - **For the first boot, pick `macOS 27 (safe …)`**: CPU rendering, 60 Hz, the fewest drivers.
 - Once you're on the desktop and have installed the GPU plugin, switch to the default `macOS 27 (90 Hz, native GPU)`.
+- For a fully enabled Yoga, install the USB-C display services and camera tools, append `x1e-camera=3` to the `macos-dp` entry, and set `[boot] default = "macos-dp"`. Keep `macos` (non-DP/camera fallback) and `macos-safe` (CPU graphics fallback). The menu waits `timeout = 8` seconds; use the arrow keys to choose another entry.
 
 The first boot prints a lot of verbose logging; that's expected. To boot macOS again later, run `sudo efibootmgr --bootnext <number>` from Linux, or choose "UniXNU (macOS)" in the firmware boot menu (F12 at power-on).
 
@@ -408,20 +410,84 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 | **GPU acceleration** | On a Mac (Apple Silicon or Intel `x86_64`), run `MAC_HOST=<your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh` once (fetches NativeMetal `f884d7e` and Mesa `85fda3b`, applies the `v59` patches and builds Mesa), then `MAC_HOST=<your Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` to build `NativeAdrenoMetalV2.bundle`, then install it with `TARGET=user@<Yoga IP> tools/macos/install-native-metal.sh` |
 | **External displays / touch monitors** | On a Mac, run `clang -O2 -arch arm64 -o x1e-dp0d tools/stage1-kc/native-display/x1e-dp0d.c`. Copy `x1e-dp0d` and `x1e-display-ready.sh` to `/usr/local/libexec/` on the Yoga and `org.x1e.dp0.plist` and `org.x1e.display-ready.plist` to `/Library/LaunchDaemons/` (owner `root:wheel`), then pick `macOS 27 (90 Hz, native GPU, USB-C displays)` in the boot menu. All 3 USB-C ports drive DP monitors; a touch monitor needs just one cable |
 | **Wi-Fi** | In Terminal on the Yoga: `sysctl -b debug.x1e_wifi_install > /tmp/i.sh && sudo sh /tmp/i.sh`, then pick a network from the menu bar |
-| **Bluetooth** | On a Mac or in macOS on the Yoga, run `tools/stage5-bt/build-bluetool-macos.sh`, then on the Yoga install `sudo install -o root -g wheel -m 755 build/stage5-bt/x1e-bluetool /usr/local/libexec/x1e-bluetool` (if cross-compiled on Linux, ad-hoc sign on the target with `sudo codesign -s - -f /usr/local/libexec/x1e-bluetool`) and `sudo install -o root -g wheel -m 644 tools/stage5-bt/org.x1e.bluetool.plist /Library/LaunchDaemons/org.x1e.bluetool.plist`, then run `sudo launchctl disable system/com.apple.BlueTool && sudo launchctl bootout system /System/Library/LaunchDaemons/com.apple.BlueTool.plist 2>/dev/null; sudo launchctl enable system/org.x1e.bluetool && sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.bluetool.plist && sudo launchctl kickstart -k system/com.apple.bluetoothd` (without this, stock `BlueTool` exits with code `1` and leaves Bluetooth stuck at `Address: NULL / State: Off`) |
-| **Audio / sensor firmware** | Copy `/lib/firmware/qcom/x1e80100/LENOVO/83ED/` to `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/` in macOS |
+| **Bluetooth / BLE** | On a Mac or in macOS on the Yoga, run `tools/stage5-bt/build-bluetool-macos.sh`. Install `build/stage5-bt/x1e-bluetool` to `/usr/local/libexec/` (if cross-compiled on Linux, ad-hoc sign on the target with `sudo codesign -s - -f /usr/local/libexec/x1e-bluetool`) and `tools/stage5-bt/org.x1e.bluetool.plist` to `/Library/LaunchDaemons/` as `root:wheel`. Before loading it, take the Mach service from Apple: `sudo launchctl disable system/com.apple.BlueTool && sudo launchctl bootout system /Library/LaunchDaemons/com.apple.BlueTool.plist 2>/dev/null; sudo launchctl enable system/org.x1e.bluetool && sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.bluetool.plist` (or reboot). Select Bluetooth in Control Center and verify `system_profiler SPBluetoothDataType` reports `State: On` and a device can pair; BLE/AirDrop also depend on this. |
+| **Audio / sensor firmware** | Copy `/lib/firmware/qcom/x1e80100/LENOVO/83ED/` to `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/` in macOS. The shipped full-desktop entry leaves the kernel audio engine dormant (default `x1e-audio=1`): add `x1e-adsp-pas=2 x1e-audio=3` to its boot args, or at runtime run `sysctl -w debug.x1e_adsp_pas=2`, wait until `debug.x1e_adsp_pas` is 12 (GLINK up), run `sysctl -w debug.x1e_audio_ctrl=50`, wait for `debug.x1e_audio_status` `st=70`, and restart `coreaudiod` so `X1EAudioHAL` attaches. |
+| **Low Power Mode ceilings (optional)** | On a Mac, run `tools/macos/build-lowpowerd-macos.sh`. Install `/usr/local/libexec/x1e-lowpowerd` and `tools/macos/org.x1e.lowpowerd.plist` as `root:wheel`, then bootstrap the daemon; it mirrors `NSProcessInfo.lowPowerModeEnabled` into `debug.x1e_lowpower`. The 26C62 KC applies the existing validated ceilings (CPU level 8 = 2515.2 MHz, GPU OPP 2 = 390 MHz) only below the TSENS thermal caps; read back with `sysctl debug.x1e_lowpower debug.x1e_cpufreq_clusters`. Without the daemon, use `sudo sysctl -w debug.x1e_lowpower=1` / `=0` for a controlled test (reboot clears it). |
 | **Audio HAL / video acceleration** | On a Mac, run `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` and `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **Stand-in daemon & Apple Account (`x1e-absentd`)** | `k27-deny-exec` in `config/unixnu.toml` redirects `mobileactivationd`, `ospredictiond`, `dasd` and `watchdogd` to `/usr/local/libexec/x1e-absentd` so their Mach service connections close immediately. Run `tools/stage4-absentd/build.sh` on a Mac or on the Yoga and install the signed binary with `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`; if migrating an older system image where `com.apple.mobileactivationd`, `com.apple.apsd` or `com.apple.fairplayd` were disabled in `launchd`, re-enable them with `sudo launchctl enable` (otherwise `akd` blocks for 60s × 3 waiting on synchronous XPC to `mobileactivationd` during Apple Account sign-in) |
 | **Shared Metal shader / PCM cache** | Optional: run `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` on macOS to pre-seed `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` for sandboxed apps (Chromium/WebKit), and `tools/stage4-native-metal/sync-shared-air-cache.sh` to share compiled IR3 shaders |
 
-## 9. Recovery and troubleshooting
+
+> **Denied-daemon stand-ins (`x1e-absentd`, required).** Build `tools/stage4-absentd/build.sh` on a Mac (or on Linux with `MACOS_SDK` pointing at a macOS SDK), install the output to `/usr/local/libexec/x1e-absentd` as `root:wheel` mode `755`, and sign it ad-hoc: `sudo codesign --force --sign - /usr/local/libexec/x1e-absentd`. Without this stand-in for `k27-deny-exec`, the denied daemons (`dasd`, `mobileactivationd`, `ospredictiond`) never answer their Mach services and apps such as Mail, Messages, Calendar, TV and Music hang on launch.
+
+## 9. Updating without reinstalling
+
+The host CLI `python3 tools/x1e-update.py` implements YGAP-01/02/03. It operates on directory trees, verifies SHA-256 on every file, supports `--dry-run`, and intentionally refuses real block devices for System/Preboot replacement. Run it from macOS or Ubuntu Live; if macOS cannot write the FAT ESP subtree, run it from Ubuntu Live against the mounted ESP.
+
+**Version check before and after any update.**
+
+```bash
+sw_vers -productVersion -buildVersion   # expect 27.3 / 26C62
+sysctl kern.osrelease                    # 27.3.0
+sysctl debug.x1e_fastrpc_status debug.x1e_als_status debug.x1e_dp0_status
+```
+
+**Same-version component update (does not write the Data volume).** Build a deterministic tar project image with its manifest, then plan and apply only to the target tree (ESP or a separate mounted project root). `--forbid-prefix` blocks Data paths; always dry-run and keep the backup.
+
+```bash
+python3 tools/x1e-update.py manifest build --tree <staged-project> --version 1.0 \
+  --build 26C62 --component project --out <staged>/project-manifest.json
+python3 tools/x1e-update.py image build --tree <staged-project> --version 1.0 \
+  --build 26C62 --component project --out <staged>/project.img
+python3 tools/x1e-update.py image verify --image <staged>/project.img --read-only
+python3 tools/x1e-update.py backup --root <mounted-target> --archive <backup>.tar \
+  --label pre-update --dry-run
+python3 tools/x1e-update.py plan-update --source <staged-project> --target <mounted-target> \
+  --forbid-prefix <mounted-data-root> --delete-extra --out plan.json
+python3 tools/x1e-update.py apply-update --plan plan.json --backup-dir <backup-dir> --dry-run
+python3 tools/x1e-update.py apply-update --plan plan.json --backup-dir <backup-dir>
+```
+
+Rollback is the inverse and is also dry-run first:
+
+```bash
+python3 tools/x1e-update.py rollback-update --backup-dir <backup-dir> --dry-run
+python3 tools/x1e-update.py rollback-update --backup-dir <backup-dir>
+```
+
+**Preserved-Data macOS version upgrade (offline roots only).** The tool replaces System and Preboot contents, fingerprints the Data tree before and after, and refuses overlapping or real block-device targets. Use it on a Tart VM or an explicitly mounted offline image; real-Yoga replacement requires the approved backup/`asr` procedure and is `PENDING_USER`.
+
+```bash
+python3 tools/x1e-update.py probe-layout --diskutil-plist layout.plist --out layout.json
+python3 tools/x1e-update.py plan-upgrade --layout layout.json --source-version 26C60 \
+  --target-version 26C62 --source-system <new-system> --source-preboot <new-preboot> \
+  --target-system <mnt-system> --target-preboot <mnt-preboot> \
+  --data-root <mnt-data> --backup-dir <backup-dir> --out upgrade-plan.json
+python3 tools/x1e-update.py apply-upgrade --plan upgrade-plan.json --dry-run
+python3 tools/x1e-update.py apply-upgrade --plan upgrade-plan.json
+python3 tools/x1e-update.py rollback-upgrade --backup-dir <backup-dir> --dry-run
+```
+
+**Backup, restore, trust cache and the cryptexd Preboot state directory (#42).**
+
+```bash
+python3 tools/x1e-update.py restore --archive <backup>.tar --target <mounted-target> --dry-run
+python3 tools/x1e-update.py trust scan --root <staged-project> --out trust-scan.json
+python3 tools/x1e-update.py trust module --from-scan trust-scan.json --out module.trustcache
+python3 tools/x1e-update.py trust verify-module module.trustcache
+python3 tools/x1e-update.py repair-preboot --root <mounted-preboot> --apply
+```
+
+`repair-preboot` creates the `com.apple.security.cryptexd` state directory (`0705`, `root:wheel`) that cryptexd otherwise tries to create on a read-only Preboot mount. Verify the target mount first; on the live system, run dry-run and confirm whether it is read-only before remounting. The same-version updater has not yet been exercised against this Yoga's live ESP; host tests and the offline-root fixture are verified, live deployment is marked `PENDING_USER` in the test package.
+
+## 10. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.
 - **Parallel Metal AIR-to-IR3 shader compiler tuning**: `NativeAdrenoMetalV2` defaults to 4 parallel AIR-to-IR3 compiler workers (`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`) and overlaps cold vertex/fragment stage compilation. Set `NATIVE_METAL_AIR_COMPILER_WORKERS=1` to serialize compilation for debugging, or `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` to tune idle worker teardown.
 - **Optional 3-port USB4 / Thunderbolt 4 (`X1E_USB4=1`)**: from Linux, extract and verify the local uC firmware from a **read-only** Windows mount (never committed to git): `tools/usb4/extract-uc-fw.sh <readonly-mount>/Windows/System32/drivers/QcUsb4Filter8380.sys`. Build with `X1E_KC_PROFILE=26C60 X1E_USB4=1 bash tools/stage1-kc/build-kc-x1e.sh`, and boot the `macos-usb4` entry with `x1e-usb4=7` in `config/unixnu.toml` (bitmask for ports 0/1/2; `verify_26c60.py --usb4-u1` checks `com.x1e.driver.Usb4`).
 - **Photos quits on launch or shows blank thumbnails ([community measurement #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5))**. `main` includes Photos/Color XR extended-range pixel fixes (PR #10, `b7acd86`), and the opt-in `X1E_PHOTOS_XR=1` build now also fixes blank All Photos / Months / Years thumbnails and speeds up NEON 554 writeback under Color LCD (see [Photos XR notes](../../tools/stage4-native-metal/photos/README.en.md); default remains `X1E_PHOTOS_XR=0`). On older builds encountering `unsupported extended range format`, temporarily switch the internal display from Color LCD to sRGB IEC61966-2.1, launch Photos, and decline window restoration.
-- **16 GiB 83ED memory layout ([community measurement #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9))**. Community measurement on a 16 GiB Yoga Slim 7x (83ED) shows the same `dram-base` (`0x880000000`) with physical DRAM spanning `0x800000000 .. 0xC00000000` (vs `0x800000000 .. 0x1000000000` on 32 GiB). Adjust the upper window bound accordingly and verify on hardware.
-- **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The current ADT assumes the 12 cores, three clusters and 32 GiB DRAM layout of the 83ED; X1P-42-100 and 16 GiB porting reports are tracked in #7.
+- **16 GiB 83ED memory layout ([community measurement #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9))**. Community measurement on a 16 GiB Yoga Slim 7x (83ED) shows the same `dram-base` (`0x880000000`) with physical DRAM spanning `0x800000000 .. 0xC00000000` (vs `0x800000000 .. 0x1000000000` on 32 GiB). Select the `83ed-16` profile via `build_x1e_adt.py --board-profile 83ed-16` (single source `boards/yoga-83ed.toml`; `tools/test_board_profile.py` validates both layouts) and verify on hardware before booting that unit.
+- **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The default `83ed-32` profile assumes 12 cores, three clusters and 32 GiB DRAM; use `--board-profile 83ed-16` for the 16 GiB 83ED layout (pending hardware verification). X1P-42-100 and other porting reports are tracked in #7.
 
 - **Clock stays at `2026-12-02` after cold boot (measured)**. Without hardware RTC readback, `ArmDTPlatform` boots with a `2026-12-02` floor until `timed` syncs via NTP. If a local proxy runs in **TUN + Fake-IP** mode, bypass UDP 123 (`DST-PORT,123,DIRECT`) and add `time.apple.com`, `time.asia.apple.com`, `time.euro.apple.com`, and `time*.g.aaplimg.com` to `fake-ip-filter`; otherwise NTP times out on Fake-IP addresses.
 - **Changing the login password in System Settings fails with error `5103` (measured)**. Without an Apple SEP, `SecureToken` is unavailable; this is a known platform limitation rather than a broken install.

@@ -11,7 +11,7 @@ import fileset_kc
 class OutputLayout(fileset_kc.Kernelcache):
     def __init__(self, data):
         super().__init__(data)
-        # 26C60 vma2 的 218 个成员占两页头。kc-build.py 重建一页头，
+        # 27.3 vma2（26C60/26C62）的 218 个成员占两页头。kc-build.py 重建一页头，
         # 最终命令超出 0x4000 时会拒绝输出。末端和所有 kext 的占用区间照旧。
         text = next(s for s in self.segments if s["name"] == "__TEXT")
         prelink = next(s for s in self.segments if s["name"] == "__PRELINK_TEXT")

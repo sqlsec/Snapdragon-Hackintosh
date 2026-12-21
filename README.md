@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>macOS 27 booting straight from UEFI on a Snapdragon X Elite laptop</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
+  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C62)
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**,
 Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
 ```
 
-The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. See [Hardware results from December 19](docs/en/benchmarks.md#dec19) ([December 18](docs/en/benchmarks.md#dec18), [December 16](docs/en/benchmarks.md#dec16)).
+The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C62` profile uses matching 27.3 drivers. `26C62-control` uses the 27.2 drivers for comparison. See [Hardware results from December 19](docs/en/benchmarks.md#dec19) ([December 18](docs/en/benchmarks.md#dec18), [December 16](docs/en/benchmarks.md#dec16)).
 
 ## Benchmarks (Geekbench 7 best results, same Yoga Slim 7x 32 GB)
 
@@ -54,25 +54,27 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | --- | :---: | --- |
 | Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
 | Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute, optional [Photos XR / Color LCD compatibility](tools/stage4-native-metal/photos/README.en.md) (`X1E_PHOTOS_XR=1`, off by default; All Photos / Months / Years thumbnails fixed) |
-| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, [On-demand Dynamic Island](docs/en/install.md#dynamic-island) (optional), [lower menu bar with the island](docs/en/install.md#compact-menubar) (optional) |
+| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, True Tone, auto-brightness HID; on 26C62 the SNS/ALS stream is disabled until the #31 + ALS probe test (see update notes below) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
 | USB (xHCI) | ✅ | USB 2/3 peripherals |
 | Wi-Fi (WCN7850) | ✅ | WPA2 / WPA3, menu-bar network picker, auto-join at boot |
-| Bluetooth | ✅ | Headphones, mice and other peripherals |
-| AirDrop | ✅ | Fast two-way transfers with Macs |
+| Bluetooth | 🟡 | Classic headphones/mice verified; BLE VSC 0xFCE9 701 fix is staged in the 26C62 build and awaits device verification (#40) |
+| AirDrop | 🟡 | Works on the reference build; failed in the 26C62 user test (AWDL/BLE, #33/#40). Fixes are staged and awaiting device verification |
 | Speakers / microphone | ✅ | Four speakers, built-in mic recording |
 | Battery | ✅ | Charge, cycles, health, maximum capacity and PowerLog records. The 80% charge limit returned after a cold boot |
-| OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
+| OV02C10 front camera | 🟡 | Optional driver and CMIO extension; `X1E Camera.app` recording and privacy shutter verified. System Photo Booth/FaceTime activation and signing remain unverified (PR #25 / `install.md`) |
 | [Hexagon NPU](docs/en/npu.md) | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
-| 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
-| External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
+| 4K video hardware acceleration | 🟡 | Hardware H.264/HEVC encode and common decode sessions work; 4K HEVC paravirtual decode currently fails (`decOpen failed`, #41), mitigation pending |
+| External display (USB-C DP) | 🟡 | CYS 2560×1600@144 verified on all 3 ports. Generic EDID modes (SAC DM72u 3840×2160) and aspect-fit 1080p fallback are staged in the 26C62 build and await device verification (#36) |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
 | Thunderbolt / USB4 tunneling | 🔧 | Experimental standalone build (not yet in the daily KC): 3-port Host Router cold boot & System Information enumeration, stable CL0 link, bidirectional XDomain discovery with a MacBook Pro, and ThunderboltIP `en5` bridge (ping 0% loss, Yoga→Mac **3.189 Gbps**); RX 4096 B TSO reassembly, x2 20G, PCIe/USB3/DP tunneling & hot-plug in progress |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+✅ verified on real hardware · 🟡 verified with caveats or fix staged pending device verification · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+
+**26C62 measurement note (2026-12-20):** the user-experience test report and raw logs are the authority for this machine. AirDrop/AirPods failed, the SAC DM72u 4K display fell back to cropped 1080p, the ALS stream reported 0 samples, and Tencent Meeting aborted in `glGenerateMipmap`. The staged 26C62 KC/NativeMetal artifacts under `local-recovery/26c62/goal-staging/` contain the corresponding fixes and are **pending device verification**; see `local-recovery/26c62/goal-test-package/README.md` and [install.md](docs/en/install.md#9-updating-without-reinstalling).
 
 ## Quick start
 

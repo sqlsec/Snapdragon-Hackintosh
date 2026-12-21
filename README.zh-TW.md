@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>在驍龍 X Elite 筆電上，從 UEFI 直接開機進入 macOS 27</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  Lenovo Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C62）
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 原廠 Insyde UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 位於 EL2）+ 原生驅動程式
 ```
 
-核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。見 [12 月 19 日實機進度](docs/zh-TW/benchmarks.md#dec19)（[12 月 18 日](docs/zh-TW/benchmarks.md#dec18)、[12 月 16 日](docs/zh-TW/benchmarks.md#dec16)）。
+核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C62` 使用同版 27.3 驅動程式，`26C62-control` 用 27.2 驅動程式作對照。見 [12 月 19 日實機進度](docs/zh-TW/benchmarks.md#dec19)（[12 月 18 日](docs/zh-TW/benchmarks.md#dec18)、[12 月 16 日](docs/zh-TW/benchmarks.md#dec16)）。
 
 ## 跑分（Geekbench 7 歷史最高，同一台 Yoga Slim 7x 32 GB）
 
@@ -54,25 +54,27 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | --- | :---: | --- |
 | Oryon CPU（3 叢集 12 核） | ✅ | 全核 SMP，依叢集調頻，TSENS 溫控 |
 | Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 運算，選用 [Photos XR / Color LCD 相容修補](tools/stage4-native-metal/photos/README.zh-TW.md)（`X1E_PHOTOS_XR=1`，預設關閉；已修復「所有照片/月/年」三視圖縮圖） |
-| 內建 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 段 HiDPI，自動亮度，原彩顯示，[靈動島按需顯示](docs/zh-TW/install.md#dynamic-island)（選配），[壓低選單列、保留靈動島](docs/zh-TW/install.md#compact-menubar)（選配） |
+| 內建 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 段 HiDPI，原彩顯示，自動亮度 HID；26C62 上 SNS/ALS 串流需先完成 #31 + ALS 探針測試才啟用（見下方說明） |
 | NVMe SSD / APFS | ✅ | 從內建 SSD 開機，APFS 讀寫，附 LBA 寫入保護白名單 |
 | 鍵盤 / 觸控板 / 觸控螢幕 | ✅ | 原生多指手勢，觸控螢幕綁定內建顯示器 |
 | USB（xHCI） | ✅ | USB 2/3 周邊 |
 | Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，選單列選擇網路，開機自動連線 |
-| 藍牙 | ✅ | 耳機、滑鼠等周邊 |
-| AirDrop | ✅ | 與 Mac 雙向高速傳輸 |
+| 藍牙 | 🟡 | 經典耳機/滑鼠已驗證；BLE VSC 0xFCE9 701 修正已納入 26C62 候選建置，待真機驗證（#40） |
+| AirDrop | 🟡 | 參考建置可用；26C62 使用者實測失敗（AWDL/BLE，#33/#40），修正已暫存待真機驗證 |
 | 揚聲器 / 麥克風 | ✅ | 四揚聲器外放，內建麥克風錄音 |
 | 電池 | ✅ | 電量、循環、健康度、最大容量與 PowerLog 紀錄。冷開機後恢復 80% 充電上限 |
-| OV02C10 前置相機 | ✅ | 選配驅動程式和 CMIO 延伸功能，Photo Booth 與 FaceTime 可接收影像，實體開關控制感測器供電 |
+| OV02C10 前置相機 | 🟡 | 選配驅動程式和 CMIO 延伸功能；`X1E Camera.app` 錄影與隱私開關已驗證，系統 Photo Booth/FaceTime 啟用與簽章仍未驗證（PR #25 / `install.md`） |
 | [Hexagon NPU](docs/zh-TW/npu.md) | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
-| 4K 影片硬體加速 | ✅ | H.264 / HEVC 硬體編解碼，VP9 / AV1 硬體解碼 |
-| 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
+| 4K 影片硬體加速 | 🟡 | 硬體 H.264/HEVC 編碼與一般解碼工作階段可用；4K HEVC 半虛擬化解碼目前失敗（`decOpen failed`，#41），緩解方案待驗證 |
+| 外接顯示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三埠已實測；通用 EDID 模式（SAC DM72u 3840×2160）與 1080p 寬高比適配退回已納入 26C62 候選建置，待真機驗證（#36） |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
 | Thunderbolt / USB4 通道 | 🔧 | 實驗性獨立建置（尚未合入日用 KC）：三埠 Host Router 冷啟動與系統資訊列舉、CL0 穩定建鏈、與 MacBook Pro 雙向 XDomain 發現及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 0% 遺失，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 通道與熱插拔開發中 |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 
-✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。目前只在 Yoga Slim 7x（83ED，32 GB）上驗證過，其他驍龍 X 機型尚未確認相容。
+✅ 已在實機驗證 · 🟡 有條件驗證或修正已暫存待真機驗證 · 🔧 除錯中 · ⏳ 待驗證。目前只在 Yoga Slim 7x（83ED，32 GB）上驗證過，其他驍龍 X 機型尚未確認相容。
+
+**26C62 實測說明（2026-12-20）：** 本機現況以使用者情境深測報告和原始日誌為準。AirDrop/AirPods 失敗、SAC DM72u 4K 顯示器退回裁切 1080p、ALS 取樣數為 0、騰訊會議在 `glGenerateMipmap` 崩潰。`local-recovery/26c62/goal-staging/` 下暫存的 26C62 KC/NativeMetal 產物包含對應修正，**仍待真機驗證**；測試順序見 `local-recovery/26c62/goal-test-package/README.md` 與 [install.md](docs/zh-TW/install.md#9-免重裝更新與版本升級)。
 
 ## 快速開始
 

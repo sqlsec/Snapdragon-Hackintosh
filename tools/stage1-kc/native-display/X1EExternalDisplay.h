@@ -107,9 +107,22 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     }
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
-    if (!total || mode.hdisplay != 2560u || mode.vdisplay != 1600u ||
+    if (!total || !x1e_typec_dp::externalHeadModeSupported(mode) ||
         !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
     display->fDpuIntfOff = link->hardware().intfBase();
+    display->fPanelWidth = display->fRenderWidth = mode.hdisplay;
+    display->fPanelHeight = display->fRenderHeight = mode.vdisplay;
+    display->fVideo.v_width = mode.hdisplay;
+    display->fVideo.v_height = mode.vdisplay;
+    if (link->edidSum.valid) {
+        if (link->edidSum.mfg[0]) {
+            snprintf(display->fExternalMfg, sizeof(display->fExternalMfg), "%s", link->edidSum.mfg);
+        }
+        display->fExternalProduct = link->edidSum.product;
+        if (link->edidSum.monitorName[0]) {
+            snprintf(display->fExternalName, sizeof(display->fExternalName), "%s", link->edidSum.monitorName);
+        }
+    }
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
     display->setExternalTiming(mode);

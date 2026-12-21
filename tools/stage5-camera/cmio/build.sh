@@ -4,7 +4,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 SRC="$ROOT/tools/stage5-camera/cmio"
-SDK="${MACOS_SDK:-$HOME/Documents/Github/xnulinux-dvm/toolchains/sdks/MacOSX26.1.sdk}"
+if [[ "$(uname -s)" == Darwin ]]; then
+  SDK="${MACOS_SDK:-$(xcrun --show-sdk-path)}"
+else
+  SDK="${MACOS_SDK:-$HOME/Documents/Github/xnulinux-dvm/toolchains/sdks/MacOSX26.1.sdk}"
+fi
 OUT="$ROOT/build/stage5-camera"
 APP="$OUT/X1E Camera Extension.app"
 EXT_ID=com.x1e.camera.sysext.Extension
@@ -17,7 +21,9 @@ APP_GROUP=com.x1e.camera
 SANDBOX="${C5_SANDBOX:-true}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS"
-CC=(/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK" -fuse-ld=lld -O2 -Wall -Wextra -Werror -fobjc-arc)
+CC=(/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK")
+if [[ "$(uname -s)" != Darwin ]]; then CC+=(-fuse-ld=lld); fi
+CC+=(-O2 -Wall -Wextra -Werror -fobjc-arc)
 "${CC[@]}" -framework Foundation -framework SystemExtensions -o "$APP/Contents/MacOS/X1ECameraInstaller" "$SRC/installer.m"
 # Keep device and stream identities stable across local rebuilds.
 ids="$OUT/camera-ids.h"

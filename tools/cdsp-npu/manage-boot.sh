@@ -42,7 +42,7 @@ case ${1:-} in
     install) ;;
     *) fail 'Usage: manage-boot.sh install | restore' ;;
 esac
-[[ $(sw_vers -buildVersion) == 26C60 ]] || fail 'Only tested on 26C60.'
+case $(sw_vers -buildVersion) in 26C60|26C62) ;; *) fail 'Only tested on 26C60/26C62.' ;; esac
 for key in cdsp_pas cdsp_stats cdsp_irq cdsp_coherent vpu_status; do
     sysctl -n "debug.x1e_$key" >/dev/null || fail "Missing $key"
 done

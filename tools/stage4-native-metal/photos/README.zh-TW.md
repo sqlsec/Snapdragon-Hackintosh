@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[問題 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) 記錄了內建顯示器使用 Color LCD 時，照片在設定 CAMetalLayer 延伸格式時結束的現象。本選項預設關閉，測試環境為 Yoga 83ED、Adreno X1-85 及 26C60 核心建置版本。使用不同核心與使用者空間組合時，請先核對 `sysctl -n kern.osversion`。
+[問題 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) 記錄了內建顯示器使用 Color LCD 時，照片在設定 CAMetalLayer 延伸格式時結束的現象。本選項預設關閉，`Policy.hpp` 目前放行 26C60 與 26C62 核心建置版本；上游測試環境為 Yoga 83ED、Adreno X1-85 及 26C60，26C62 也已在 Yoga 83ED 上驗證 Photos 啟動不崩潰。使用不同核心與使用者空間組合時，請先核對 `sysctl -n kern.osversion`。
 
 ## 建置與還原
 
