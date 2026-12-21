@@ -94,6 +94,27 @@ command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recov
 timeout = 60
 
 [[test]]
+id = "bt-coex"
+description = "2.4 GHz BLE scan duty-cycle and single-credit coexistence host test (issue #40)"
+paths = [
+  "tools/stage1-kc/native-bt/X1EBtH4.c",
+  "tools/stage1-kc/native-bt/X1EBtH4.h",
+  "tools/stage5-wifi/test_bt_h4_coex.c",
+]
+command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-bt tools/stage5-wifi/test_bt_h4_coex.c tools/stage1-kc/native-bt/X1EBtH4.c -o {tmp}/test_bt_h4_coex && {tmp}/test_bt_h4_coex"
+timeout = 60
+
+[[test]]
+id = "sensor-snapshot"
+description = "FastRPC sensor firmware snapshot bounds and failure paths (issue #31)"
+paths = [
+  "tools/stage1-kc/native-display/X1ESensorSnapshot.h",
+  "tools/stage1-kc/native-display/test_sensor_snapshot.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_sensor_snapshot.cpp -o {tmp}/test_sensor_snapshot && {tmp}/test_sensor_snapshot"
+timeout = 60
+
+[[test]]
 id = "dynamic-island"
 description = "Dynamic Island MenuBarAgent patch/trust-module tests"
 paths = [
