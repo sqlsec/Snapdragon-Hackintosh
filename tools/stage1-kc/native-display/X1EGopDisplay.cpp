@@ -8687,9 +8687,10 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
         using namespace x1e_typec_dp;
         IOLockLock(fDpuCtlLock);
         const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
+        const bool showCursor = vis && (options & kMirOptCursor) != 0u;
         if ((options & kIndependentFetch) && !(options & kRetiming) &&
             __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE)) {
-            if (vis) {
+            if (showCursor) {
                 const uint32_t size = (uint32_t(y1 - y0) << 16) | uint32_t(x1 - x0);
                 volatile uint32_t *pipe = fDpuMdp + kMdpDma1 / 4u;
                 const volatile uint32_t *inner = fDpuMdp + 0x24000u / 4u;
@@ -8708,7 +8709,7 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
                 for (uint32_t channel = 0; channel < 3; ++channel)
                     pipe[(0x108u + channel * 0x10u) / 4u] = size;
             }
-            dpuExternalCursorLayer(fDpuMdp, options, vis);
+            dpuExternalCursorLayer(fDpuMdp, options, showCursor);
             __asm__ volatile("dsb sy" ::: "memory");
             fDpuHwCursorUpdates++;
         }
@@ -9271,8 +9272,10 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
-        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
-                                      : (w == fVideo.v_width && h == fVideo.v_height);
+        const bool sizeValid = fPanel
+            ? (w <= 0xFFFFFFFFULL && h <= 0xFFFFFFFFULL &&
+               x1e_display_geometry::validExternalSurface(static_cast<uint32_t>(w), static_cast<uint32_t>(h)))
+            : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
             fDpuLastFbH = static_cast<uint32_t>(h);
@@ -9456,7 +9459,10 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const bool shown = flipExternalLocked(iova, static_cast<uint32_t>(rowBytes), fmtInfo.srcFmt,
                                               fmtInfo.unpack, width, height);
         IOLockUnlock(fDpuCtlLock);
-        if (!shown) return false;
+        if (!shown) {
+            fDpuFlipFallbacks++;
+            return false;
+        }
         if (width != fDpuScaledW || height != fDpuScaledH) {
             IOLockLock(fScanoutLock);
             fDpuScaledW = width;
@@ -9597,7 +9603,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         snprintf(st->status, sizeof(st->status), "mirror off");
     } else {
         char err[128] = {};
-        uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+        const uint32_t requestedOpts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+        uint32_t opts = requestedOpts;
         /* 1080p fallback mirror uses a single 1920-wide VIG_3 output; keeping the
          * split LM path together with the DMA1 hardware cursor overlay produced a
          * flashing horizontal line on the external sink while dragging windows.
@@ -9606,7 +9613,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             opts &= ~kMirOptSplit;
         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
             fExternalHead->fDpuRefreshGate && externalHeadModeSupported(st->mode) &&
-            opts == kDesktopOptions;
+            requestedOpts == kDesktopOptions;
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);

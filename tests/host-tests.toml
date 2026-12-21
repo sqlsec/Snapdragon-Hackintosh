@@ -7,6 +7,7 @@ schema = 1
 id = "typec-dp"
 description = "DP/EDID/mirror fit + external-head capability (issue #36)"
 paths = [
+  "tools/stage1-kc/native-display/X1EDisplayGeometry.h",
   "tools/stage1-kc/native-display/X1ETypecDp.h",
   "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
   "tools/stage1-kc/native-display/X1EExternalDisplay.h",

@@ -887,7 +887,7 @@ void testDpuMirror()
     assert(dpuMirrorFitRect(2944u, 1840u, 1920u, 1080u, fitRect) &&
            fitRect.x == 96u && fitRect.y == 0u && fitRect.w == 1728u && fitRect.h == 1080u);
     assert(dpuMirrorFitRect(2944u, 1840u, 3840u, 2160u, fitRect) &&
-           fitRect.x == 448u && fitRect.y == 160u && fitRect.w == 2944u && fitRect.h == 1840u);
+           fitRect.x == 192u && fitRect.y == 0u && fitRect.w == 3456u && fitRect.h == 2160u);
     /* Real SAC DM72u block 0 captured from the 83ED: preferred 3840x2160@60, 594 MHz. */
     static const uint8_t dm72u[128] = {
         0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x4c, 0x23, 0x65, 0x27, 0x00, 0x00, 0x00, 0x00,
@@ -1057,16 +1057,38 @@ void testDpuMirror()
     dpuMirrorCursor(mdp, dual);
     assert(mdp[(kMdpDma1 + kSsppOutXy) / 4] == ((800u << 16) | 1920u));
     const uint32_t independent = dual | kIndependentFetch;
-    assert(!dpuExternalGeometry(mdp, kDesktopOptions, 2560, 1600));
-    assert(!dpuExternalGeometry(mdp, independent, 2560, 1440));
-    assert(!dpuExternalGeometry(mdp, independent, 5120, 3200));
-    assert(dpuExternalGeometry(mdp, independent, 3840, 2400));
-    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);
-    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1280u);
-    assert(dpuExternalGeometry(mdp, independent, 2560, 1600));
+    x1e_display_geometry::Geometry extGeo{};
+    assert(!dpuExternalGeometry(mdp, kDesktopOptions, 2560, 1600, 2560, 1600));
+    assert(!dpuExternalGeometry(mdp, independent, 5120, 3200, 5120, 3200));
+    assert(!dpuExternalGeometry(mdp, independent & ~kMirOptScale, 3840, 2160, 1920, 1080));
+    assert(!dpuExternalGeometry(mdp, independent & ~kMirOptScale, 1920, 1080, 3840, 2160));
+    assert(!dpuExternalGeometry(mdp, independent, 2559, 1600, 2560, 1600));
+    assert(dpuExternalGeometry(mdp, independent, 3840, 2160, 3840, 2160, &extGeo));
+    assert(extGeo.dst.w == 3840 && extGeo.dst.h == 2160 && !extGeo.scaled && !extGeo.letterbox);
+    assert(mdp[(kMdpVig2 + kSsppSrcXy) / 4] == 0u && mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);
+    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4] == 0u && mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1920u);
+    assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == ((2160u << 16) | 1920u));
+    assert(mdp[(kMdpVig3 + kSsppOutSize) / 4] == ((2160u << 16) | 1920u));
+    assert(dpuExternalGeometry(mdp, independent, 2944, 1840, 3840, 2160, &extGeo));
+    assert(extGeo.dst.x == 192u && extGeo.dst.y == 0u && extGeo.dst.w == 3456u &&
+           extGeo.dst.h == 2160u && extGeo.letterbox);
+    assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == ((1840u << 16) | 1472u));
+    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4] == ((2160u << 16) | 1728u));
+    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4] == ((0u << 16) | 192u));
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == ((0u << 16) | 1920u));
+    assert((mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] & kCtlBorderOut) != 0u);
+    assert(dpuExternalGeometry(mdp, independent, 2560, 1600, 2560, 1600, &extGeo));
     assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == 0x06400500u);
     assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1280u);
     assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1280u);
+    const uint32_t single = kDesktopOptions & ~kMirOptSplit;
+    assert(dpuExternalGeometry(mdp, single, 1920, 1080, 1920, 1080, &extGeo));
+    assert(extGeo.dst.w == 1920u && extGeo.dst.h == 1080u && !extGeo.scaled);
+    assert(mdp[(kMdpVig3 + kSsppSrcSize) / 4] == ((1080u << 16) | 1920u));
+    assert(mdp[(kMdpVig3 + kSsppOutSize) / 4] == ((1080u << 16) | 1920u));
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 0u);
+    assert(dpuExternalGeometry(mdp, independent, 3008, 1692, 3008, 1692, &extGeo));
+    assert(extGeo.dst.w == 3008u && extGeo.dst.h == 1692u);
     mdp[(kMdpVig2 + 0x14) / 4] = 0x22000000u;
     mdp[(kMdpVig3 + 0x14) / 4] = 0x22000000u;
     mdp[(kMdpDma1 + kSsppOutXy) / 4] = 0x10002u;
@@ -1141,6 +1163,75 @@ void testDpuMirror()
     }
 }
 
+void testDisplayGeometry()
+{
+    using namespace x1e_display_geometry;
+    Geometry g{};
+    assert(computeFit(3840u, 2160u, 3840u, 2160u, true, true, g) == kOk);
+    assert(g.dst.x == 0u && g.dst.y == 0u && g.dst.w == 3840u && g.dst.h == 2160u &&
+           !g.scaled && !g.letterbox);
+    assert(g.phaseX == (1u << 21) && g.phaseY == (1u << 21));
+    assert(computeFit(2944u, 1840u, 3840u, 2160u, true, true, g) == kOk);
+    assert(g.dst.x == 192u && g.dst.y == 0u && g.dst.w == 3456u && g.dst.h == 2160u &&
+           g.scaled && g.letterbox);
+    assert(g.src.x == 0u && g.src.y == 0u && g.src.w == 2944u && g.src.h == 1840u);
+    assert(g.borderLeft == 192u && g.borderRight == 192u && g.borderTop == 0u && g.borderBottom == 0u);
+    assert(g.phaseX == scalePhase(2944u, 3456u) && g.phaseY == scalePhase(1840u, 2160u));
+    assert(computeFit(2944u, 1840u, 1920u, 1080u, true, true, g) == kOk);
+    assert(g.dst.x == 96u && g.dst.y == 0u && g.dst.w == 1728u && g.dst.h == 1080u);
+    assert(computeFit(3008u, 1692u, 3008u, 1692u, true, true, g) == kOk);
+    assert(!g.scaled && g.dst.w == 3008u && g.dst.h == 1692u);
+    assert(computeFit(2560u, 1600u, 2560u, 1600u, true, true, g) == kOk);
+    assert(!g.scaled && g.dst.w == 2560u && g.dst.h == 1600u);
+    assert(computeFit(2944u, 1840u, 2560u, 1600u, true, true, g) == kOk);
+    assert(g.dst.x == 0u && g.dst.y == 0u && g.dst.w == 2560u && g.dst.h == 1600u &&
+           g.scaled && !g.letterbox);
+    assert(computeFit(2944u, 1840u, 3840u, 2160u, false, true, g) == kUnsupportedScale);
+    assert(computeFit(0u, 1840u, 3840u, 2160u, true, true, g) == kInvalidInput);
+    assert(computeFit(2944u, 1840u, 3841u, 2160u, true, true, g) == kInvalidInput);
+    assert(computeFit(5121u, 1840u, 3840u, 2160u, true, true, g) == kInvalidInput);
+    assert(computeFit(2944u, 1840u, 4097u, 2160u, true, true, g) == kInvalidInput);
+    assert(validExternalSurface(3840u, 2160u) && validExternalSurface(3008u, 1692u) &&
+           validExternalSurface(1920u, 1080u) && validExternalSurface(2560u, 1600u));
+    assert(!validExternalSurface(5120u, 2160u) && !validExternalSurface(3841u, 2160u) &&
+           !validExternalSurface(3840u, 2400u));
+    assert(computeFit(2944u, 1840u, 3840u, 2160u, true, true, g) == kOk);
+    DualLayout layout{};
+    assert(splitDual(g, true, layout) && layout.pipes == 2u);
+    assert(layout.src[0].x == 0u && layout.src[0].w == 1472u && layout.src[1].x == 1472u);
+    assert(layout.dst[0].x == 192u && layout.dst[0].w == 1728u &&
+           layout.dst[1].x == 1920u && layout.dst[1].w == 1728u);
+    assert(splitDual(g, false, layout) && layout.pipes == 1u &&
+           layout.src[0].w == 2944u && layout.dst[0].x == 192u && layout.dst[0].w == 3456u);
+    CursorMap cm = mapCursor(g, 0, 0);
+    assert(cm.ok && cm.dstX == 192u && cm.dstY == 0u);
+    cm = mapCursor(g, 1472, 920);
+    assert(cm.dstX == 1920u && cm.dstY == 1080u);
+    cm = mapCursor(g, -100, -20);
+    assert(cm.dstX == 192u && cm.dstY == 0u);
+    int32_t sx = -1, sy = -1;
+    bool letterboxHit = false;
+    assert(hitTest(g, 192, 0, sx, sy, letterboxHit) && sx == 0 && sy == 0 && !letterboxHit);
+    assert(hitTest(g, 1920, 1080, sx, sy, letterboxHit) && sx == 1472 && sy == 920 && !letterboxHit);
+    assert(!hitTest(g, 191, 100, sx, sy, letterboxHit) && letterboxHit);
+    assert(!hitTest(g, 3648, 100, sx, sy, letterboxHit) && letterboxHit);
+    assert(!hitTest(g, -1, 0, sx, sy, letterboxHit) && !letterboxHit);
+    RoleTracker roles{};
+    assert(roleDisplayCount(roles) == 1u);
+    assert(roleAttachExternal(roles, true));
+    assert(roleDisplayCount(roles) == 2u && roles.mirrorActive);
+    assert(!roleAttachExternal(roles, false));
+    assert(roleSetMirror(roles, false));
+    assert(roleDisplayCount(roles) == 2u && !roles.mirrorActive);
+    assert(roleSetMirror(roles, true));
+    assert(roleDetachExternal(roles));
+    assert(roleDisplayCount(roles) == 1u && !roles.mirrorActive);
+    assert(!roleDetachExternal(roles));
+    assert(roleAttachExternal(roles, false));
+    assert(roleDisplayCount(roles) == 2u && !roles.mirrorActive);
+    assert(roleDetachExternal(roles));
+}
+
 } // namespace
 
 int main()
@@ -1168,6 +1259,7 @@ int main()
     testPhyAndLinkTrain();
     testVideoStreamMath();
     testDpuMirror();
+    testDisplayGeometry();
     testFastMirror();
     testConnectorSelection();
     testGeniI2cMock();

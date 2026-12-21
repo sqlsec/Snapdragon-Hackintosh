@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "X1EDisplayGeometry.h"
 #include "X1EPanPort.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
@@ -1533,32 +1534,17 @@ struct MirrorFitRect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
 };
 
-/* Aspect-fit the internal image into a target mode without cropping and without
- * upscaling. The full internal framebuffer is preserved; unused output area is
- * filled by the mixer border (pillarbox/letterbox). Downscaling is validated for
- * 1920x1080 and 2560x1600; 3840x2160 keeps the source at 1:1 centred in the 4K
- * timing because the DPU mirror scaler path is only validated for downscale. */
+/* Aspect-fit the full source into the output timing without cropping. The DPU
+ * QSEED scaler handles both downscale and upscale (2944x1840 -> 3456x2160
+ * centred in 3840x2160 with 192px pillarbox borders); geometry lives in
+ * X1EDisplayGeometry.h and is shared with the external head and cursor mapping. */
 static inline bool dpuMirrorFitRect(uint32_t imgW, uint32_t imgH, uint32_t targetW, uint32_t targetH,
                                     MirrorFitRect &r)
 {
-    if (!imgW || !imgH || !targetW || !targetH || imgW > 5120u || imgH > 4096u ||
-        targetW > 3840u || targetH > 2160u) return false;
-    uint32_t w = 0u, h = 0u;
-    if (uint64_t(imgW) * targetH <= uint64_t(imgH) * targetW) {
-        h = targetH;
-        w = static_cast<uint32_t>(uint64_t(imgW) * targetH / imgH);
-    } else {
-        w = targetW;
-        h = static_cast<uint32_t>(uint64_t(imgH) * targetW / imgW);
-    }
-    if (w > imgW || h > imgH) { w = imgW; h = imgH; }
-    w &= ~1u;
-    h &= ~1u;
-    if (!w || !h || w > targetW || h > targetH) return false;
-    uint32_t x = ((targetW - w) / 2u) & ~1u;
-    uint32_t y = ((targetH - h) / 2u) & ~1u;
-    if (x + w > targetW || y + h > targetH) return false;
-    r = {x, y, w, h};
+    x1e_display_geometry::Geometry g{};
+    if (x1e_display_geometry::computeFit(imgW, imgH, targetW, targetH, true, true, g) != x1e_display_geometry::kOk)
+        return false;
+    r = {g.dst.x, g.dst.y, g.dst.w, g.dst.h};
     return true;
 }
 
@@ -1575,11 +1561,8 @@ static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32
         scaler[1] = 1u << 14;
         return;
     }
-    const auto phase = [](uint32_t pixels, uint32_t output) {
-        return static_cast<uint32_t>((static_cast<uint64_t>(pixels) << 21) / output);
-    };
-    const uint32_t horizontal = phase(source & 0xffffu, target & 0xffffu);
-    const uint32_t vertical = phase(source >> 16, target >> 16);
+    const uint32_t horizontal = x1e_display_geometry::scalePhase(source & 0xffffu, target & 0xffffu);
+    const uint32_t vertical = x1e_display_geometry::scalePhase(source >> 16, target >> 16);
     for (uint32_t channel = 0; channel != 4; ++channel) {
         scaler[0x90u / 4u + channel] = 0u;
         scaler[0x10u / 4u + channel] = (channel & 1u) ? vertical : horizontal;
@@ -1625,24 +1608,45 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
     mdp[control + kCtlFlush / 4u] = flush;
 }
 
-static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height)
+/* Independent external-head fetch geometry. Supports both the dual-pipe split
+ * used by wide desktop timings and the single-pipe 1080p fallback; the fit is
+ * derived from output timing instead of a 16:10/2560x1600 allow-list. */
+static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t outWidth, uint32_t outHeight,
+                                       x1e_display_geometry::Geometry *outGeo = nullptr)
 {
-    if (!mdp || !width || !height || (width & 1u) || width > 4096u || height > 2560u ||
-        width * 5u != height * 8u || !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
-        (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
-    const uint32_t source = (height << 16) | (width / 2u);
-    const uint32_t target = (1600u << 16) | 1280u;
-    for (uint32_t part = 0; part < 2; ++part) {
-        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
+    if (!mdp || !x1e_display_geometry::validExternalSurface(width, height) ||
+        !x1e_display_geometry::validExternalTiming(outWidth, outHeight)) return false;
+    const bool split = (opts & kMirOptSplit) != 0u;
+    const bool dual = (opts & kMirOptDualFetch) != 0u;
+    if (dual != split) return false;
+    if (!(opts & kMirOptCtl1) || (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
+    x1e_display_geometry::Geometry geo{};
+    if (x1e_display_geometry::computeFit(width, height, outWidth, outHeight, true, true, geo) !=
+        x1e_display_geometry::kOk) return false;
+    if (geo.scaled && !(opts & kMirOptScale)) return false;
+    x1e_display_geometry::DualLayout layout{};
+    if (!x1e_display_geometry::splitDual(geo, dual, layout)) return false;
+    for (uint32_t part = 0; part < layout.pipes; ++part) {
+        const uint32_t pipe = dual ? (part ? kMdpVig3 : kMdpVig2) : kMdpVig3;
+        const uint32_t source = (layout.src[part].h << 16) | layout.src[part].w;
+        const uint32_t target = (layout.dst[part].h << 16) | layout.dst[part].w;
         mdp[(pipe + kSsppSrcSize) / 4u] = source;
-        mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
-        mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
+        mdp[(pipe + kSsppImgSize) / 4u] = (layout.imgH << 16) | layout.imgW;
+        mdp[(pipe + kSsppSrcXy) / 4u] = (layout.src[part].y << 16) | layout.src[part].x;
         mdp[(pipe + kSsppOutSize) / 4u] = target;
-        mdp[(pipe + kSsppOutXy) / 4u] = part * 1280u;
+        mdp[(pipe + kSsppOutXy) / 4u] = (layout.dst[part].y << 16) | layout.dst[part].x;
         dpuMirrorScaler(mdp, pipe, source, target);
         for (uint32_t channel = 0; channel < 3u; ++channel)
             mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;
     }
+    if (geo.letterbox) {
+        const uint32_t C = mirrorCtl(opts);
+        mdp[(C + kCtlLayerLm2) / 4u] |= kCtlBorderOut;
+        if (split) mdp[(C + 0x0cu) / 4u] |= kCtlBorderOut;
+    }
+    if (outGeo) *outGeo = geo;
     return true;
 }
 
@@ -1670,10 +1674,24 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
     const uint32_t lmOut = mdp[(kMdpLm2 + kLmOutSize) / 4u];
     const uint32_t mixerW = lmOut & 0xffffu, mixerH = lmOut >> 16;
     const uint32_t displayW = (opts & kMirOptSplit) ? mixerW * 2u : mixerW;
-    const uint32_t fitX = displayW > width ? (displayW - width) / 2u : 0u;
-    const uint32_t fitY = mixerH > height ? (mixerH - height) / 2u : 0u;
-    const uint32_t destLeft = (left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth) + fitX;
-    const uint32_t destTop = (top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight) + fitY;
+    x1e_display_geometry::Geometry geo{};
+    const bool useGeo = (opts & kMirOptScale) &&
+        x1e_display_geometry::computeFit(srcWidth, srcHeight, displayW, mixerH, true, true, geo) ==
+            x1e_display_geometry::kOk &&
+        geo.dst.w == width && geo.dst.h == height;
+    uint32_t fitX = displayW > width ? (displayW - width) / 2u : 0u;
+    uint32_t fitY = mixerH > height ? (mixerH - height) / 2u : 0u;
+    uint32_t destLeft = 0u, destTop = 0u;
+    if (useGeo) {
+        fitX = geo.dst.x;
+        fitY = geo.dst.y;
+        const auto cm = x1e_display_geometry::mapCursor(geo, left, top);
+        destLeft = cm.dstX;
+        destTop = cm.dstY;
+    } else {
+        destLeft = (left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth) + fitX;
+        destTop = (top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight) + fitY;
+    }
     const bool show = (mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] & 1u) &&
         glyphWidth <= 128u && glyphHeight <= 128u && clipLeft < glyphWidth && clipTop < glyphHeight &&
         destLeft < fitX + width && destTop < fitY + height;
