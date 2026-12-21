@@ -192,6 +192,54 @@ command = "python3 tools/update/pins_audit.py --json"
 timeout = 60
 
 [[test]]
+id = "camera-isp"
+description = "X1E ISP BT.709 420v conversion (UX-33 camera output)"
+paths = [
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage5-camera/test_isp_420v.c",
+]
+command = "cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage5-camera tools/stage5-camera/test_isp_420v.c -lm -o {tmp}/test_isp_420v && {tmp}/test_isp_420v"
+timeout = 60
+
+[[test]]
+id = "camera-cmio"
+description = "CMIO format table, BT.709 420v/BGRA pools and Metal-compatible textures (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/X1ECameraFormats.h",
+  "tools/stage5-camera/cmio/X1ECameraExtension.m",
+  "tools/stage5-camera/cmio/test_cmio_host.m",
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage5-camera/cmio/build.sh",
+]
+command = "clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -framework Foundation -framework CoreMedia -framework CoreVideo -framework Accelerate -framework Metal -framework IOSurface -Itools/stage5-camera/cmio tools/stage5-camera/cmio/test_cmio_host.m -o {tmp}/test_cmio_host && {tmp}/test_cmio_host"
+timeout = 120
+
+[[test]]
+id = "camera-420v-probe-compile"
+description = "Compile the real-frame camera ISP/420v probe on a macOS host (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/camera_420v_probe.c",
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage1-kc/native-camera/X1ECameraABI.h",
+]
+command = "clang -O2 -Wall -Wextra -Werror -Itools/stage5-camera -Itools/stage1-kc/native-camera tools/stage5-camera/cmio/camera_420v_probe.c -lm -o {tmp}/camera_420v_probe"
+timeout = 60
+
+[[test]]
+id = "cmio-metal-probe"
+description = "CMIO pool IOSurface to Metal texture/render probe on a macOS host (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/cmio_metal_probe.m",
+  "tools/stage5-camera/cmio/X1ECameraFormats.h",
+  "tools/stage5-camera/x1e_isp.h",
+]
+command = "clang -fobjc-arc -O2 -framework Foundation -framework CoreMedia -framework CoreVideo -framework Accelerate -framework Metal -framework IOSurface -Itools/stage5-camera/cmio tools/stage5-camera/cmio/cmio_metal_probe.m -o {tmp}/cmio_metal_probe && {tmp}/cmio_metal_probe"
+timeout = 120
+
+[[test]]
 id = "metal-probe-compile"
 description = "Compile the Metal mipmap/archive probe on a macOS host (issue #37/#38)"
 platforms = ["darwin"]
@@ -229,6 +277,7 @@ paths = [
   "tools/perf-suite/video-decode-diag.sh",
   "tools/perf-suite/battery-power-diag.sh",
   "tools/perf-suite/display-dp-diag.sh",
+  "tools/stage5-camera/cmio/build.sh",
 ]
- command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh"
+ command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh tools/stage5-camera/cmio/build.sh"
 timeout = 30
