@@ -51,7 +51,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
 | `native-usb4/` | X1EUsb4 | 3-port USB4 / Thunderbolt 4 Host Routers, 40 Gb/s CL0, bidirectional XDomain, non-blocking Thunderbolt panel, and ThunderboltIP bridge (`X1E_USB4=1` + `x1e-usb4=7`) |
 
-The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
+The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`). WindowServer's private two-plane YCbCr/P010 IOSurface formats are converted to RGB on the GPU by the pinned `nm_ycbcr_2p_metallib.h` pass (`tools/stage4-native-metal/ycbcr/`, from deanu/NativeMetal-A830, MIT), so dynamic aerial wallpapers keep correct colors when the Apple1–Apple3 GPU families are reported.
 
 The 3-port USB4 / Thunderbolt 4 driver (`tools/stage1-kc/native-usb4/`) and read-only firmware extraction helper (`tools/usb4/extract-uc-fw.sh`) are now in the repository. Default builds keep `X1E_USB4=0`; building with `X1E_USB4=1` and booting with `x1e-usb4=7` enables all three Host Routers, 40 Gb/s CL0, bidirectional XDomain discovery, non-blocking System Information reporting, and the ThunderboltIP bridge. PCIe/USB3/DP tunneling and multi-port concurrent stress testing remain in progress.
 
