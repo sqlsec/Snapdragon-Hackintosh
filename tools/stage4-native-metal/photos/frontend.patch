@@ -396,7 +396,7 @@
 +            r->_shadowHasValidData = (r->_xrFmt == 0);
              r->_directNeedsCpuClean = YES;
              [_shadowCond unlock];
-+            if(r->_xrFmt && !hasLease && photos_policy::permitted() &&
++            if(r->_xrFmt && !hasLease && (photos_policy::permitted() || photos_policy::weatherMode()) &&
 +               !photos_policy::publish(r->_iosurface,r->_xrFmt,seedAfter) && !firstErr)
 +                firstErr=nm_make_error(NM_V2_ERR_BACKEND,@"XR linear publication failed");
              _diagShadowWritebackCount.fetch_add(1ULL, std::memory_order_relaxed);
@@ -1363,7 +1363,7 @@
 +    }
 +#endif
 +    const uint32_t xrFmt = (st->_devInfo.chip_id==photos_policy::adrenoX185 && rawMtlFmt>=552 && rawMtlFmt<=555 &&
-+        (photos_policy::permitted() || xrRead || (createdHere && photos_policy::wsEnabled()))) ?
++        (photos_policy::permitted() || photos_policy::weatherMode() || xrRead || (createdHere && photos_policy::wsEnabled()))) ?
 +            (xrReceiptRead?receiptFormat:(uint32_t)rawMtlFmt):0;
 +    if (xrFmt && (plane || planeCount > 1 || desc.textureType != MTLTextureType2D ||
 +                  desc.width != IOSurfaceGetWidth(iosurface) || desc.height != IOSurfaceGetHeight(iosurface) ||

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[問題 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) 記錄了內建顯示器使用 Color LCD 時，照片在設定 CAMetalLayer 延伸格式時結束的現象。本選項預設關閉，`Policy.hpp` 目前放行 26C60 與 26C62 核心建置版本；上游測試環境為 Yoga 83ED、Adreno X1-85 及 26C60，26C62 也已在 Yoga 83ED 上驗證 Photos 啟動不崩潰。使用不同核心與使用者空間組合時，請先核對 `sysctl -n kern.osversion`。
+[問題 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) 記錄了內建顯示器使用 Color LCD 時，照片在設定 CAMetalLayer 延伸格式時結束的現象。本選項預設關閉，`Policy.hpp` 目前放行 26C60 與 26C62 核心建置版本；上游測試環境為 Yoga 83ED、Adreno X1-85 及 26C60，26C62 也已在 Yoga 83ED 上驗證 Photos 啟動不崩潰。天氣 App 的 `CLKUIMetalQuadView` 同樣要求延伸 `CAMetalLayer` 格式，因此 `Policy.hpp` 在 26C60/26C62 也放行天氣 App；26C62 實測修復後 Weather 程序與視窗保持存活（畫面內容仍需使用者目視確認）。使用不同核心與使用者空間組合時，請先核對 `sysctl -n kern.osversion`。
 
 ## 建置與還原
 
@@ -18,7 +18,7 @@ X1E_PHOTOS_XR=1 tools/stage4-native-metal/build-bundle-on-mac.sh
 
 ## 適用範圍
 
-只有系統照片和 WindowServer 可查詢新增的 XR 能力。照片透過 FP16 中間紋理寫回 552–555 格式。WindowServer 可自行測試本機 XR 紋理。對於外部共用的 XR 圖面，外掛程式核對格式、配置、寫入世代與種子後僅允許讀取。圖面標記用於一致性檢查，不提供身分驗證。
+只有系統照片、天氣和 WindowServer 可查詢新增的 XR 能力。照片與天氣透過 FP16 中間紋理寫回 552–555 格式；WindowServer 可自行測試本機 XR 紋理。對於外部共用的 XR 圖面，外掛程式核對格式、配置、寫入世代與種子後僅允許讀取。圖面標記用於一致性檢查，不提供身分驗證。
 
 83ED 是測試機型。執行時檢查系統建置版本、應用程式身分與 X1-85 晶片，不依照虛擬機回報的 Mac 機型判定主機板。照片的 Metal 著色器在圖庫出現前就可能編譯，因此此裝置在照片程序中使用 Tier 2 引數緩衝區編譯選項，不對 OpenCL 或其他應用程式啟用。只有在不帶函式常數的 Core Image 名稱查詢未命中時，才嘗試從原始程式庫恢復同名函式。
 

@@ -12,7 +12,7 @@
 
 namespace photos_policy {
 constexpr uint32_t adrenoX185 = 0x43050c01u;
-enum class Mode { Original, Consumer, Photos };
+enum class Mode { Original, Consumer, Photos, Weather };
 
 // Cache successful validation per device. Concurrent first callers use
 // independent scratch textures. A recursive query must not start another probe.
@@ -47,6 +47,9 @@ static inline Mode select(const char *process, const char *path, const char *bun
     if (!strcmp(process, "Photos") && bundle && !strcmp(bundle, "com.apple.Photos") &&
         !strcmp(path, "/System/Applications/Photos.app/Contents/MacOS/Photos"))
         return Mode::Photos;
+    if (!strcmp(process, "Weather") && bundle && !strcmp(bundle, "com.apple.weather") &&
+        !strcmp(path, "/System/Applications/Weather.app/Contents/MacOS/Weather"))
+        return Mode::Weather;
     if (!strcmp(process, "WindowServer") &&
         (!strcmp(path,
                  "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer") ||
@@ -57,7 +60,7 @@ static inline Mode select(const char *process, const char *path, const char *bun
 static inline Mode mode() {
     static const Mode m = [] {
         const char *name = getprogname();
-        if (!name || (strcmp(name, "Photos") && strcmp(name, "WindowServer")))
+        if (!name || (strcmp(name, "Photos") && strcmp(name, "WindowServer") && strcmp(name, "Weather")))
             return Mode::Original;
         char path[4096], build[64] = {};
         uint32_t n = sizeof path;
@@ -65,7 +68,8 @@ static inline Mode mode() {
         if (_NSGetExecutablePath(path, &n) || sysctlbyname("kern.osversion", build, &len, nullptr, 0))
             return Mode::Original;
         return select(name, path,
-                      !strcmp(name, "Photos") ? NSBundle.mainBundle.bundleIdentifier.UTF8String : nullptr,
+                      (!strcmp(name, "Photos") || !strcmp(name, "Weather"))
+                          ? NSBundle.mainBundle.bundleIdentifier.UTF8String : nullptr,
                       build);
     }();
     return m;
@@ -76,8 +80,11 @@ static inline bool permitted() {
 static inline bool wsEnabled() {
     return mode() == Mode::Consumer;
 }
+static inline bool weatherMode() {
+    return mode() == Mode::Weather;
+}
 static inline bool localXR() {
-    return permitted() || wsEnabled();
+    return permitted() || wsEnabled() || weatherMode();
 }
 static inline bool isPacked(uint32_t cc) {
     return cc == 0x26773461u || cc == 0x26773372u;
@@ -110,7 +117,7 @@ static inline bool linearDrawable(Mode role, bool ca, MTLTextureDescriptor *d, I
            d.width == IOSurfaceGetWidth(s) && d.height == IOSurfaceGetHeight(s);
 }
 static bool publish(IOSurfaceRef s, uint32_t f, uint32_t seed, bool ownProbe = false) {
-    return (permitted() || (ownProbe && wsEnabled())) && s &&
+    return (permitted() || weatherMode() || (ownProbe && wsEnabled())) && s &&
            photos_receipt::publishLinear(s, IOSurfaceGetBytesPerRow(s), f, seed);
 }
 static bool canRead(IOSurfaceRef s, uint32_t f) {

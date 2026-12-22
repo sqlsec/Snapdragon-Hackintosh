@@ -240,6 +240,16 @@ command = "clang -fobjc-arc -O2 -framework Foundation -framework CoreMedia -fram
 timeout = 120
 
 [[test]]
+id = "photos-xr-policy"
+description = "Photos/Weather XR policy selection, receipts, pixel conversion and store tests"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/photos/",
+]
+command = "bash tools/stage4-native-metal/photos/test.sh"
+timeout = 120
+
+[[test]]
 id = "metal-caps-probe"
 description = "Metal capability/CoreImage probe host compile and run (UX-34/UX-35/UX-15)"
 platforms = ["darwin"]

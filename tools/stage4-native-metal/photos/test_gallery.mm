@@ -28,6 +28,13 @@ int main() {
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "other") == Mode::Original);
         assert(photos_policy::select("Photos", path, "other", "26C60") == Mode::Original);
         assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C60") == Mode::Original);
+        const char *weatherPath = "/System/Applications/Weather.app/Contents/MacOS/Weather";
+        assert(photos_policy::select("Weather", weatherPath, "com.apple.weather", "26C62") == Mode::Weather);
+        assert(photos_policy::select("Weather", weatherPath, "com.apple.weather", "26C60") == Mode::Weather);
+        assert(photos_policy::select("Weather", weatherPath, "com.apple.weather", "other") == Mode::Original);
+        assert(photos_policy::select("Weather", weatherPath, "other", "26C62") == Mode::Original);
+        assert(photos_policy::select("Weather", "/Applications/Weather.app/Contents/MacOS/Weather",
+                                     "com.apple.weather", "26C62") == Mode::Original);
         assert(photos_policy::mode() == Mode::Original);
         assert(photos_policy::select("Safari", "/Applications/Safari.app/Contents/MacOS/Safari",
                                      "com.apple.Safari", "26C60") == Mode::Original);

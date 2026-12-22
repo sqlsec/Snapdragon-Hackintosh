@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [繁體中文](README.zh-TW.md)
 
-[Issue #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) reports that Photos exits when setting an extended CAMetalLayer format on the built-in display with Color LCD. This option is off by default. `Policy.hpp` currently accepts kernel builds 26C60 and 26C62; the upstream test platform uses the Yoga 83ED, Adreno X1-85 and kernel build 26C60, and 26C62 has also been verified to launch Photos without crashing on a Yoga 83ED. On systems with a different kernel and user space, check `sysctl -n kern.osversion` first.
+[Issue #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5) reports that Photos exits when setting an extended CAMetalLayer format on the built-in display with Color LCD. This option is off by default. `Policy.hpp` currently accepts kernel builds 26C60 and 26C62; the upstream test platform uses the Yoga 83ED, Adreno X1-85 and kernel build 26C60, and 26C62 has also been verified to launch Photos without crashing on a Yoga 83ED. Weather's `CLKUIMetalQuadView` requests the same extended `CAMetalLayer` format, so `Policy.hpp` also permits the Weather app on 26C60/26C62; on 26C62 the measured result is a live Weather process/window after the fix (visual confirmation remains a user check). On systems with a different kernel and user space, check `sysctl -n kern.osversion` first.
 
 ## Build and rollback
 
@@ -18,7 +18,7 @@ The build script patches only the generated Objective-C++ frontend. It stops if 
 
 ## Scope
 
-Only system Photos and WindowServer gain the XR capability query. Photos uses FP16 intermediate textures to write formats 552–555. WindowServer can test its own XR textures. External shared XR surfaces are read-only and require matching format, layout, write generation and seed. Surface metadata provides consistency checks without authenticating the sender.
+Only system Photos, Weather and WindowServer gain the XR capability query. Photos and Weather use FP16 intermediate textures to write formats 552–555; WindowServer can test its own XR textures. External shared XR surfaces are read-only and require matching format, layout, write generation and seed. Surface metadata provides consistency checks without authenticating the sender.
 
 83ED is the test model. Runtime checks cover the kernel build, process identity and X1-85 chip. The synthetic Mac model is not used to identify the board. The renderer can compile Metal shaders before the gallery appears, so the Photos process on that device uses the Tier 2 argument-buffer compilation option across stages. The override excludes OpenCL and other applications. Only a missing Core Image name in a lookup without function constants can trigger an exact-name fallback in the original library.
 
