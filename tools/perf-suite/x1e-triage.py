@@ -21,7 +21,7 @@ SIGNATURES = {
     "opengl_mipmap": re.compile(r"gldGenerateTexMipmaps|glGenerateMipmap", re.I),
     "metal_asset_upgrader": re.compile(r"MTLAssetUpgraderD|sliceIDForDevice", re.I),
     "video_wallpaper_12903": re.compile(r"VT-DS.*-12903|-12903.*VT-DS", re.I),
-    "vpu_decode_stall": re.compile(r"decOk=0|dfrm reject|decOpen failed|dv decode", re.I),
+    "vpu_decode_stall": re.compile(r"dfrm reject|decOpen failed|dv decode", re.I),
     "skylight_digitizer_noise": re.compile(r"hid_event_callback: Invalid event type: 11", re.I),
     "ble_vsc_701": re.compile(r"status 701|BD_VSC_LE_META", re.I),
     "cryptexd_preboot": re.compile(r"cryptexd.*mkdirat|mkdirat.*Read-only file system", re.I),

@@ -13,6 +13,7 @@
  */
 #pragma once
 /* 标准 C++/Foundation/ABI 头文件由 x1e_vt_encoderd.mm 在命名空间外引入 */
+#include "X1EVtDfinPolicy.h"
 
 namespace x1e_vt_dec {
 
@@ -935,6 +936,7 @@ private:
     uint32_t totalSubmitted = 0;
     uint32_t totalEmitted   = 0;
     uint32_t rejectLogCount = 0;
+    uint32_t dfinUnexpectedLogCount = 0;
 
     static void logSessionErr(const char *fmt, ...) __attribute__((format(printf, 1, 2))) {
         va_list ap;
@@ -1403,12 +1405,21 @@ public:
 
         if (h.type == cc("dfin")) {
             std::lock_guard<std::mutex> lk(mu);
-            if (!started || stopping || faulted) {
-                sendStatusReply(h.type, h.request, -12903);
+            const DfinDecision decision = decideDfin(started, stopping, faulted, frames.size());
+            if (decision.action == DfinAction::kReplyOk) {
+                sendStatusReply(h.type, h.request, 0);
                 return;
             }
-            if (frames.empty()) {
-                sendStatusReply(h.type, h.request, 0);
+            if (decision.action == DfinAction::kReplyInvalid) {
+                if (decision.logUnexpected) {
+                    ++dfinUnexpectedLogCount;
+                    if (dfinUnexpectedLogCount <= 3u || (dfinUnexpectedLogCount % 100u) == 0u) {
+                        logSessionErr("dfin reject unexpected cid=%u pid=%d started=%d stop=%d fault=%d q=%zu cnt=%u",
+                                      clientId, pid, started ? 1 : 0, stopping ? 1 : 0,
+                                      faulted ? 1 : 0, frames.size(), dfinUnexpectedLogCount);
+                    }
+                }
+                sendStatusReply(h.type, h.request, -12903);
                 return;
             }
             finishWanted = true;

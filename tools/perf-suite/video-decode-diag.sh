@@ -12,7 +12,8 @@ grep -aE 'decOpen failed|dfrm reject|parseFdsParam|Dbuf failed|decEmit failed|DE
 echo "== VT-DS -12903 count (this boot) =="
 log show --last boot --style compact --predicate 'eventMessage CONTAINS "VT-DS" AND eventMessage CONTAINS "-12903"' 2>/dev/null | wc -l || true
 echo "== diagnostic note =="
-echo "If decOk=0 and the daemon log shows q=8/decOpen failed, hardware HEVC decode is stalling on the VPU33 HFI path."
+echo "dec is the decoded-frame counter; decOk is the D0 self-test flag (not a decode success count)."
+echo "If dec does not grow across a decode run and the daemon log shows q=8/decOpen failed, hardware HEVC decode is stalling on the VPU33 HFI path."
 echo "Mitigation for a controlled test (requires reboot/restart and user approval):"
 echo "  sudo touch /private/var/db/x1e-vtpv-dec-disabled   # disables paravirt decoder, uses Apple software fallback"
 echo "  rollback: sudo rm /private/var/db/x1e-vtpv-dec-disabled"

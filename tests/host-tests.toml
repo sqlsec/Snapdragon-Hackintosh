@@ -182,6 +182,17 @@ command = "python3 -m unittest tests/test_triage.py -v"
 timeout = 60
 
 [[test]]
+id = "vt-dfin-policy"
+description = "VT decoder dfin (FinishDelayedFrames) state table policy (UX-39)"
+paths = [
+  "tools/stage1-kc/native-video/daemon/X1EVtDfinPolicy.h",
+  "tools/stage1-kc/native-video/daemon/X1EVtDecoder.h",
+  "tools/stage1-kc/native-video/daemon/test_vt_dfin_policy.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-video/daemon/test_vt_dfin_policy.cpp -o {tmp}/test_vt_dfin_policy && {tmp}/test_vt_dfin_policy"
+timeout = 60
+
+[[test]]
 id = "pins-audit"
 description = "Pins, license and distribution manifest audit"
 paths = [

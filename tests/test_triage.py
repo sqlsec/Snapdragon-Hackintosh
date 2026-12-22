@@ -21,7 +21,8 @@ class TriageTests(unittest.TestCase):
             "2026-12-20 E bluetoothd BD_VSC_LE_META_ADD_ADV_MATCHING_RULE completed with status 701",
             "2026-12-20 E cryptexd unexpected failure: mkdirat: [30: Read-only file system]",
             "2026-12-20 E coremedia VT-DS signalled err=-12903",
-            "2026-12-20 E kernel decOk=0 dec=2 uuid 12345678-1234-1234-1234-1234567890ab ip 192.168.1.25 mac 02:11:22:33:44:55",
+            "2026-12-20 E kernel dec=2 decOk=0 uuid 12345678-1234-1234-1234-1234567890ab ip 192.168.1.25 mac 02:11:22:33:44:55",
+            "2026-12-20 E x1e-vt-encoderd decOpen failed codec=2 3840x2160",
             "noise line",
         ]
         result = TRIAGE.triage_lines(lines)
@@ -38,6 +39,16 @@ class TriageTests(unittest.TestCase):
             counts = TRIAGE.count_ips(reports)
             self.assertEqual(counts, {"MTLAssetUpgraderD": 1, "cryptexd": 1})
             self.assertNotIn("192.168.1.25", json.dumps(result))
+
+    def test_healthy_decok_is_not_decode_stall(self) -> None:
+        healthy = [
+            "2026-12-20 Df kernel debug.x1e_vpu_status: st=20 err=0 dec=5745 decOk=0 [READY]",
+            "2026-12-20 Df kernel debug.x1e_vtpv_status: err=0 drop=0",
+        ]
+        result = TRIAGE.triage_lines(healthy)
+        self.assertNotIn("vpu_decode_stall", result["signatures"])
+        failed = ["2026-12-20 E x1e-vt-encoderd dsta decOpen failed codec=2 3840x2160"]
+        self.assertEqual(TRIAGE.triage_lines(failed)["signatures"]["vpu_decode_stall"], 1)
 
 
 if __name__ == "__main__":
