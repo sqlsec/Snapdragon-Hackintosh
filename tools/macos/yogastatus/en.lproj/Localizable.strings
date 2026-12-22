@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+"header.more.tip" = "More Options";
+"panel.empty.hint" = "All modules hidden — click sliders above to enable";
+"panel.expand.more" = "Show All Parameters";
+"panel.expand.less" = "Hide Parameters";
+
+"panel.cpu.title" = "CPU";
+"panel.cpu.userSys" = "User %d%% · Sys %d%%";
+"panel.cpu.kv.load" = "Load";
+"panel.cpu.kv.split" = "Split";
+
+"panel.mem.title" = "Memory";
+"panel.mem.kv.app" = "App";
+"panel.mem.kv.wired" = "Wired";
+"panel.mem.kv.comp" = "Compressed";
+"mem.pressure.normal" = "Normal";
+"mem.pressure.warn" = "Warn";
+"mem.pressure.critical" = "Critical";
+
+"panel.net.wifi" = "Wi-Fi";
+"panel.net.usb" = "USB";
+"panel.net.cellular" = "Cellular";
+"panel.net.offline" = "Offline";
+"panel.net.session" = "Total ↓ %@ · ↑ %@";
+"panel.net.kv.iface" = "Interface";
+"panel.net.kv.packets" = "Packets";
+"panel.net.packets.val" = "Rx %@ · Tx %@ · Err %@";
+
+"panel.power.charging" = "Charging · %d%%";
+"panel.power.full" = "Full · %d%%";
+"panel.power.external" = "Plugged In · %d%%";
+"panel.power.battery" = "On Battery · %d%%";
+"panel.power.unavailable" = "Power Unavailable";
+"panel.power.fastTag" = "Fast";
+"panel.power.usbTag" = "USB";
+"panel.power.drawBadge" = "Draw %@";
+"panel.power.externalSub" = "External Power";
+"panel.power.chargingSub" = "Charging";
+"panel.power.batterySub" = "Battery Power";
+"panel.power.kv.input" = "Input";
+"panel.power.kv.cell" = "Cell";
+"panel.power.kv.thermal" = "Thermal";
+
+"panel.hw.title" = "Hardware & System";
+
+"power.timeToFullMin" = "~%u min to full";
+"power.timeToFullHr" = "~%uh %um to full";
+"power.timeToFullHrExact" = "~%uh to full";
+"power.timeToEmptyMin" = "~%u min left";
+"power.timeToEmptyHr" = "~%uh %um left";
+"power.timeToEmptyHrExact" = "~%uh left";
+
+"panel.thermal.withTemp" = "Thermal %@ · Batt %@";
+"panel.thermal.only" = "Thermal %@";
+"thermal.nominal" = "Normal";
+"thermal.fair" = "Fair";
+"thermal.serious" = "Serious";
+"thermal.critical" = "Critical";
+
+"cust.bar.section" = "Menu Bar";
+"cust.bar.cpu" = "CPU Usage";
+"cust.bar.memory" = "Memory Usage";
+"cust.bar.network" = "Live Network";
+"cust.bar.power" = "Charging Power";
+"cust.bar.powerBattery" = "Battery Draw";
+"cust.bar.netStyle" = "Net Layout";
+"cust.bar.netSingle" = "Single Icon";
+"cust.bar.netDual" = "Dual ↑↓";
+
+"cust.panel.section" = "Panel Modules";
+"cust.panel.compute" = "CPU & Memory";
+"cust.panel.network" = "Live Network";
+"cust.panel.power" = "Power & Thermal";
+"cust.panel.expandDefault" = "Expand All Parameters";
+
+"cust.refresh.section" = "Refresh Interval";
+"cust.reset" = "Reset Defaults";
+"cust.done" = "Done";
+
+"update.check" = "Check for Updates";
+"update.checking" = "Checking for Updates…";
+"update.upToDate" = "Up to Date";
+"update.available" = "New Version %@…";
+"update.failed" = "Update Check Failed — Retry";
+
+"changelog.title" = "%@ Release Notes";
+"changelog.loading" = "Loading release notes…";
+"changelog.emptyBody" = "No release notes provided.";
+"changelog.fetchFailed" = "Unable to reach GitHub Releases. Check your network connection and try again.";
+"changelog.notFoundForVersion" = "No release entry found for version %@.";
+"changelog.upgradeGuide" = "Upgrade Guide…";
+"changelog.releasesPage" = "Releases Page…";
+
+"about.menu" = "About %@";
+"about.author" = "Author: %@";
+"about.license" = "License: BSD-2-Clause-Patent";
+"about.project" = "Project: ";
+"about.notices" = "Third-party notices: ";
+
+"app.quit" = "Quit";
+
+"control.keepAwake" = "Keep Awake";
+"control.reverseMouse" = "Flip Mouse";
+"control.reverseTrackpad" = "Flip Trackpad";
+"panel.cpu.cluster" = "Cluster %u";
+"panel.cpu.cores" = "%u cores";
+"cluster.Super" = "Super";
+"cluster.Performance" = "Perf";
+"cluster.Efficiency" = "Eff";
+"panel.net.ethernet" = "Ethernet";
+"panel.power.externalOnly" = "External Power";
+"panel.power.systemBadge" = "System %@";
+"cust.controls.section" = "Quick Controls";
+"cust.controls.panel" = "Panel";
+"cust.controls.bar" = "Menu Bar";
+"cust.launchAtLogin" = "Open at Login";
+"version.dev" = "Development";
+"version.devCommit" = "Development · %@";
+"changelog.toolHint" = "To update, download the new version from the releases page.";
+"changelog.platformHint" = "To update, follow the upgrade guide.";
+"about.profile" = "Device profile";
+"about.noticesLink" = "Third-party notices";
+
+"update.to" = "Update to v%@";
+
+"menu.customize" = "Customize…";
+"menu.changelog" = "Release Notes";
+"panel.power.kv.battery" = "Battery";
+"panel.power.val.health" = "Health %@";
+"panel.power.val.cycles" = "%u cycles";
+"panel.net.title" = "Network";
+
+"panel.mem.kv.swap" = "Swap";
+"panel.power.kv.power" = "Power";
+"panel.power.val.batt" = "Batt %@";
+"panel.power.val.sys" = "Sys %@";
+"panel.power.val.limit" = "Cap %@";
+"panel.power.val.body" = "Body %@";
+"panel.hw.kv.gpu" = "GPU";
+"panel.hw.kv.display" = "Display";
+"panel.hw.kv.storage" = "Storage";
+"panel.hw.kv.uptime" = "Uptime";
+"panel.hw.kv.system" = "System";
+"panel.hw.val.brightness" = "Brightness %@";
+"cust.refresh.seconds" = "%gs";
+"login.errorTitle" = "Unable to Change Open at Login";
+"about.profile.device" = "Profile: %@ (from %@)";
+"about.profile.generic" = "Generic Mac defaults";

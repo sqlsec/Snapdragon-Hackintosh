@@ -391,6 +391,12 @@ sudo tools/deploy-esp.sh
 | **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond`、`dasd`、`watchdogd` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
 | **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
 
+### YogaStatus 選單列（選用）
+
+`YogaStatus.app` 是從 OPP `userland/menubar` 移植的 profile 驅動選單列監控（BSD-2-Clause-Patent，版權歸 yzddmr6 與貢獻者；見 `tools/macos/yogastatus/ORIGIN.toml`、`LICENSE`、`AppIcon.icns.license`）。它透過 `boards/yoga-83ed.status-profile.json5` 顯示 CPU 三叢集、記憶體、網路、電池、GPU 頻率/溫度、重新整理率與亮度；已省略 SM8750 的 boot-switch 與自動旋轉控制。
+
+在 Mac 上執行 `tools/macos/build-yogastatus-macos.sh build/yogastatus` 建置並 ad-hoc 簽署，執行 `tools/macos/yogastatus/tests/run-tests.sh` 執行 host tests。在 Yoga 上以 root 執行 `sudo tools/macos/yogastatus/install-yogastatus-macos.sh build/yogastatus`：它會將既有路徑備份為 `.old-YYYYMMDD`，安裝 `/Applications/YogaStatus.app`、`/Library/Application Support/YogaStatus/` 與 `/Library/LaunchAgents/org.x1e.status.plist`，並驗證簽章與 plist。回滾執行 `sudo tools/macos/yogastatus/rollback-yogastatus-macos.sh [YYYYMMDD]`。圖形登入後由 Aqua LaunchAgent 自動啟動選單列 App。
+
 ## 9. 還原與疑難排解
 
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
