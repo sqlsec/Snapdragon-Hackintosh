@@ -14,5 +14,10 @@ file's header or in the upstream project, for example:
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
   and applies them
 
+- tools/macos/yogastatus/: ported and adapted from onepluspad-2pro-macos
+  userland/menubar (commit 70ef6ee1, BSD-2-Clause-Patent, Copyright (c) 2026
+  yzddmr6 and contributors; see tools/macos/yogastatus/{LICENSE,ORIGIN.toml,
+  AppIcon.icns.license}); adapted for YOGA 83ED without the boot-switch
+
 No Apple, Qualcomm or Lenovo binaries are included or licensed here.
 
