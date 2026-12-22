@@ -20,7 +20,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-x1e-rgha-stride.patch,NativeMetal-x1e-gl-mipmap-targetinfo.patch,NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr.patch,mesa-85fda3b-x1e-ir3.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-x1e-rgha-stride.patch,NativeMetal-x1e-gl-mipmap-targetinfo.patch,NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr.patch,NativeMetal-x1e-ycbcr-log.patch,mesa-85fda3b-x1e-ir3.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -37,6 +37,7 @@ if [ ! -d src ]; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-gl-mipmap-targetinfo.patch"
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-family.patch"
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr.patch"
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-log.patch"
 fi
 
 # Keep an old source directory intact if it lacks the paired API changes.
@@ -55,6 +56,9 @@ if ! grep -q 'X1E: Apple1..Apple3' "$WORK/src/objc/NativeAdrenoMetalV2/NativeAdr
 fi
 if ! grep -q 'nm_v2_converted_ycbcr_texture' "$WORK/src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr.patch"
+fi
+if ! grep -q 'nm_v2_note_ycbcr_bind_once' "$WORK/src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-log.patch"
 fi
 
 if [ ! -d mesa ]; then

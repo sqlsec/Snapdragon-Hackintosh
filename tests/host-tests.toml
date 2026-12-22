@@ -260,6 +260,16 @@ command = "clang -fobjc-arc -O2 -framework Foundation -framework Metal -framewor
 timeout = 60
 
 [[test]]
+id = "ycbcr-format-probe"
+description = "Private YCbCr format probe against frozen Apple GPU expectations (UX-36/UX-37/UX-38)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/ycbcr_format_probe.mm",
+]
+command = "clang++ -std=c++17 -O2 -fobjc-arc -framework Foundation -framework Metal -framework CoreVideo -framework IOSurface tools/stage4-native-metal/probes/ycbcr_format_probe.mm -o {tmp}/ycbcr_format_probe && {tmp}/ycbcr_format_probe"
+timeout = 120
+
+[[test]]
 id = "yogastatus-build"
 description = "Build and ad-hoc sign YogaStatus.app on a macOS host (Phase N4)"
 platforms = ["darwin"]
