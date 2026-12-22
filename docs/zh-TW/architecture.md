@@ -51,7 +51,7 @@
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 與平台替身 |
 | `native-usb4/` | X1EUsb4 | 三埠 USB4 / Thunderbolt 4 Host Router、40 Gb/s CL0、雙向 XDomain、非阻塞面板與 ThunderboltIP 網路橋接（`X1E_USB4=1` + `x1e-usb4=7`） |
 
-GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。
+GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。WindowServer 的 Apple 私用兩平面 YCbCr/P010 IOSurface 格式由固定版本的 `nm_ycbcr_2p_metallib.h` GPU pass 轉換為 RGB（位於 `tools/stage4-native-metal/ycbcr/`，來自 deanu/NativeMetal-A830，MIT），因此在宣告 Apple1–Apple3 GPU family 後，動態航拍桌布仍保持正確顏色。
 
 三埠 USB4 / Thunderbolt 4 驅動原始碼（`tools/stage1-kc/native-usb4/`）與韌體唯讀擷取腳本（`tools/usb4/extract-uc-fw.sh`）已合入儲存庫，預設建置仍維持關閉（`X1E_USB4=0`），顯式設定 `X1E_USB4=1` 並搭配 `x1e-usb4=7` 可啟用三埠 Host Router 冷啟動、40 Gb/s CL0、雙向 XDomain、非阻塞面板與 ThunderboltIP 網路橋接；PCIe/USB3/DP 通道及多埠並發壓測仍在推進中。
 
