@@ -1333,6 +1333,43 @@ void testDpuMirror()
         assert(dpComputeTu(preferred.pclkKhz, 24u, 4u, 5400u, tu) && tu.ratioPpm > 800000u);
     }
 
+    /* DM72u advertises 3840x2160@120 as CTA VIC 118.  HBR3 must select and shorten it; HBR2 stays at 60. */
+    VideoMode vic118{};
+    assert(ctaVicMode(118, vic118) && vic118.pclkKhz == 1188000u && vic118.hdisplay == 3840u &&
+           vic118.vdisplay == 2160u && vic118.htotal == 4400u && vic118.vtotal == 2250u);
+    uint8_t dmExt[256] = {};
+    memcpy(dmExt, dm72u, 128);
+    dmExt[126] = 1u;
+    fillEdidChecksum(dmExt);
+    uint8_t *dmCta = dmExt + 128;
+    dmCta[0] = 0x02u; dmCta[1] = 0x03u; dmCta[2] = 8u; dmCta[3] = 0u;
+    dmCta[4] = (2u << 5) | 3u; dmCta[5] = 97u; dmCta[6] = 118u; dmCta[7] = 16u;
+    fillEdidChecksum(dmCta);
+    bool sawVic118 = false;
+    forEachEdidMode(dmExt, 256, [&](const VideoMode &m) {
+        if (m.pclkKhz == 1188000u && m.hdisplay == 3840u && m.vdisplay == 2160u &&
+            m.htotal == 4400u && m.vtotal == 2250u && modeMilliHz(m) == 120000u) sawVic118 = true;
+    });
+    assert(sawVic118 && externalWantsHbr3(dmExt, 256, 4));
+    VideoMode dmFast{}, dmSlow{};
+    assert(bestExternalMode(dmExt, 256, 8100u, 4u, 240u, dmFast));
+    assert(dmFast.hdisplay == 3840u && dmFast.vdisplay == 2160u && dmFast.htotal == 3920u &&
+           dmFast.vtotal == 2180u && dmFast.pclkKhz == 1025472u && (modeMilliHz(dmFast) + 500u) / 1000u == 120u);
+    {
+        TuParams dmTu{};
+        DpRate dmRate{};
+        uint32_t dmM = 0, dmN = 0;
+        assert(externalBpp(dmFast.pclkKhz, 8100u, 4u) == 24u);
+        assert(dpComputeTu(dmFast.pclkKhz, 24u, 4u, 8100u, dmTu) && dmTu.ratioPpm <= 985000u);
+        assert(dpRateFor(8100u, dmRate) && dpPixelMn(dmRate.vcoDivKhz, dmFast.pclkKhz, dmM, dmN));
+    }
+    assert(bestExternalMode(dmExt, 256, 5400u, 4u, 240u, dmSlow));
+    assert(dmSlow.hdisplay == 3840u && dmSlow.vdisplay == 2160u && dmSlow.pclkKhz == 594000u &&
+           modeMilliHz(dmSlow) == 60000u);
+    ExternalTimings dmMenu{};
+    dmMenu.build(dmFast, dmExt, 256, 8100u, 4u);
+    assert(dmMenu.count == 2u && dmMenu.hz(0) == 120u && dmMenu.hz(1) == 60u);
+
     static uint32_t mdp[0x8F000 / 4];
     static uint32_t vbif[0x2008 / 4];
     memset(mdp, 0, sizeof(mdp));
