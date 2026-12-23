@@ -101,6 +101,26 @@ static inline uint64_t interpolateAlwaysOnCounter(uint64_t savedGpuTicks,
     return savedGpuTicks + delta;
 }
 
+// Overflow-safe tick delta conversion (avoids (delta * scale) uint64 wraparound).
+static inline uint64_t ticksToScaled(uint64_t startTicks, uint64_t endTicks,
+                                     uint64_t freqHz, uint64_t scale)
+{
+    if (endTicks <= startTicks || freqHz == 0ULL)
+        return 0ULL;
+    const uint64_t delta = endTicks - startTicks;
+    return (delta / freqHz) * scale + (((delta % freqHz) * scale) / freqHz);
+}
+
+static inline uint64_t ticksToMs(uint64_t startTicks, uint64_t endTicks, uint64_t freqHz)
+{
+    return ticksToScaled(startTicks, endTicks, freqHz, 1000ULL);
+}
+
+static inline uint64_t ticksToUs(uint64_t startTicks, uint64_t endTicks, uint64_t freqHz)
+{
+    return ticksToScaled(startTicks, endTicks, freqHz, 1000000ULL);
+}
+
 } // namespace x1e_slumber
 
 #endif // X1E_GPU_SLUMBER_POLICY_H

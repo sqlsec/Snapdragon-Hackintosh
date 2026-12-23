@@ -124,6 +124,18 @@ int main()
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
     }
 
+    // 6. Overflow-safe tick-to-ms/us conversion handles skew, zero freq, and large deltas.
+    {
+        assert(ticksToMs(1000ULL, 1000ULL + 19200000ULL, 19200000ULL) == 1000ULL);
+        assert(ticksToMs(1000ULL, 1000ULL + 1574400ULL, 19200000ULL) == 82ULL);
+        assert(ticksToUs(1000ULL, 1000ULL + 24000ULL, 24000000ULL) == 1000ULL);
+        assert(ticksToMs(2000ULL, 1000ULL, 19200000ULL) == 0ULL);
+        assert(ticksToUs(1000ULL, 2000ULL, 0ULL) == 0ULL);
+        // Delta above UINT64_MAX / 1000 would overflow naive (delta * 1000) / freq.
+        const uint64_t bigDelta = 19200000ULL * 1000000000ULL; // 1e9 seconds
+        assert(ticksToMs(0ULL, bigDelta, 19200000ULL) == 1000000000000ULL);
+    }
+
     std::printf("test_gpu_slumber: ALL PASSED\n");
     return 0;
 }

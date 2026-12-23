@@ -456,8 +456,16 @@ static CpState gCp;
 static inline uint64_t readCntvctEl0()
 {
     uint64_t v = 0;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    // Use newline, not ';': ';' starts a comment in Mach-O arm64 clang assembly.
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
+}
+
+static inline uint64_t readCntfrqEl0()
+{
+    uint64_t f = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ULL;
 }
 
 static inline uint64_t readAlwaysOnRawLocked()
@@ -1468,12 +1476,9 @@ static bool wakeFromSlumberLocked()
     updateSharedStatus();
 
     const uint64_t tWakeEnd = readCntvctEl0();
-    const uint64_t sleepMs = (tWakeStart > gCp.slumberEnterCntvct)
-        ? (((tWakeStart - gCp.slumberEnterCntvct) * 1000ULL) / 19200000ULL)
-        : 0ULL;
-    const uint64_t wakeUs = (tWakeEnd > tWakeStart)
-        ? (((tWakeEnd - tWakeStart) * 1000000ULL) / 19200000ULL)
-        : 0ULL;
+    const uint64_t cntFrq = readCntfrqEl0();
+    const uint64_t sleepMs = x1e_slumber::ticksToMs(gCp.slumberEnterCntvct, tWakeStart, cntFrq);
+    const uint64_t wakeUs = x1e_slumber::ticksToUs(tWakeStart, tWakeEnd, cntFrq);
 
     __atomic_add_fetch(&gCp.slumberWakes, 1ULL, __ATOMIC_RELAXED);
     if (coldFallback)
