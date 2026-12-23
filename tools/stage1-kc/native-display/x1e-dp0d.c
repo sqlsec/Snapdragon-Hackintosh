@@ -62,7 +62,7 @@ static bool connectDisplay(int orientation, int policy, int changes)
     if (!plugged(orientation, policy, changes) || !control(2)) return false;
     sleep(1);
     usleep(500000);
-    const int rates[] = {4, 4, 4, 5, 4, 5};
+    const int rates[] = {4, 4, 4, 4, 4, 5};
     const int modes[] = {18, 17, 17, 16, 16, 16};
     for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index < sizeof(rates) / sizeof(rates[0]); ++index) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;

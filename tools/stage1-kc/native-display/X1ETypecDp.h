@@ -191,10 +191,18 @@ static constexpr uint8_t  kAuxNativeWr            = 0x8u;
 static constexpr uint8_t  kAuxNativeRd            = 0x9u;
 static constexpr uint8_t  kEdidI2cAddr            = 0x50u;
 
+/* DP Alt Mode on a two-lane combination port (Pin D / F): 2-lane DP + USB3. */
+static inline bool dpCombo(const PanPortInfo &port)
+{
+    return port.valid && port.mux == 3u && port.svid == 0xff01u &&
+           (port.pinAssign == 4u || port.pinAssign == 6u);
+}
+
 static inline bool desktopPort(const PanPortInfo &port)
 {
-    return port.valid && port.mux == 2u && port.svid == 0xff01u && port.hpd &&
-           (port.pinAssign == 3u || port.pinAssign == 5u);
+    if (!port.valid || port.svid != 0xff01u || !port.hpd) return false;
+    if (dpCombo(port)) return true;
+    return port.mux == 2u && (port.pinAssign == 3u || port.pinAssign == 5u);
 }
 
 struct DpConnectors {
@@ -1036,14 +1044,20 @@ static inline uint8_t lttprCount(uint8_t code)
     return 0u;
 }
 
-static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len,
+                         int *outRc = nullptr, uint32_t *outIntr = nullptr)
 {
-    return dpAuxTransfer(dp, kAuxNativeWr, addr, b, len, false) == 0;
+    const int rc = dpAuxTransfer(dp, kAuxNativeWr, addr, b, len, false, outIntr);
+    if (outRc) *outRc = rc;
+    return rc == 0;
 }
 
-static inline bool dpcdR(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+static inline bool dpcdR(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len,
+                         int *outRc = nullptr, uint32_t *outIntr = nullptr)
 {
-    return dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false) == 0;
+    const int rc = dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false, outIntr);
+    if (outRc) *outRc = rc;
+    return rc == 0;
 }
 
 static inline bool validSinkCaps(const uint8_t caps[16])
@@ -1052,6 +1066,19 @@ static inline bool validSinkCaps(const uint8_t caps[16])
     return caps[0] >= 0x10u && caps[0] <= 0x21u &&
            (caps[1] == 0x06u || caps[1] == 0x0au || caps[1] == 0x14u || caps[1] == 0x1eu) &&
            (lanes == 1u || lanes == 2u || lanes == 4u);
+}
+
+/* A DP-to-HDMI converter (branch device) reports a downstream port in DPCD 0x0005:
+ * bit 0 = downstream port present, bits 2:1 = port type (2 = HDMI). */
+static inline bool dpHdmiBridgeCap(const uint8_t caps[16])
+{
+    return (caps[5] & 0x01u) != 0u && (((caps[5] >> 1) & 0x07u) == 0x02u);
+}
+
+/* Quirks for the identified two-lane HDMI bridge only; direct DP sinks and 4-lane links keep the mainline flow. */
+static inline bool dpBridge2Lane(const uint8_t caps[16], uint8_t lanes)
+{
+    return lanes == 2u && validSinkCaps(caps) && dpHdmiBridgeCap(caps);
 }
 
 /* Optional DP 1.4 receiver capabilities. Preserve the AUX return codes so a
@@ -1087,6 +1114,22 @@ static inline bool dpLaneEqOk(const uint8_t st[6], uint8_t lanes)
     for (uint8_t l = 0; l < lanes; ++l)
         if (((st[l >> 1] >> ((l & 1u) * 4u)) & 0x7u) != 0x7u) return false;
     return (st[2] & 0x1u) != 0u; /* INTERLANE_ALIGN_DONE */
+}
+
+/* WCH DP->HDMI bridge: the fresh-TPS3 ladder reports CHANNEL_EQ_DONE+SYMBOL_LOCKED on every lane and
+ * INTERLANE_ALIGN_DONE but leaves CR_DONE clear. Checked per lane, never as a pair. */
+static inline bool dpLaneEqSymOk(const uint8_t st[6], uint8_t lanes)
+{
+    for (uint8_t l = 0; l < lanes; ++l)
+        if (((st[l >> 1] >> ((l & 1u) * 4u)) & 0x7u) != 0x6u) return false;
+    return (st[2] & 0x1u) != 0u; /* INTERLANE_ALIGN_DONE */
+}
+
+static inline bool dpLaneSymOk(const uint8_t st[6], uint8_t lanes)
+{
+    for (uint8_t l = 0; l < lanes; ++l)
+        if (((st[l >> 1] >> ((l & 1u) * 4u)) & 0x4u) == 0u) return false; /* SYMBOL_LOCKED */
+    return (st[2] & 0x1u) != 0u;
 }
 
 static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p)
@@ -1155,16 +1198,32 @@ struct TrainSegment {
     uint8_t  repeater;     /* 0 = the sink itself */
     bool     fromSource;   /* its input is driven by our PHY, not by a repeater */
     uint32_t crDelay, eqDelay;
+    bool     bridge = false; /* identified two-lane DP->HDMI bridge on the sink segment */
     uint32_t pattern() const { return repeater ? lttprBase(repeater) : 0x102u; }
 };
 
-static inline int dpReadLaneStatus(const MmioOps &dp, const TrainSegment &seg, uint8_t st[6], uint32_t *intr)
+/* Sink lane status. Some DP->HDMI converters DEFER every read that starts at 0x202/0x203 while a training
+ * pattern is set, but answer the same registers through a read starting at 0x200; once a bridge sees that
+ * DEFER it switches `*wide` and reads 8 bytes at 0x200 from then on. */
+static inline int dpReadLaneStatus(const MmioOps &dp, const TrainSegment &seg, uint8_t st[6], uint32_t *intr,
+                                   bool *wide = nullptr)
 {
-    if (!seg.repeater) return dpAuxTransfer(dp, kAuxNativeRd, 0x202u, st, 6u, false, intr);
-    uint8_t b[5] = {};
-    const int rc = dpAuxTransfer(dp, kAuxNativeRd, lttprBase(seg.repeater) + 0x20u, b, 5u, false, intr);
+    if (seg.repeater) {
+        uint8_t b[5] = {};
+        const int rc = dpAuxTransfer(dp, kAuxNativeRd, lttprBase(seg.repeater) + 0x20u, b, 5u, false, intr);
+        if (rc != 0) return rc;
+        st[0] = b[0]; st[1] = b[1]; st[2] = b[2]; st[3] = 0u; st[4] = b[3]; st[5] = b[4];
+        return 0;
+    }
+    if (!(wide && *wide)) {
+        const int rc = dpAuxTransfer(dp, kAuxNativeRd, 0x202u, st, 6u, false, intr);
+        if (rc != -11 || !seg.bridge || !wide) return rc;
+        *wide = true;
+    }
+    uint8_t w[8] = {};
+    const int rc = dpAuxTransfer(dp, kAuxNativeRd, 0x200u, w, 8u, false, intr);
     if (rc != 0) return rc;
-    st[0] = b[0]; st[1] = b[1]; st[2] = b[2]; st[3] = 0u; st[4] = b[3]; st[5] = b[4];
+    for (uint32_t i = 0; i < 6u; ++i) st[i] = w[2u + i];
     return 0;
 }
 
@@ -1177,6 +1236,7 @@ static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, cons
     auto apply = [&](uint8_t pattern, uint8_t v, uint8_t p, bool withPattern) {
         return dpApplyVxPx(dp, phy, r.mbps, lanes, pattern, v, p, withPattern, seg.pattern(), seg.fromSource);
     };
+    bool wide = false;
     res.stage = 1;
     if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return; }
     uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF;
@@ -1184,7 +1244,7 @@ static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, cons
     bool crOk = false;
     for (res.crLoops = 1; res.crLoops <= 10u; ++res.crLoops) {
         dp.delayUs(dp.ctx, seg.crDelay);
-        res.auxRc = dpReadLaneStatus(dp, seg, res.status, &res.auxIntr);
+        res.auxRc = dpReadLaneStatus(dp, seg, res.status, &res.auxIntr, &wide);
         if (res.auxRc != 0) { res.rc = -5; break; }
         if (dpLaneCrOk(res.status, lanes)) { crOk = true; break; }
         uint8_t nv, np;
@@ -1204,20 +1264,72 @@ static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, cons
     const uint32_t stBit = 1u << (tps - 1u);
     /* TPS4 is the only pattern sent scrambled, and its DPCD code is 7 */
     const uint8_t pat = tps == 4u ? 0x07u : static_cast<uint8_t>(tps | 0x20u);
+    const bool bridge = seg.bridge && !seg.repeater && tps == 3u;
+    if (bridge) {
+        /* The bridge latches its EQ verdict only when TPS3 starts fresh from pattern-off, so climb its
+         * pre-emphasis ladder from PE0 with a new pattern start per step. */
+        uint8_t off = 0u;
+        if (dpcdW(dp, seg.pattern(), &off, 1u)) dp.delayUs(dp.ctx, 1000u);
+        v = 0u; p = 0u;
+    }
     if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; return; }
     if (!apply(pat, v, p, true)) { res.rc = -5; return; }
     bool eqOk = false;
-    for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
+    const uint8_t maxEqLoops = bridge ? 24u : 6u;
+    for (res.eqLoops = 1; res.eqLoops <= maxEqLoops; ++res.eqLoops) {
         dp.delayUs(dp.ctx, seg.eqDelay);
-        res.auxRc = dpReadLaneStatus(dp, seg, res.status, &res.auxIntr);
+        res.auxRc = dpReadLaneStatus(dp, seg, res.status, &res.auxIntr, &wide);
         if (res.auxRc != 0) { res.rc = -5; break; }
-        if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
-        if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+        if (!bridge) {
+            if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
+            if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+        } else {
+            if (dpLaneCrOk(res.status, lanes) && dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+            if (dpLaneEqSymOk(res.status, lanes)) {
+                /* Per-lane EQ + symbol lock and inter-lane alignment, CR_DONE clear. Prove CR on every
+                 * lane with one real TPS1 pass, then TPS3 again; pattern-off then latches 0x77. */
+                uint8_t chk[6] = {};
+                if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; break; }
+                if (!apply(0x21u, v, p, true)) { res.rc = -5; break; }
+                dp.delayUs(dp.ctx, seg.eqDelay);
+                if ((res.auxRc = dpReadLaneStatus(dp, seg, chk, &res.auxIntr, &wide)) != 0) { res.rc = -5; break; }
+                if (!dpLaneCrOk(chk, lanes)) { res.rc = -72; break; }
+                if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; break; }
+                if (!apply(pat, v, p, true)) { res.rc = -5; break; }
+                dp.delayUs(dp.ctx, seg.eqDelay);
+                if ((res.auxRc = dpReadLaneStatus(dp, seg, res.status, &res.auxIntr, &wide)) != 0) { res.rc = -5; break; }
+                if (dpLaneEqOk(res.status, lanes) || dpLaneEqSymOk(res.status, lanes) ||
+                    (dpLaneCrOk(res.status, lanes) && dpLaneSymOk(res.status, lanes))) { eqOk = true; break; }
+                res.rc = -73; break;
+            }
+        }
         dpMaxAdjust(res.status, lanes, v, p);
-        if (!apply(pat, v, p, false)) { res.rc = -5; break; }
+        if (bridge) {
+            /* the bridge latches its verdict at pattern start: restart TPS3 with the new V/P */
+            uint8_t off = 0u;
+            if (!dpcdW(dp, seg.pattern(), &off, 1u)) { res.rc = -5; break; }
+            dp.delayUs(dp.ctx, 1000u);
+            if (!apply(pat, v, p, true)) { res.rc = -5; break; }
+        } else if (!apply(pat, v, p, false)) { res.rc = -5; break; }
     }
     res.v = v; res.p = p;
-    if (!eqOk) { if (res.rc == -1) res.rc = -73; return; }
+    if (!eqOk) {
+        if (bridge && dpLaneCrOk(res.status, lanes)) {
+            /* The bridge can wedge at 0x11 (CR_DONE only, no adjust request) after a ladder-accepted link was
+             * released; stepping fresh TPS3 pre-emphasis through PE2 (it asks for PE3) then PE3 unwedges it. */
+            for (uint8_t kickP = 2u; kickP <= 3u; ++kickP) {
+                uint8_t off = 0u;
+                if (!dpcdW(dp, seg.pattern(), &off, 1u)) break;
+                dp.delayUs(dp.ctx, 1000u);
+                if (!apply(pat, 0u, kickP, true)) break;
+                dp.delayUs(dp.ctx, seg.eqDelay);
+                uint8_t kick[6] = {};
+                if (dpReadLaneStatus(dp, seg, kick, &res.auxIntr, &wide) != 0) break;
+            }
+        }
+        if (res.rc == -1) res.rc = -73;
+        return;
+    }
     res.stage = 3;
     res.rc = 0;
 }
@@ -1230,7 +1342,8 @@ static inline uint32_t dpTrainInterval(uint8_t raw, uint32_t none)
 
 /* Link training. Assumes PHY and link clocks are up. With repeaters, the one next to us goes first and the sink last. */
 static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters,
+                                          bool bridge = false)
 {
     LinkTrainResult res{};
     res.repeaters = repeaters;
@@ -1266,13 +1379,14 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     }
     /* From DPCD 1.4 on the sink's interval only covers equalisation; clock recovery is read after 100 us. */
     const TrainSegment sink{0u, repeaters == 0u, caps[0] < 0x14u ? dpTrainInterval(caps[14], 100u) : 100u,
-                            dpTrainInterval(caps[14], 400u)};
+                            dpTrainInterval(caps[14], 400u), bridge};
     dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res);
     return res;
 }
 
 static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy, const DpRate &rate,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u,
+                                          bool bridge = false)
 {
     if (!validSinkCaps(caps) || (lanes != 1u && lanes != 2u && lanes != 4u) ||
         lanes > (caps[2] & 0x1fu) || rate.bwCode > caps[1]) {
@@ -1280,7 +1394,7 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
         invalid.rc = -22;
         return invalid;
     }
-    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters);
+    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters, bridge);
     uint8_t disable = 0u;
     if (!dpcdW(dp, 0x102u, &disable, 1u) && !result.rc) result.rc = -5;
     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
@@ -1626,6 +1740,7 @@ static inline bool ctaVicMode(uint8_t vic, VideoMode &m)
     static constexpr Entry kModes[] = {
         {4,   74250u, {1280, 1390, 1430, 1650}, {720, 725, 730, 750}},
         {16, 148500u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
+        {31, 148500u, {1920, 2008, 2052, 2640}, {1080, 1084, 1089, 1125}},
         {63, 297000u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
         {95, 297000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
         {97, 594000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
@@ -1905,6 +2020,7 @@ static constexpr uint32_t kMirOptCtl1        = 1u << 19;
 static constexpr uint32_t kMirOptDma1        = 1u << 20;
 static constexpr uint32_t kMirOptActive      = 1u << 21;
 static constexpr uint32_t kMirOptDualFetch   = 1u << 22;
+static constexpr uint32_t kSingleVigActive = 1u << 28;
 static constexpr uint32_t kRetiming = 1u << 29;
 static constexpr uint32_t kIndependentFetch = 1u << 30;
 static constexpr uint32_t kDesktopOptions = kMirOptWideBus | kMirOptPeriphFlush | kMirOptMisr |
@@ -2032,12 +2148,12 @@ static inline void dpuMirrorSyncFetch(volatile uint32_t *mdp, uint32_t opts = 0u
     mdp[(mirrorCtl(opts) + kCtlFlush) / 4u] = mirrorPipeFlush(opts);
 }
 
-static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show)
+static inline uint32_t dpuExternalStageCursor(volatile uint32_t *mdp, uint32_t opts, bool show)
 {
     const uint32_t control = mirrorCtl(opts) / 4u;
     const uint32_t active = mdp[control + kCtlFetchActive / 4u];
     const bool staged = (active & 2u) != 0;
-    if (!show && !staged) return;
+    if (!show && !staged) return 0u;
     uint32_t flush = 1u << 12;
     if (show != staged) {
         const uint32_t mixers = (opts & kMirOptSplit) ? 2u : 1u;
@@ -2049,7 +2165,49 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
         mdp[control + kCtlFetchActive / 4u] = show ? (active | 2u) : (active & ~2u);
         flush |= kCtlFlushControl;
     }
-    mdp[control + kCtlFlush / 4u] = flush;
+    return flush;
+}
+
+static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show)
+{
+    const uint32_t flush = dpuExternalStageCursor(mdp, opts, show);
+    if (flush) mdp[(mirrorCtl(opts) + kCtlFlush) / 4u] = flush;
+}
+
+static constexpr int kExternalScaleAuto = 3;
+
+static inline bool externalUseSingleVig(int setting, uint32_t width, uint32_t height,
+                                        uint32_t dstWidth, uint32_t dstHeight)
+{
+    // Match the tested scanout sizes, including the two HiDPI backing sizes.
+    if (setting == kExternalScaleAuto)
+        return dstWidth == 2560u && dstHeight == 1440u &&
+               ((width == 2048u && height == 1152u) ||
+                (width == 3840u && height == 2160u) ||
+                (width == 4096u && height == 2304u));
+    if (!width || width == dstWidth) return false;
+    // The source line-width limit does not establish one scaler's bandwidth.
+    if (setting == 1)
+        return width <= 2560u &&
+            ((dstWidth == 2560u && dstHeight == 1440u) || (dstWidth == 1920u && dstHeight == 1080u));
+    return setting == 2 && width >= 2880u && width <= 4096u && dstWidth == 2560u && dstHeight == 1440u;
+}
+
+// Keep both source pipes reserved. For scaled frames, remove VIG2 from
+// both mixers so a single continuous VIG3 scaler supplies the split output.
+static inline uint32_t dpuExternalStageVideo(volatile uint32_t *mdp, bool singleVig)
+{
+    const uint32_t control = kMdpCtl1 / 4u;
+    const uint32_t vig2Shift = 6u, vig2Fetch = 1u << 18;
+    for (uint32_t side = 0; side < 2u; ++side) {
+        volatile uint32_t &layer = mdp[control + kCtlLayerLm2 / 4u + side];
+        const uint32_t current = layer;
+        const uint32_t vig3Stage = (current >> kCtlVig3Shift) & 7u;
+        layer = (current & ~(7u << vig2Shift)) | ((singleVig ? 0u : vig3Stage) << vig2Shift);
+    }
+    volatile uint32_t &fetch = mdp[control + kCtlFetchActive / 4u];
+    fetch = (fetch & ~vig2Fetch) | (singleVig ? 0u : vig2Fetch);
+    return kCtlFlushControl | kCtlFlushLm2 | (kCtlFlushLm2 << 1u);
 }
 
 /* Source sizes one external flip can scan out to a targetWidth x targetHeight panel (scaler up to 2:1 down). */
@@ -2067,20 +2225,23 @@ static inline bool dpuFastSourceFits(uint64_t width, uint64_t height, uint32_t t
 }
 
 static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height,
-                                       uint32_t targetWidth, uint32_t targetHeight)
+                                       uint32_t targetWidth, uint32_t targetHeight, bool singleVig = false)
 {
     if (!mdp || !dpuExternalSourceFits(width, height, targetWidth, targetHeight) ||
         !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
         (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
-    const uint32_t source = (height << 16) | (width / 2u);
-    const uint32_t target = (targetHeight << 16) | (targetWidth / 2u);
-    for (uint32_t part = 0; part < 2; ++part) {
-        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
+    const uint32_t pipeCount = singleVig ? 1u : 2u;
+    const uint32_t srcPipeWidth = width / pipeCount;
+    const uint32_t dstPipeWidth = targetWidth / pipeCount;
+    const uint32_t source = (height << 16) | srcPipeWidth;
+    const uint32_t target = (targetHeight << 16) | dstPipeWidth;
+    for (uint32_t part = 0; part < pipeCount; ++part) {
+        const uint32_t pipe = (singleVig || part) ? kMdpVig3 : kMdpVig2;
         mdp[(pipe + kSsppSrcSize) / 4u] = source;
         mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
-        mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
+        mdp[(pipe + kSsppSrcXy) / 4u] = part * srcPipeWidth;
         mdp[(pipe + kSsppOutSize) / 4u] = target;
-        mdp[(pipe + kSsppOutXy) / 4u] = part * (targetWidth / 2u);
+        mdp[(pipe + kSsppOutXy) / 4u] = part * dstPipeWidth;
         dpuMirrorScaler(mdp, pipe, source, target);
         for (uint32_t channel = 0; channel < 3u; ++channel)
             mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;
@@ -2418,6 +2579,7 @@ static constexpr uint32_t kSharedComFields[] = {
 };
 struct PortRouting {
     bool saved = false;
+    bool combo = false;             /* Pin D/F combo port: the PHY was in USB3 + 2-lane DP mode */
     uint32_t common[sizeof(kSharedComFields) / sizeof(uint32_t)] = {};
     uint32_t tx[2][sizeof(kQmpV6N4DpTx) / sizeof(RegVal) + sizeof(kSharedTxFields) / sizeof(uint32_t)] = {};
     uint32_t power = 0;
@@ -2438,7 +2600,7 @@ static inline void dpControllerOff(const MmioOps &dp)
     (void)dp.rd32(dp.ctx, kDpAuxCtrl);
 }
 
-static inline void savePortRouting(const MmioOps &io, PortRouting &route)
+static inline void savePortRouting(const MmioOps &io, PortRouting &route, bool combo = false)
 {
     if (route.saved) return;
     uint32_t index = 0;
@@ -2450,13 +2612,14 @@ static inline void savePortRouting(const MmioOps &io, PortRouting &route)
         for (uint32_t offset : kSharedTxFields) route.tx[lane][index++] = io.rd32(io.ctx, base + offset);
     }
     route.power = io.rd32(io.ctx, kQmpDpPhyOff + kQmpDpPhyPdCtl);
+    route.combo = combo;
     route.saved = true;
 }
 
 static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
 {
     if (!route.saved) return true;
-    if ((io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != 2u) return false;
+    if ((io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != (route.combo ? 3u : 2u)) return false;
     io.wr32(io.ctx, kQmpComResetOvrdCtrl, io.rd32(io.ctx, kQmpComResetOvrdCtrl) | 0x3fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
     for (uint32_t lane = 0; lane < 2; ++lane) {
@@ -2537,6 +2700,7 @@ struct Dp0State {
     VideoMode mode{};
     uint16_t linkMbps = 0;
     uint8_t  linkLanes = 0;
+    bool     bridge = false;        /* link trained with the two-lane HDMI bridge quirk */
     uint32_t pixM = 0, pixN = 0;
     /* HBR3 modes: a sink that failed one stays on HBR2 until it is plugged in again */
     uint32_t bpp = 24u;
@@ -2871,7 +3035,7 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
 
 static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
 {
-    if (!readOnly && p0.valid && p0.mux >= 3u) {
+    if (!readOnly && p0.valid && p0.mux >= 3u && !dpCombo(p0)) {
         snprintf(st->status, sizeof(st->status), "ps8830 err=usb4_busy");
         return EBUSY;
     }
@@ -2986,7 +3150,9 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
     st->edidLen = 0;
     st->edidSum = {};
     st->linkMbps = st->linkLanes = 0;
-    const bool other = port.valid && port.mux >= 3u; /* USB4 waits for this release, so the PHY is still ours to restore */
+    /* USB4 waits for this release, so the PHY is still ours to restore. A combo DP route we saved is restored
+     * completely; any other mux>=3 owner (USB4 / TBT3) programs the retimer itself. */
+    const bool other = port.valid && port.mux >= 3u && !(dpCombo(port) && st->route.saved && st->route.combo);
     if (st->route.saved) quiesceDpLocked(st);
     if (st->route.saved) {
         volatile uint8_t *gcc = nullptr, *phy = nullptr;
@@ -3032,7 +3198,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
     st->edidLen = 0;
     st->edidSum = {};
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xff01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
         return ENODEV;
     }
@@ -3110,7 +3276,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     MmioOps pio{&pc, kernRd32, kernWr32, kernDelayUs};
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
     const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
-    if (desktopPort(p0)) savePortRouting(pio, st->route);
+    if (desktopPort(p0)) savePortRouting(pio, st->route, comboUsb3);
     (void)qmpComInitDp(pio, orient, comboUsb3);
     IODelay(50u);
     qmpPhy0InitDpAux(phy0);
@@ -3220,11 +3386,12 @@ static inline uint32_t branchOn(volatile uint8_t *cc, uint32_t cbcr)
 static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, uint16_t wantMbps)
 {
     st->linkTrained = st->streamReady = st->desktopPrepared = false;
+    st->bridge = false;
     if (!st->auxReady) {
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=need_ctrl3 (run ctrl=2 then ctrl=3 first)");
         return EINVAL;
     }
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xFF01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,svid=0x%x)",
                  p0.valid ? 1 : 0, p0.mux, p0.svid);
         return EINVAL;
@@ -3295,6 +3462,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     DpRate r{};
     (void)dpRateFor(mbps, r);
     const bool flipped = (p0.orientation == 1u);
+    const bool bridge2 = dpBridge2Lane(caps, lanes);
 
     const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
     if (pb.err != kPhyErrNone) {
@@ -3335,7 +3503,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
 
     LinkTrainResult lt{};
     if (linkRcgOk && (cLink & kClkOffBit) == 0u) {
-        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count);
+        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count, bridge2);
         if (lt.rc != 0 && rep.count) {
             /* Repeater refused: let it follow the sink's training on its own, as before. */
             IOLog("X1EDp%u: segment training failed rc=%d stage=%u seg=%u/%u aux=%d/0x%x st=%02x.%02x.%02x.%02x.%02x\n",
@@ -3343,7 +3511,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
                   lt.status[0], lt.status[1], lt.status[2], lt.status[4], lt.status[5]);
             uint8_t mode = kLttprTransparent;
             (void)dpcdW(dio, kLttprMode, &mode, 1u);
-            lt = dpLinkTrain(dio, pio, r, lanes, caps);
+            lt = dpLinkTrain(dio, pio, r, lanes, caps, 0u, bridge2);
         }
     }
     else lt.rc = -19;
@@ -3355,17 +3523,18 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     if (!st->linkTrained && r.mbps == 8100u) st->failFast();
     st->linkMbps = r.mbps;
     st->linkLanes = lanes;
+    st->bridge = bridge2;
     st->pixM = m;
     st->pixN = n;
 
     snprintf(st->status, sizeof(st->status),
              "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x "
-             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x aux=%d/0x%x rep=%u seg=%u(%d:%02x.%02x.%02x.%02x.%02x)",
+             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x aux=%d/0x%x rep=%u seg=%u(%d:%02x.%02x.%02x.%02x.%02x) br=%u",
              r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.stage, lt.crLoops, lt.eqLoops,
              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
              lt.readyFail, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14], lt.auxRc, lt.auxIntr,
-             lt.repeaters, lt.segment, rep.rc, rep.raw[0], rep.raw[1], rep.raw[2], rep.raw[3], rep.raw[4]);
+             lt.repeaters, lt.segment, rep.rc, rep.raw[0], rep.raw[1], rep.raw[2], rep.raw[3], rep.raw[4], bridge2 ? 1u : 0u);
     return st->linkTrained ? 0 : EIO;
 }
 
@@ -3655,7 +3824,7 @@ static inline void dp0WriteStateCtrl(const DpHardware &hw, uint32_t v)
 }
 
 /* DP0 link/stream health: MAINLINK_READY, STATE_CTRL, DPCD 0x202..0x204 */
-static inline bool dp0HealthString(char *out, size_t cap, uint8_t lanes, const DpHardware &hw)
+static inline bool dp0HealthString(char *out, size_t cap, uint8_t lanes, const DpHardware &hw, bool bridge = false)
 {
     volatile uint8_t *dp0 = nullptr;
     IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
@@ -3663,13 +3832,19 @@ static inline bool dp0HealthString(char *out, size_t cap, uint8_t lanes, const D
     KernMmioCtx dc{dp0};
     MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
     uint8_t ls[6] = {};
-    const int rc = dpAuxTransfer(dio, kAuxNativeRd, 0x202u, ls, 3u, false);
+    int rc = dpAuxTransfer(dio, kAuxNativeRd, 0x202u, ls, 3u, false);
+    if (rc == -11 && bridge) {
+        uint8_t w[8] = {};
+        rc = dpAuxTransfer(dio, kAuxNativeRd, 0x200u, w, 8u, false);
+        if (rc == 0) { ls[0] = w[2]; ls[1] = w[3]; ls[2] = w[4]; }
+    }
     const uint32_t rdy = mmioRd32(dp0, kDpMainlinkReady), stc = mmioRd32(dp0, kDpStateCtrl);
     const uint32_t p0te = mmioRd32(dp0, kDpP0Off + kDpP0TimingEngineEn);
     m->release();
     snprintf(out, cap, "dp(rdy=0x%x st=0x%x p0te=%u ls(%d)=%02x.%02x.%02x)", rdy, stc, p0te,
              rc, ls[0], ls[1], ls[2]);
-    return !rc && (rdy & 1u) && stc == kDpStateSendVideo && !p0te && dpLaneEqOk(ls, lanes);
+    const bool eqOk = dpLaneEqOk(ls, lanes) || (bridge && dpLaneEqSymOk(ls, lanes));
+    return !rc && (rdy & 1u) && stc == kDpStateSendVideo && !p0te && eqOk;
 }
 
 static inline void getEdidHex(char *out, size_t cap)
@@ -3688,6 +3863,137 @@ static inline void getEdidHex(char *out, size_t cap)
     out[w] = '\0';
     if (st->lock) IOLockUnlock(st->lock);
 }
+
+#ifdef X1E_DP_DEBUG
+/* Experimental-build only: raw DPCD / DP0 register debug command (debug.x1e_dp0_dpcd):
+ *   r <dpcd> [len]         native AUX read (len default 1, max 16)
+ *   w <dpcd> <b0> [b1..]   native AUX write (max 16 bytes)
+ *   R <off>                read DP0 register (offset inside the DP0 block)
+ *   W <off> <val>          write DP0 register
+ * Compiled only when the kernel is built with X1E_DP_DEBUG=1. */
+struct Dp0DebugCmd {
+    char     op = 0;
+    uint32_t addr = 0;
+    uint32_t len = 0;
+    uint32_t val = 0;
+    uint8_t  data[16] = {};
+};
+
+static inline int debugHexDigit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline bool debugParseHex(const char *&p, uint32_t maxDigits, uint32_t &out)
+{
+    while (*p == ' ' || *p == '\t') ++p;
+    uint32_t v = 0u, n = 0u;
+    while (n < maxDigits) {
+        const int d = debugHexDigit(*p);
+        if (d < 0) break;
+        v = (v << 4) | uint32_t(d);
+        ++p; ++n;
+    }
+    if (n == 0u) return false;
+    out = v;
+    return true;
+}
+
+static inline bool parseDp0DebugCmd(const char *in, Dp0DebugCmd &out)
+{
+    if (!in) return false;
+    out = Dp0DebugCmd{};
+    while (*in == ' ' || *in == '\t') ++in;
+    const char op = *in;
+    if (op) ++in;
+    while (*in == ' ' || *in == '\t') ++in;
+    if (op == 'r' || op == 'w') {
+        uint32_t addr = 0u;
+        if (!debugParseHex(in, 5u, addr) || addr > 0xFFFFFu) return false;
+        out.op = op;
+        out.addr = addr;
+        if (op == 'r') {
+            uint32_t len = 1u;
+            const char *save = in;
+            if (debugParseHex(in, 2u, len)) {
+                if (len == 0u || len > 16u) return false;
+            } else {
+                in = save;
+                len = 1u;
+            }
+            out.len = len;
+        } else {
+            uint32_t n = 0u;
+            while (n < 16u) {
+                const char *save = in;
+                uint32_t b = 0u;
+                if (!debugParseHex(in, 2u, b)) { in = save; break; }
+                if (b > 0xFFu) return false;
+                out.data[n++] = static_cast<uint8_t>(b);
+                while (*in == ' ' || *in == '\t') ++in;
+            }
+            if (n == 0u) return false;
+            out.len = n;
+        }
+        return true;
+    }
+    if (op == 'R' || op == 'W') {
+        uint32_t off = 0u, val = 0u;
+        if (!debugParseHex(in, 4u, off) || (off & 3u) != 0u) return false;
+        out.op = op;
+        out.addr = off;
+        if (op == 'W') {
+            if (!debugParseHex(in, 8u, val)) return false;
+            out.val = val;
+        }
+        return true;
+    }
+    return false;
+}
+
+static inline int dp0DebugCmdExec(const char *in, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return EINVAL;
+    out[0] = '\0';
+    Dp0State *st = dp0State();
+    if (!st) return ENOMEM;
+    if (st->lock) IOLockLock(st->lock);
+    const DpHardware &hw = st->hardware();
+    volatile uint8_t *dp0 = nullptr;
+    IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
+    Dp0DebugCmd c{};
+    int rc = 0;
+    if (!m) {
+        snprintf(out, cap, "nomap");
+        rc = ENOMEM;
+    } else if (!parseDp0DebugCmd(in, c)) {
+        snprintf(out, cap, "syntax: r <dpcd> [len] | w <dpcd> <b..> | R <off> | W <off> <val>");
+        rc = EINVAL;
+    } else if (c.op == 'r' || c.op == 'w') {
+        KernMmioCtx dc{dp0};
+        MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
+        uint32_t intr = 0u;
+        const int xrc = dpAuxTransfer(dio, c.op == 'r' ? kAuxNativeRd : kAuxNativeWr, c.addr, c.data, c.len,
+                                      false, &intr);
+        size_t n = static_cast<size_t>(snprintf(out, cap, "%c %05x rc=%d intr=0x%x data=", c.op, c.addr, xrc, intr));
+        for (uint32_t i = 0; i < c.len && n + 4u < cap; ++i)
+            n += static_cast<size_t>(snprintf(out + n, cap - n, "%02x", c.data[i]));
+        IOLog("X1EDp%u dbg: %s\n", st->portIndex, out);
+        rc = xrc ? EIO : 0;
+    } else if (c.op == 'R') {
+        snprintf(out, cap, "R %04x = 0x%08x", c.addr, mmioRd32(dp0, c.addr));
+    } else {
+        mmioWr32(dp0, c.addr, c.val);
+        snprintf(out, cap, "W %04x = 0x%08x (now 0x%08x)", c.addr, c.val, mmioRd32(dp0, c.addr));
+    }
+    if (m) m->release();
+    if (st->lock) IOLockUnlock(st->lock);
+    return rc;
+}
+#endif /* X1E_DP_DEBUG */
 
 static inline int runCtrl(int cmd, const DpConnectors &connectors)
 {

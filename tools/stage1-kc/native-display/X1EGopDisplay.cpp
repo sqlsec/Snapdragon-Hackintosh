@@ -149,6 +149,7 @@ static int gX1EDp0Auto = 0;
 static int gX1EExtend = 0;
 static int gX1EExternalIrq = 0;
 static int gX1EExternalRates = 0;
+static int gX1EExternalSingleVig = x1e_typec_dp::kExternalScaleAuto;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
@@ -4385,6 +4386,29 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eDp0CtrlSysctl, "I",
             "X1E DP0 (10=GCC,11=GPIO10,12=DISPCC,1=diag,2=PS8830,20=PS8830-RO,3=AUX/EDID,4/5/6=train HBR2/HBR/RBR,7=TPG,8=stop,13=start,14=stop,15=dump,16=preferred,17=120 Hz,18=144 Hz,19=release port)");
 
+#ifdef X1E_DP_DEBUG
+static char gX1EDp0DpcdOut[192] = "none";
+
+static int x1eDp0DpcdSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int err = SYSCTL_OUT(req, gX1EDp0DpcdOut, strlen(gX1EDp0DpcdOut) + 1u);
+    if (err || !req->newptr) return err;
+    if (req->newlen == 0 || req->newlen > 95u) return EINVAL;
+    char cmd[96];
+    err = SYSCTL_IN(req, cmd, req->newlen);
+    if (err) return err;
+    cmd[req->newlen] = '\0';
+    char out[160];
+    (void)x1e_typec_dp::dp0DebugCmdExec(cmd, out, sizeof(out));
+    strlcpy(gX1EDp0DpcdOut, out, sizeof(gX1EDp0DpcdOut));
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_dpcd, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDp0DpcdSysctl, "A",
+            "X1E DP0 experimental raw debug: write 'r <dpcd> [len]' | 'w <dpcd> <b..>' | 'R <off>' | 'W <off> <val>', read back result");
+#endif
+
 static int x1eDp0EdidSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4454,6 +4478,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
+static int x1eDpScaleSingleVigSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gX1EExternalSingleVig, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > x1e_typec_dp::kExternalScaleAuto) return EINVAL;
+        __atomic_store_n(&gX1EExternalSingleVig, value, __ATOMIC_RELEASE);
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigSysctl, "I",
+            "External single VIG (0=off, 1=up to 2560 source pixels, 2=2880-4096 to 1440p, 3=auto on next flip)");
+static int x1eDpScaleSingleVigActiveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kSingleVigActive) != 0u;
+    return sysctl_handle_int(oidp, &value, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig_active, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigActiveSysctl, "I", "Single VIG programmed on the last external flip");
 static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
@@ -4889,6 +4933,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp0_status);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
+#ifdef X1E_DP_DEBUG
+    sysctl_register_oid(&sysctl__debug_x1e_dp0_dpcd);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_dp0_dpudump);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_mirror_opt);
     int dpAuto = 0;
@@ -4901,6 +4948,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig_active);
     sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
@@ -9830,7 +9879,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             const uint32_t flush = fDpuMdp[(control + kCtlFlush) / 4u];
             const uint32_t fsr = fDpuCb ? fDpuCb[0x58u / 4u] : 0u;
             char dh[96] = {};
-            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw);
+            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw, st->bridge);
             const bool pixels = !(opts & kMirOptMisr) ||
                 ((fDpuMdp[(intfBase + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u) != 0);
             const uint32_t expected = static_cast<uint32_t>((uint64_t(st->mode.pclkKhz) * 1000u +
