@@ -436,8 +436,9 @@
      NMV2Texture *_parentTexture; // Non-nil for texture views (Layer 6B)
      NMV2Heap *_heap; // Non-nil when sub-allocated from NMV2Heap (Layer 6C)
      NSUInteger _heapOffset;
-@@ -9929,6 +10120,7 @@
+@@ -9929,7 +10120,8 @@
      BOOL _writesDirectSurface;
+     BOOL _x1eWritesSurface; // set before _commitRegState becomes 2
      uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
      uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
 +    photos_receipt::StagingBudget _xrStaging;
@@ -890,19 +891,18 @@
              [st _dispatchCompletion:^{
                  [self _completeWithWaitCode:finalRc
 @@ -22790,6 +23173,9 @@
-     }
  }
  - (void)waitUntilScheduled {
 +#if X1E_PHOTOS_XR_TRACE
 +    const auto startXR=nm_v2_uptime_ns();
 +#endif
+     const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
      if ([self status] < MTLCommandBufferStatusCommitted) {
          if (_queue) {
              [_queue _commitBuffer:self preferInline:YES];
-@@ -22809,6 +23195,9 @@
-         [_waitCond wait];
-     }
+@@ -22809,5 +23195,8 @@
      [_waitCond unlock];
+     if (x1eFinish && x1e_cg_surface_wait_caller(x1eCaller)) [self waitUntilCompleted];
 +#if X1E_PHOTOS_XR_TRACE
 +    if (photos_policy::permitted()) XR_EVENT("submit", "scheduled-us",_submitSeq,(nm_v2_uptime_ns()-startXR)/1000,_diagDrawCount);
 +#endif

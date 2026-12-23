@@ -66,9 +66,22 @@ if ! grep -q 'nmv2_ycbcr::shouldDirectBind' "$WORK/src/objc/NativeAdrenoMetalV2/
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-direct.patch"
 fi
 
-if [ ! -d mesa ]; then
-  git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
-  git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+if [ ! -f mesa/meson.build ]; then
+  MESA_COMMIT=85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  MESA_TARBALL="$WORK/cache/mesa-$MESA_COMMIT.tar.gz"
+  mkdir -p "$WORK/cache"
+  if [ ! -s "$MESA_TARBALL" ] || ! gzip -t "$MESA_TARBALL" 2>/dev/null; then
+    rm -f "$MESA_TARBALL" "$MESA_TARBALL.part"
+    curl -4 -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$MESA_TARBALL.part" \
+      "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$MESA_COMMIT/mesa-$MESA_COMMIT.tar.gz"
+    gzip -t "$MESA_TARBALL.part"
+    mv "$MESA_TARBALL.part" "$MESA_TARBALL"
+  fi
+  rm -rf mesa mesa.extract
+  mkdir -p mesa.extract
+  tar -xzf "$MESA_TARBALL" -C mesa.extract --strip-components=1
+  mv mesa.extract mesa
+  git -C mesa init -q
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-ir3.patch"
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-loop-fmad.patch"
 fi
