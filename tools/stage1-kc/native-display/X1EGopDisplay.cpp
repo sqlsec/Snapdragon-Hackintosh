@@ -149,6 +149,7 @@ static int gX1EDp0Auto = 0;
 static int gX1EExtend = 0;
 static int gX1EExternalIrq = 0;
 static int gX1EExternalRates = 0;
+static int gX1EExternalSingleVig = x1e_typec_dp::kExternalScaleAuto;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
@@ -4477,6 +4478,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
+static int x1eDpScaleSingleVigSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gX1EExternalSingleVig, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > x1e_typec_dp::kExternalScaleAuto) return EINVAL;
+        __atomic_store_n(&gX1EExternalSingleVig, value, __ATOMIC_RELEASE);
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigSysctl, "I",
+            "External single VIG (0=off, 1=up to 2560 source pixels, 2=2880-4096 to 1440p, 3=auto on next flip)");
+static int x1eDpScaleSingleVigActiveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kSingleVigActive) != 0u;
+    return sysctl_handle_int(oidp, &value, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig_active, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigActiveSysctl, "I", "Single VIG programmed on the last external flip");
 static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
@@ -4927,6 +4948,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig_active);
     sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);

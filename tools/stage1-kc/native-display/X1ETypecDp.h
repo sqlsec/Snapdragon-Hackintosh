@@ -2020,6 +2020,7 @@ static constexpr uint32_t kMirOptCtl1        = 1u << 19;
 static constexpr uint32_t kMirOptDma1        = 1u << 20;
 static constexpr uint32_t kMirOptActive      = 1u << 21;
 static constexpr uint32_t kMirOptDualFetch   = 1u << 22;
+static constexpr uint32_t kSingleVigActive = 1u << 28;
 static constexpr uint32_t kRetiming = 1u << 29;
 static constexpr uint32_t kIndependentFetch = 1u << 30;
 static constexpr uint32_t kDesktopOptions = kMirOptWideBus | kMirOptPeriphFlush | kMirOptMisr |
@@ -2147,12 +2148,12 @@ static inline void dpuMirrorSyncFetch(volatile uint32_t *mdp, uint32_t opts = 0u
     mdp[(mirrorCtl(opts) + kCtlFlush) / 4u] = mirrorPipeFlush(opts);
 }
 
-static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show)
+static inline uint32_t dpuExternalStageCursor(volatile uint32_t *mdp, uint32_t opts, bool show)
 {
     const uint32_t control = mirrorCtl(opts) / 4u;
     const uint32_t active = mdp[control + kCtlFetchActive / 4u];
     const bool staged = (active & 2u) != 0;
-    if (!show && !staged) return;
+    if (!show && !staged) return 0u;
     uint32_t flush = 1u << 12;
     if (show != staged) {
         const uint32_t mixers = (opts & kMirOptSplit) ? 2u : 1u;
@@ -2164,7 +2165,49 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
         mdp[control + kCtlFetchActive / 4u] = show ? (active | 2u) : (active & ~2u);
         flush |= kCtlFlushControl;
     }
-    mdp[control + kCtlFlush / 4u] = flush;
+    return flush;
+}
+
+static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show)
+{
+    const uint32_t flush = dpuExternalStageCursor(mdp, opts, show);
+    if (flush) mdp[(mirrorCtl(opts) + kCtlFlush) / 4u] = flush;
+}
+
+static constexpr int kExternalScaleAuto = 3;
+
+static inline bool externalUseSingleVig(int setting, uint32_t width, uint32_t height,
+                                        uint32_t dstWidth, uint32_t dstHeight)
+{
+    // Match the tested scanout sizes, including the two HiDPI backing sizes.
+    if (setting == kExternalScaleAuto)
+        return dstWidth == 2560u && dstHeight == 1440u &&
+               ((width == 2048u && height == 1152u) ||
+                (width == 3840u && height == 2160u) ||
+                (width == 4096u && height == 2304u));
+    if (!width || width == dstWidth) return false;
+    // The source line-width limit does not establish one scaler's bandwidth.
+    if (setting == 1)
+        return width <= 2560u &&
+            ((dstWidth == 2560u && dstHeight == 1440u) || (dstWidth == 1920u && dstHeight == 1080u));
+    return setting == 2 && width >= 2880u && width <= 4096u && dstWidth == 2560u && dstHeight == 1440u;
+}
+
+// Keep both source pipes reserved. For scaled frames, remove VIG2 from
+// both mixers so a single continuous VIG3 scaler supplies the split output.
+static inline uint32_t dpuExternalStageVideo(volatile uint32_t *mdp, bool singleVig)
+{
+    const uint32_t control = kMdpCtl1 / 4u;
+    const uint32_t vig2Shift = 6u, vig2Fetch = 1u << 18;
+    for (uint32_t side = 0; side < 2u; ++side) {
+        volatile uint32_t &layer = mdp[control + kCtlLayerLm2 / 4u + side];
+        const uint32_t current = layer;
+        const uint32_t vig3Stage = (current >> kCtlVig3Shift) & 7u;
+        layer = (current & ~(7u << vig2Shift)) | ((singleVig ? 0u : vig3Stage) << vig2Shift);
+    }
+    volatile uint32_t &fetch = mdp[control + kCtlFetchActive / 4u];
+    fetch = (fetch & ~vig2Fetch) | (singleVig ? 0u : vig2Fetch);
+    return kCtlFlushControl | kCtlFlushLm2 | (kCtlFlushLm2 << 1u);
 }
 
 /* Source sizes one external flip can scan out to a targetWidth x targetHeight panel (scaler up to 2:1 down). */
@@ -2182,20 +2225,23 @@ static inline bool dpuFastSourceFits(uint64_t width, uint64_t height, uint32_t t
 }
 
 static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height,
-                                       uint32_t targetWidth, uint32_t targetHeight)
+                                       uint32_t targetWidth, uint32_t targetHeight, bool singleVig = false)
 {
     if (!mdp || !dpuExternalSourceFits(width, height, targetWidth, targetHeight) ||
         !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
         (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
-    const uint32_t source = (height << 16) | (width / 2u);
-    const uint32_t target = (targetHeight << 16) | (targetWidth / 2u);
-    for (uint32_t part = 0; part < 2; ++part) {
-        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
+    const uint32_t pipeCount = singleVig ? 1u : 2u;
+    const uint32_t srcPipeWidth = width / pipeCount;
+    const uint32_t dstPipeWidth = targetWidth / pipeCount;
+    const uint32_t source = (height << 16) | srcPipeWidth;
+    const uint32_t target = (targetHeight << 16) | dstPipeWidth;
+    for (uint32_t part = 0; part < pipeCount; ++part) {
+        const uint32_t pipe = (singleVig || part) ? kMdpVig3 : kMdpVig2;
         mdp[(pipe + kSsppSrcSize) / 4u] = source;
         mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
-        mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
+        mdp[(pipe + kSsppSrcXy) / 4u] = part * srcPipeWidth;
         mdp[(pipe + kSsppOutSize) / 4u] = target;
-        mdp[(pipe + kSsppOutXy) / 4u] = part * (targetWidth / 2u);
+        mdp[(pipe + kSsppOutXy) / 4u] = part * dstPipeWidth;
         dpuMirrorScaler(mdp, pipe, source, target);
         for (uint32_t channel = 0; channel < 3u; ++channel)
             mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;
