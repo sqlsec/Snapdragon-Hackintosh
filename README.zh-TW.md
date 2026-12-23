@@ -67,9 +67,9 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | YogaStatus 選單列（選用） | ✅ | 從 OPP `userland/menubar` 移植的 profile 驅動 `YogaStatus.app`（BSD-2-Clause-Patent）：顯示 CPU 三叢集、記憶體、網路、電池、GPU 頻率/溫度、90 Hz 重新整理率與亮度；省略無硬體 boot-switch/旋轉控制；實機快照已驗證，登入項目已暫存 |
 | [Hexagon NPU](docs/zh-TW/npu.md) | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
 | 4K 影片硬體加速 | 🟡 | 硬體 H.264/HEVC 編碼與一般解碼工作階段可用；4K HEVC 半虛擬化解碼仍失敗（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 軟體回退開關切換已實測，不宣稱硬體 4K HEVC 已修復 |
-| 外接顯示器（USB-C DP） | 🟡 | CYS 2560×1600@144 三埠已實測；通用 EDID 模式（SAC DM72u 3840×2160）、外接 head 幾何/取幀、寬高比適配退回與游標映射已納入已部署 26C62 KC；SAC DM72u 4K 鏡像畫面、`X1EExternalFetch=Yes`/外接 flips 增長/fallback 0、雙獨立螢幕擴展、鏡像↔擴展切換、點擊測試與熱插拔恢復均已實機驗證（遠端 #36/#39 仍開放） |
+| 外接顯示器（USB-C DP） | ✅ | 上游 2026-12-23 實測：三個連接埠 **3840×2400 60 Hz**，內建螢幕維持 90 Hz；2560×1600 螢幕支援鏡像、延伸、60 / 120 / 144 Hz 與 10 種 HiDPI 縮放比例。本地 26C62 另做過 SAC DM72u 3840×2160 鏡像/延伸、外接 head 幾何/取幀與游標映射實機驗證。 |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
-| Thunderbolt / USB4 通道 | 🔧 | 實驗性獨立建置（尚未合入日用 KC）：三埠 Host Router 冷啟動與系統資訊列舉、CL0 穩定建鏈、與 MacBook Pro 雙向 XDomain 發現及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 0% 遺失，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 通道與熱插拔開發中 |
+| Thunderbolt / USB4 | 🔧 | 26C60 選用建置。三埠均實測 **40 Gb/s** NVMe 外接盒（PCIe Gen3 x4），支援熱插拔與同埠換接螢幕。ThunderboltIP 直連 MacBook Pro，單一串流實測 **17.1 Gb/s**。 [安裝](docs/zh-TW/install.md#usb4) · [實測](docs/zh-TW/benchmarks.md#dec23) |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 

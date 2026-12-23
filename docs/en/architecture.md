@@ -49,11 +49,19 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
-| `native-usb4/` | X1EUsb4 | 3-port USB4 / Thunderbolt 4 Host Routers, 40 Gb/s CL0, bidirectional XDomain, non-blocking Thunderbolt panel, and ThunderboltIP bridge (`X1E_USB4=1` + `x1e-usb4=7`) |
+| `native-usb4/` | X1EUsb4 | Three USB4 host routers, PCIe tunneling to an external NVMe drive, XDomain discovery, ThunderboltIP and System Information reporting |
 
 The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`). WindowServer's private two-plane YCbCr/P010 IOSurface formats are converted to RGB on the GPU by the pinned `nm_ycbcr_2p_metallib.h` pass (`tools/stage4-native-metal/ycbcr/`, ported from deanu/NativeMetal-A830; the source repo has no LICENSE file and the header has no SPDX tag), so dynamic aerial wallpapers keep correct colors when the Apple1–Apple3 GPU families are reported.
 
-The 3-port USB4 / Thunderbolt 4 driver (`tools/stage1-kc/native-usb4/`) and read-only firmware extraction helper (`tools/usb4/extract-uc-fw.sh`) are now in the repository. Default builds keep `X1E_USB4=0`; building with `X1E_USB4=1` and booting with `x1e-usb4=7` enables all three Host Routers, 40 Gb/s CL0, bidirectional XDomain discovery, non-blocking System Information reporting, and the ThunderboltIP bridge. PCIe/USB3/DP tunneling and multi-port concurrent stress testing remain in progress.
+### USB4, ThunderboltIP and DisplayPort on the same port
+
+**Driver design.** The USB4 driver is optional (`X1E_USB4=0` by default). The Type-C controller reports the negotiated mode for each port. `X1EUsb4` claims only the ports carrying USB4, saving the PHY and sideband pin settings. When the cable changes to DP Alt Mode, the driver stops USB4, restores the saved settings and releases that port. It holds the MISC resets before powering down the PHY so that the controller can start again.
+
+- **External display.** `X1ETypecDp.h` reads the monitor’s EDID, selects a timing within the link bandwidth and trains each segment of the DisplayPort link. On Port 1, if the first USB4 Gen3 attempt after display use stalls in `CLd`, the driver checks that the port is idle and the cable and clocks are valid before resetting the PS8830 retimer once. Ports 0 and 2 use normal negotiation.
+- **Storage.** For the tested ASM246x enclosure, `X1EUsb4UsbHold` temporarily reserves the USB storage interface while Type-C negotiates. The USB4 driver discovers the downstream router, establishes a PCIe tunnel and publishes the SSD through `X1EUsb4NvmeBlock`. The separate Wi-Fi component protects DMA allocation metadata and defers AWDL operations during firmware recovery after a disconnect.
+- **Networking.** XDomain discovers the peer and its network service. ThunderboltIP negotiates end-to-end flow control and uses a default transmit payload of 2032 bytes per fragment.
+
+**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC for 3840×2400 at 120 Hz remain unsupported. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
 Project updates use a deterministic tar image plus JSON manifest, with a host CLI `tools/x1e-update.py` that plans/applies only to mounted target trees, verifies SHA-256 per file, keeps a backup plus `.x1e-prev` rollback, and refuses Data prefixes. Version changes of System/Preboot are supported only against offline roots (Tart VM or disk image) with a before/after Data fingerprint; live ESP writes from macOS `msdos` may fail and should run from Ubuntu Live. Trust-cache modules are generated from a scan and verified before deployment, and the Preboot `com.apple.security.cryptexd` state directory is inspectable/repairable offline (#42).
 
@@ -69,6 +77,6 @@ Project updates use a deterministic tar image plus JSON manifest, with a host CL
 
 ## Safety design
 
-- The NVMe driver accepts a write only if it falls inside `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` and inside an Apple APFS or iSC partition. Every other write is rejected, and if no qualifying partition is found the whole disk stays read-only.
+- The internal NVMe driver accepts a write only if it falls inside `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` and inside an Apple APFS or iSC partition. Every other write is rejected, and if no qualifying partition is found the whole disk stays read-only.
 - Test boots use `BootNext` only, so the existing BootOrder and fallback entries are never changed.
 - Each machine's identity is generated randomly by `tools/gen-identity.py`; the repository contains no real serial numbers.

@@ -401,3 +401,58 @@ paths = [
 ]
  command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh tools/stage5-camera/cmio/build.sh"
 timeout = 30
+
+[[test]]
+id = "usb4-r1"
+description = "USB4 host router R1 runtime: TLMM/QMP/MCU, rings, root discovery, XDomain and ThunderboltIP"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_r1.cpp -o {tmp}/test_usb4_r1 && {tmp}/test_usb4_r1"
+timeout = 120
+
+[[test]]
+id = "usb4-r3"
+description = "USB4 downstream router, PCIe/NVMe tunnel and block-device bounds"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_r3.cpp -o {tmp}/test_usb4_r3 && {tmp}/test_usb4_r3"
+timeout = 120
+
+[[test]]
+id = "usb4-lab"
+description = "USB4 lab access stays inside one port's own registers (X1E_USB4_LAB opt-in)"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_lab.cpp -o {tmp}/test_usb4_lab && {tmp}/test_usb4_lab"
+timeout = 60
+
+[[test]]
+id = "usb4-off"
+description = "USB4 port stop never touches the router without its clocks"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_off.cpp -o {tmp}/test_usb4_off && {tmp}/test_usb4_off"
+timeout = 60
+
+[[test]]
+id = "usb4-handback"
+description = "USB4 handback restores PHY and sideband state for USB3/DP"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_handback.cpp -o {tmp}/test_usb4_handback && {tmp}/test_usb4_handback"
+timeout = 60
+
+[[test]]
+id = "usb4-panel"
+description = "Thunderbolt IORegistry/System Information panel checker"
+paths = [
+  "tools/usb4/check_panel.py",
+  "tools/usb4/test_panel.py",
+]
+command = "python3 -m unittest discover -s tools/usb4 -p 'test_panel.py'"
+timeout = 60

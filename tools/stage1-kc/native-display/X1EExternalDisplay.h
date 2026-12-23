@@ -104,9 +104,7 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
         display->fExternalWidth = display->fExternalHeight = 0u;
         display->fDpuScaledW = display->fDpuScaledH = 0u;
         display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
-        display->fExternalMfg[0] = '\0';
-        display->fExternalProduct = 0u;
-        display->fExternalName[0] = '\0';
+        display->fExternalId = {};
         display->setProperty("X1EExternalGeometry", "detached");
         display->hotPlug_notify(0);
         display->setProperty("X1EExternalOnline", false);
@@ -115,33 +113,19 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     }
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
-    if (!total || !x1e_typec_dp::externalHeadModeSupported(mode) ||
+    if (!total || !x1e_typec_dp::externalModeFits(mode, link->linkMbps, link->linkLanes) ||
         !(link->activeOptions & (x1e_typec_dp::kMirOptDualFetch | x1e_typec_dp::kMirOptScale)))
         return kIOReturnBadArgument;
     __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
     display->fExternalWidth = display->fExternalHeight = 0u;
     display->fDpuScaledW = display->fDpuScaledH = 0u;
     display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
-    display->fExternalMfg[0] = '\0';
-    display->fExternalProduct = 0u;
-    display->fExternalName[0] = '\0';
+    display->fExternalId = {};
     display->setProperty("X1EExternalGeometry", "pending");
     display->fDpuIntfOff = link->hardware().intfBase();
-    display->fPanelWidth = display->fRenderWidth = mode.hdisplay;
-    display->fPanelHeight = display->fRenderHeight = mode.vdisplay;
-    display->fVideo.v_width = mode.hdisplay;
-    display->fVideo.v_height = mode.vdisplay;
-    if (link->edidSum.valid) {
-        if (link->edidSum.mfg[0]) {
-            snprintf(display->fExternalMfg, sizeof(display->fExternalMfg), "%s", link->edidSum.mfg);
-        }
-        display->fExternalProduct = link->edidSum.product;
-        if (link->edidSum.monitorName[0]) {
-            snprintf(display->fExternalName, sizeof(display->fExternalName), "%s", link->edidSum.monitorName);
-        }
-    }
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
+    display->setExternalPanel(*link);
     display->setExternalTiming(mode);
     display->fHostMaxHz = display->fRefreshHz;
     if (!display->createDisplayAttributes()) return kIOReturnError;
@@ -152,9 +136,24 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setExternalVsync(true);
     display->scheduleNextVBL();
     display->hotPlug_notify(1);
-    IOLog("X1EExternal: hotplug port=%u rate=%u timings=%u\n", link->portIndex, display->fRefreshHz,
-          display->fTimingCount);
+    IOLog("X1EExternal: hotplug port=%u %ux%u rate=%u timings=%u sink=%s\n", link->portIndex, mode.hdisplay,
+          mode.vdisplay, display->fRefreshHz, display->fTimingCount,
+          display->fExternalId.mfg[0] ? display->fExternalId.name : "CYS");
     return kIOReturnSuccess;
+}
+
+// Panel size and identity follow the sink. The head is offline here, so neither the copy thread nor the cursor uses them.
+void XnuDisplay::setExternalPanel(const x1e_typec_dp::Dp0State &link)
+{
+    if (x1e_typec_dp::isCysPanel(link.edidSum) ||
+        !x1e_typec_dp::externalIdentity(link.edid, link.edidLen, fExternalId)) fExternalId = {};
+    IOLockLock(fScanoutLock);
+    fVideo.v_width = fRenderWidth = fPanelWidth = link.mode.hdisplay;
+    fVideo.v_height = fRenderHeight = fPanelHeight = link.mode.vdisplay;
+    fVideo.v_rowBytes = fRenderWidth * 4u;
+    fExternalWidth = fExternalHeight = 0;
+    fDpuScaledW = fDpuScaledH = 0;
+    IOLockUnlock(fScanoutLock);
 }
 
 void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)

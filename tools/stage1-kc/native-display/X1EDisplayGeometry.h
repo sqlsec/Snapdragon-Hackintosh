@@ -13,14 +13,22 @@
 
 namespace x1e_display_geometry {
 
+/* Bounds match the measured X1E DPU limits used by X1ETypecDp.h's external
+ * path: two mixers of at most 2560 pixels each (wide bus), the highest
+ * measured pixel clock (2560x1600@144, 644.29 MHz) and a 5120x3200 source
+ * canvas. */
 static constexpr uint32_t kMaxSourceWidth = 5120u;
-static constexpr uint32_t kMaxSourceHeight = 4096u;
-static constexpr uint32_t kMaxOutputWidth = 4096u;
-static constexpr uint32_t kMaxOutputHeight = 2304u;
-static constexpr uint32_t kMinExternalWidth = 1280u;
-static constexpr uint32_t kMaxExternalWidth = 4096u;
-static constexpr uint32_t kMinExternalHeight = 720u;
-static constexpr uint32_t kMaxExternalHeight = 2304u;
+static constexpr uint32_t kMaxSourceHeight = 3200u;
+static constexpr uint32_t kMaxOutputWidth = 5120u;
+static constexpr uint32_t kMaxOutputHeight = 2560u;
+static constexpr uint32_t kMinExternalWidth = 640u;
+static constexpr uint32_t kMaxExternalWidth = 5120u;
+static constexpr uint32_t kMinExternalHeight = 480u;
+static constexpr uint32_t kMaxExternalHeight = 2560u;
+static constexpr uint32_t kMinSurfaceWidth = 640u;
+static constexpr uint32_t kMaxSurfaceWidth = 5120u;
+static constexpr uint32_t kMinSurfaceHeight = 400u;
+static constexpr uint32_t kMaxSurfaceHeight = 3200u;
 
 enum Error : uint32_t {
     kOk = 0u,
@@ -61,7 +69,8 @@ static inline bool validExternalTiming(uint32_t w, uint32_t h)
 
 static inline bool validExternalSurface(uint32_t w, uint32_t h)
 {
-    return validExternalTiming(w, h);
+    return w >= kMinSurfaceWidth && w <= kMaxSurfaceWidth && !(w & 1u) &&
+           h >= kMinSurfaceHeight && h <= kMaxSurfaceHeight;
 }
 
 static inline uint32_t scalePhase(uint32_t source, uint32_t target)
