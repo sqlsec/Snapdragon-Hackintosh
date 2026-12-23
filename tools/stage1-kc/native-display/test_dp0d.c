@@ -192,7 +192,7 @@ int main(void)
     simulate(disconnect);
     assert(sim.starts == 1 && sim.releases == 1 && sim.port == 0);
     simulate(failTraining);
-    assert(sim.attempts == 2 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
+    assert(sim.attempts == 4 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
     assert(sim.starts == 3 && sim.probes == 15 && sim.releases == 3 && !sim.activations);
     simulate(changeDuringTraining);

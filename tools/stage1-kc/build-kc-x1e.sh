@@ -370,6 +370,8 @@ port2_observer = os.environ.get("X1E_USB4_PORT2") == "1"
 if port2_observer:
     handoff_flags = ["-DX1E_USB4_HANDOFF=1", "-DX1E_USB4_PORT2=1"]
 disp_flags = handoff_flags.copy()
+if os.environ.get("X1E_DP_DEBUG") == "1":
+    disp_flags.append("-DX1E_DP_DEBUG=1")  # experimental raw DPCD/DP0 debug sysctl (debug.x1e_dp0_dpcd)
 if os.environ.get("X1E_KC_PROFILE") == "26C60":
     disp_flags.append("-DX1E_IOMFB_26C60=1")
 compile_obj(disp_src, disp_obj, extra_flags=disp_flags)

@@ -4385,6 +4385,29 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eDp0CtrlSysctl, "I",
             "X1E DP0 (10=GCC,11=GPIO10,12=DISPCC,1=diag,2=PS8830,20=PS8830-RO,3=AUX/EDID,4/5/6=train HBR2/HBR/RBR,7=TPG,8=stop,13=start,14=stop,15=dump,16=preferred,17=120 Hz,18=144 Hz,19=release port)");
 
+#ifdef X1E_DP_DEBUG
+static char gX1EDp0DpcdOut[192] = "none";
+
+static int x1eDp0DpcdSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int err = SYSCTL_OUT(req, gX1EDp0DpcdOut, strlen(gX1EDp0DpcdOut) + 1u);
+    if (err || !req->newptr) return err;
+    if (req->newlen == 0 || req->newlen > 95u) return EINVAL;
+    char cmd[96];
+    err = SYSCTL_IN(req, cmd, req->newlen);
+    if (err) return err;
+    cmd[req->newlen] = '\0';
+    char out[160];
+    (void)x1e_typec_dp::dp0DebugCmdExec(cmd, out, sizeof(out));
+    strlcpy(gX1EDp0DpcdOut, out, sizeof(gX1EDp0DpcdOut));
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_dpcd, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDp0DpcdSysctl, "A",
+            "X1E DP0 experimental raw debug: write 'r <dpcd> [len]' | 'w <dpcd> <b..>' | 'R <off>' | 'W <off> <val>', read back result");
+#endif
+
 static int x1eDp0EdidSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4889,6 +4912,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp0_status);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
+#ifdef X1E_DP_DEBUG
+    sysctl_register_oid(&sysctl__debug_x1e_dp0_dpcd);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_dp0_dpudump);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_mirror_opt);
     int dpAuto = 0;
@@ -9830,7 +9856,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             const uint32_t flush = fDpuMdp[(control + kCtlFlush) / 4u];
             const uint32_t fsr = fDpuCb ? fDpuCb[0x58u / 4u] : 0u;
             char dh[96] = {};
-            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw);
+            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw, st->bridge);
             const bool pixels = !(opts & kMirOptMisr) ||
                 ((fDpuMdp[(intfBase + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u) != 0);
             const uint32_t expected = static_cast<uint32_t>((uint64_t(st->mode.pclkKhz) * 1000u +
