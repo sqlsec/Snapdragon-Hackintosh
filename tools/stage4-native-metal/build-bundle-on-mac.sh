@@ -11,8 +11,8 @@ mkdir -p "$OUT_LOCAL"
 
 ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/patches'
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
-scp -q "$ROOT/tools/stage4-native-metal/ycbcr/nm_ycbcr_2p_metallib.h" "$MAC_HOST":~/x1e-native-metal/
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-rgha-stride.patch,NativeMetal-x1e-gl-mipmap-targetinfo.patch,NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr.patch,NativeMetal-x1e-ycbcr-log.patch} "$MAC_HOST":~/x1e-native-metal/patches/
+scp -q "$ROOT/tools/stage4-native-metal/ycbcr/"{nm_ycbcr_2p_metallib.h,YcbcrDirectPolicy.h} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-rgha-stride.patch,NativeMetal-x1e-gl-mipmap-targetinfo.patch,NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr.patch,NativeMetal-x1e-ycbcr-log.patch,NativeMetal-x1e-ycbcr-direct.patch} "$MAC_HOST":~/x1e-native-metal/patches/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -73,13 +73,16 @@ fi
 if ! grep -q 'nm_v2_converted_ycbcr_texture' "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
   git -C "$SRC" apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr.patch"
 fi
-if ! grep -q 'nm_v2_note_ycbcr_bind_once' "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
-  git -C "$SRC" apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-log.patch"
-fi
+ if ! grep -q 'nm_v2_note_ycbcr_bind_once' "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
+   git -C "$SRC" apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-log.patch"
+ fi
+ if ! grep -q 'nmv2_ycbcr::shouldDirectBind' "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"; then
+   git -C "$SRC" apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-ycbcr-direct.patch"
+ fi
 python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
-cp "$WORK/nm_ycbcr_2p_metallib.h" "$OBJ/"
+cp "$WORK/nm_ycbcr_2p_metallib.h" "$WORK/YcbcrDirectPolicy.h" "$OBJ/"
 cp "$WORK/"{X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup}.hpp "$OBJ/"
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then

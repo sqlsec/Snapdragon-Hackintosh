@@ -1,0 +1,128 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -46,12 +46,20 @@
+ #include <vector>
+ 
+ #include "NativeMetalV2FFI.h"
++#include "YcbcrDirectPolicy.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include <os/log.h>
++static_assert(static_cast<uint8_t>(nmv2_ycbcr::kSwizZero) == NM_A740_SWIZ_ZERO &&
++              static_cast<uint8_t>(nmv2_ycbcr::kSwizOne) == NM_A740_SWIZ_ONE &&
++              static_cast<uint8_t>(nmv2_ycbcr::kSwizRed) == NM_A740_SWIZ_RED &&
++              static_cast<uint8_t>(nmv2_ycbcr::kSwizGreen) == NM_A740_SWIZ_GREEN &&
++              static_cast<uint8_t>(nmv2_ycbcr::kSwizBlue) == NM_A740_SWIZ_BLUE &&
++              static_cast<uint8_t>(nmv2_ycbcr::kSwizAlpha) == NM_A740_SWIZ_ALPHA,
++              "YcbcrDirectPolicy swizzle selectors must match NM_A740_SWIZ_*");
+ extern "C" uint32_t x1e_ws_trackA_flags(void);
+ 
+ struct NMV2Lock {
+@@ -8604,6 +8612,7 @@
+     uint32_t _hwDescMips;
+     float _minLodClamp;
+     uint8_t _swizzle[4];
++    BOOL _ycbcrDirectSwizzle;
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
+     uint16_t _nmPixelFormat;
+@@ -12125,6 +12134,7 @@
+ - (NSUInteger)parentRelativeLevel { return _parentRelativeLevel; }
+ - (NSUInteger)parentRelativeSlice { return _parentRelativeSlice; }
+ - (MTLTextureSwizzleChannels)swizzle {
++    if (_ycbcrDirectSwizzle && _desc) return _desc.swizzle;
+     return MTLTextureSwizzleChannelsMake(
+         nm_v2_unmap_tex_swizzle(_swizzle[0], MTLTextureSwizzleRed),
+         nm_v2_unmap_tex_swizzle(_swizzle[1], MTLTextureSwizzleGreen),
+@@ -15735,6 +15745,10 @@
+             req.function_name = bundle.internNS(entrySym);
+         }
+         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
++        // Tier-1 argument-buffer slot expansion in the stage bindless table is not
++        // implemented; lower argument buffers through the 64-bit handle path that
++        // reads caller-written resource IDs and indexes the Tier-2 bindless heaps.
++        req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         const BOOL singleSampleMode = nm_v2_single_sample_enabled();
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+@@ -16154,6 +16168,7 @@
+             }
+             noteReflectedSlot(is.desc_slot);
+             NmA740SamplerDescParams sp{};
++            sp.chroma_linear = 1u;
+             sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+             sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+             sp.mip_filter = is.mip_filter;
+@@ -28017,6 +28032,23 @@
+     return retTex;
+ }
+ 
++static inline void nm_v2_init_import_swizzle(MTLTextureDescriptor *desc, NMV2Texture *tex,
++                                             uint64_t rawMtlFmt) {
++    if (!desc || !tex) return;
++    uint8_t caller[4];
++    nm_v2_init_swizzle_from_channels(desc.swizzle, caller);
++    if (!nmv2_ycbcr::usesDirect540Or543Order(rawMtlFmt)) {
++        memcpy(tex->_swizzle, caller, sizeof(caller));
++        return;
++    }
++    uint8_t base[4];
++    nmv2_ycbcr::baseSwizzleOrder(rawMtlFmt, base);
++    for (int c = 0; c < 4; ++c) {
++        tex->_swizzle[c] = nm_v2_compose_tex_swizzle(caller[c], base);
++    }
++    tex->_ycbcrDirectSwizzle = YES;
++}
++
+ @implementation NMV2RenderCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -32892,11 +32924,16 @@
+                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
+     }
+     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
+-    // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
++    // Explicit bi-planar YCbCr 500/505/540/543 (and legacy Invalid) request vs explicit
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
++    const uint32_t reqMipLevels = (uint32_t)(desc.mipmapLevelCount ? desc.mipmapLevelCount : 1);
++    const uint32_t reqArrayLength = (uint32_t)(desc.arrayLength ? desc.arrayLength : 1);
++    const uint32_t reqDepth = (uint32_t)(desc.depth ? desc.depth : 1);
++    const nmv2_ycbcr::DirectBindRequest directReq{
++        rawMtlFmt, (uint32_t)surfFourCC, (uint32_t)planeCount, (uint32_t)plane,
++        (uint32_t)desc.textureType, reqMipLevels, reqArrayLength, reqDepth, (uint64_t)desc.usage};
+     const BOOL bindBiPlanarYCbCr =
+-        (ycbcrFmt != NM_FMT_NONE) &&
+-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
++        (ycbcrFmt != NM_FMT_NONE) && nmv2_ycbcr::shouldDirectBind(directReq);
+     if (bindBiPlanarYCbCr && !nm_v2_is_window_server_proc()) {
+         nm_v2_note_ycbcr_bind_once(rawMtlFmt, (uint32_t)surfFourCC, getprogname(),
+                                    (size_t)desc.width, (size_t)desc.height, desc.usage, planeCount);
+@@ -33383,7 +33420,7 @@
+         tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+         tex->_nmPixelFormat = fmt;
+         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++        nm_v2_init_import_swizzle(desc, tex, rawMtlFmt);
+         return tex;
+     }
+ 
+@@ -33560,7 +33597,7 @@
+     tex->_bufferOffset = activeBufOffset;
+     tex->_nmPixelFormat = fmt;
+     tex->_gpuReadOnly = activeGpuRo;
+-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++    nm_v2_init_import_swizzle(desc, tex, rawMtlFmt);
+     return tex;
+ }
+ 
+@@ -37127,6 +37164,7 @@
+     NMV2SamplerState *s = [[NMV2SamplerState alloc] init];
+     s->_device = (id<MTLDevice>)self;
+     NmA740SamplerDescParams sp{};
++    sp.chroma_linear = 1u;
+     sp.max_anisotropy = 1u;
+     sp.lod_min_clamp = 0.0f;
+     sp.lod_max_clamp = 1000.0f;

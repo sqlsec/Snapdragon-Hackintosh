@@ -281,6 +281,16 @@ command = "clang++ -std=c++17 -O2 -fobjc-arc -framework Foundation -framework Me
 timeout = 120
 
 [[test]]
+id = "ycbcr-direct-policy"
+description = "Pure 540/543 direct bi-planar YCbCr bind predicate and channel order (UX-36)"
+paths = [
+  "tools/stage4-native-metal/ycbcr/YcbcrDirectPolicy.h",
+  "tools/stage4-native-metal/test_ycbcr_direct_policy.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage4-native-metal/ycbcr tools/stage4-native-metal/test_ycbcr_direct_policy.cpp -o {tmp}/test_ycbcr_direct_policy && {tmp}/test_ycbcr_direct_policy"
+timeout = 60
+
+[[test]]
 id = "yogastatus-build"
 description = "Build and ad-hoc sign YogaStatus.app on a macOS host (Phase N4)"
 platforms = ["darwin"]
