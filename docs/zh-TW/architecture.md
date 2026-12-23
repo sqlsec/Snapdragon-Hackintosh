@@ -51,7 +51,7 @@
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 與平台替身 |
 | `native-usb4/` | X1EUsb4 | 三埠 USB4 主機路由器、外接 NVMe 的 PCIe 通道、XDomain 探索、ThunderboltIP 網路橋接與系統資訊面板 |
 
-GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。
+GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT 基礎版本及 BSD-2-Clause-Patent 回移修補程式）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。
 
 ### USB4、ThunderboltIP 與 DisplayPort 共用連接埠
 
