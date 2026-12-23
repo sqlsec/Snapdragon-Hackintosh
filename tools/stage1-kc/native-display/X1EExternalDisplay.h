@@ -165,7 +165,9 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained &&
+               ((link->linkMbps == 5400u && (link->linkLanes == 4u || link->linkLanes == 2u)) ||
+                (link->linkMbps == 8100u && link->linkLanes == 4u)) &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
@@ -221,7 +223,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         const uint32_t frames = fDpuMdp[counter] - startFrame;
         uint64_t elapsed = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
-        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware);
+        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware, link->bridge);
         const uint32_t underrun = fDpuMdp[kMdpIntrStatus / 4u] & hardware.underrun;
         const uint32_t flush = fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] & (kCtlFlushIntf | kCtlFlushPeriph);
         const bool pixels = fDpuMdp[(fDpuIntfOff + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u;

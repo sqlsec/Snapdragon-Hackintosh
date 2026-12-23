@@ -307,6 +307,18 @@ struct MockSink {
     uint8_t  rep[0x100] = {};      /* DPCD 0xF0000.. */
     uint8_t  repeaters = 0u;
     int      defer = 0;            /* AUX replies to hold back */
+    /* WCH DP->HDMI bridge: EQ ladder only on fresh TPS3, EQ+SYM+align without CR bits,
+     * 0x202 reads DEFER while a pattern is set, pattern-off latches 0x77 after TPS1+TPS3. */
+    bool     wchQuirk = false;
+    bool     wchBadLane = false;   /* second lane never reports done: must never be accepted */
+    bool     deferRead0x202 = false;
+    uint32_t eqWideReads = 0u;
+    uint8_t  wchPair = 0u;
+    bool     wchAlign = false;
+    uint8_t  wchAdj = 0u;
+    bool     wchCrPass = false;
+    bool     wchLatched77 = false;
+    bool     wchSticky = false;
     char     order[8] = {};        /* segments in the order they finished equalisation */
     uint8_t *at(uint32_t addr, uint32_t len)
     {
@@ -333,6 +345,26 @@ void sinkEval(MockSink &m)
 {
     const uint8_t pat = m.dpcd[0x102] & 0x0Fu;
     const uint8_t v = m.dpcd[0x103] & 3u;
+    if (m.wchQuirk) {
+        uint8_t laneSt = 7u, adj = 0u;
+        bool align = true;
+        if (pat == 0u) {
+            laneSt = m.wchLatched77 ? 0x7u : ((m.wchPair == 0x66u) ? 0x6u : 0x0u);
+            align = m.wchLatched77 || m.wchPair == 0x66u;
+        } else if (pat == 1u) {
+            laneSt = 1u;
+            align = (m.wchPair == 0x66u) || m.wchCrPass;
+        } else if (pat == 2u || pat == 3u) {
+            laneSt = m.wchPair & 7u;
+            align = m.wchAlign;
+            adj = m.wchAdj;
+        }
+        const uint8_t pair = m.wchBadLane ? laneSt : static_cast<uint8_t>(laneSt | (laneSt << 4));
+        m.dpcd[0x202] = pair; m.dpcd[0x203] = (pat == 2u || pat == 3u) ? 0x04u : 0x00u;
+        m.dpcd[0x204] = align ? 0x01u : 0x00u;
+        m.dpcd[0x206] = adj; m.dpcd[0x207] = adj;
+        return;
+    }
     uint8_t laneSt = 0u, adj = 0u;
     if (pat == 1u) {
         laneSt = (v >= 1u) ? 0x1u : 0x0u;
@@ -373,13 +405,49 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
         const uint32_t addr = (uint32_t(m->fifo[0] & 0xFu) << 16) | (uint32_t(m->fifo[1]) << 8) | m->fifo[2];
         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
         if (m->defer > 0) { --m->defer; m->intr |= kDpIntrNackDefer; return; }
+        const bool isRead = (m->fifo[0] & 0x10u) != 0u;
+        if (m->wchQuirk && m->deferRead0x202 && isRead && addr == 0x202u && (m->dpcd[0x102] & 0x0Fu) != 0u) {
+            m->intr |= kDpIntrAuxDone | kDpIntrNackDefer;
+            return;
+        }
+        if (m->wchQuirk && m->deferRead0x202 && isRead && addr == 0x200u && len == 8u) ++m->eqWideReads;
         uint8_t *mem = m->at(addr, len);
-        if (m->fifo[0] & 0x10u) {
+        if (isRead) {
             m->reply[0] = 0u;
             for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = mem[i];
         } else {
             assert(m->fifoLen == 4u + len);
+            const uint8_t oldPat = m->dpcd[0x102] & 0x0Fu;
             for (uint32_t i = 0; i < len; ++i) mem[i] = m->fifo[4u + i];
+            if (m->wchQuirk) {
+                const uint8_t newPat = m->dpcd[0x102] & 0x0Fu;
+                if (newPat == 1u && oldPat != 1u) {
+                    if (m->wchPair == 0x66u) m->wchCrPass = true;
+                } else if (newPat == 0u && oldPat != 0u) {
+                    if (m->wchCrPass && m->wchPair == 0x55u) m->wchLatched77 = true;
+                    m->wchCrPass = false;
+                } else if (newPat == 2u || newPat == 3u) {
+                    m->wchLatched77 = false;
+                }
+                if (addr <= 0x102u && addr + len > 0x104u && (newPat == 2u || newPat == 3u) &&
+                    oldPat != 2u && oldPat != 3u) {
+                    const uint8_t l0 = m->dpcd[0x103], l1 = m->dpcd[0x104];
+                    const uint8_t pe0 = (l0 >> 3) & 3u, pe1 = (l1 >> 3) & 3u;
+                    if (oldPat == 1u) {
+                        m->wchPair = 0x55u; m->wchAlign = m->wchCrPass; m->wchAdj = 0x00u;
+                    } else if (m->wchSticky) {
+                        m->wchPair = 0x11u; m->wchAlign = false;
+                        m->wchAdj = (pe0 == 2u || pe1 == 2u) ? 0xccu : 0x00u;
+                        if (pe0 == 3u && pe1 == 3u) m->wchSticky = false;
+                    } else if ((l0 & 3u) == 0u && (l1 & 3u) == 0u && pe0 >= 2u && pe1 >= 2u) {
+                        m->wchPair = 0x66u; m->wchAlign = true; m->wchAdj = 0x00u;
+                    } else if ((l0 & 3u) == 0u && (l1 & 3u) == 0u && pe0 == 1u && pe1 == 1u) {
+                        m->wchPair = 0x00u; m->wchAlign = false; m->wchAdj = 0x88u;
+                    } else {
+                        m->wchPair = 0x00u; m->wchAlign = false; m->wchAdj = 0x44u;
+                    }
+                }
+            }
             if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
                 (m->dpcd[0x103] & 0x18u))
                 --m->eqAdjustsNeeded; /* host applied the requested pre-emphasis */
@@ -417,6 +485,16 @@ void testPortRouting()
     assert(phy.regs[power] == original.regs[power]);
     const uint32_t after = phy.writes;
     assert(restorePortRouting(io, route) && phy.writes == after);
+    /* combo (USB3 + 2-lane DP) route expects PHY mode 3, not 2 */
+    phy.regs[kQmpComPhyModeCtrl / 4] = 1;
+    savePortRouting(io, route, true);
+    assert(qmpComInitDp(io, 0, true));
+    assert(qmpDpPhyPowerOn(io, rate, 2u, false).err == kPhyErrNone);
+    phy.regs[kQmpComPhyModeCtrl / 4] = 2;
+    assert(!restorePortRouting(io, route) && route.saved);
+    phy.regs[kQmpComPhyModeCtrl / 4] = 3;
+    assert(restorePortRouting(io, route) && !route.saved);
+    assert(phy.regs[kQmpComPhyModeCtrl / 4] == 1);
 }
 
 static uint32_t gLongestDelay = 0u, gLongDelays = 0u;
@@ -572,6 +650,99 @@ void testPhyAndLinkTrain()
     lt = dpLinkTrain(deafIo, pio, r, 4u, caps, 1u);
     assert(lt.rc == -71 && lt.segment == 1u && lt.stage == 1);
     assert(lttprCount(0x80u) == 1u && lttprCount(0x01u) == 8u && lttprCount(0x03u) == 0u && lttprCount(0u) == 0u);
+}
+
+void boeEdid(uint8_t out[256]);
+
+void testBridgeQuirk()
+{
+    using namespace x1e_typec_dp;
+    /* Captured DPCD caps of the dock's DP->HDMI bridge: rev 1.4, HBR3, 2 lanes, TPS3, downstream HDMI port. */
+    const uint8_t dockCaps[16] = {0x14u, 0x14u, 0xc2u, 0x01u, 0x00u, 0x15u, 0x01u, 0x81u,
+                                  0x00u, 0x01u, 0x00u, 0x01u, 0x08u, 0x00u, 0x84u, 0x00u};
+    const uint8_t sinkCaps[16] = {0x12u, 0x14u, 0xC4u, 0x01u};
+    assert(dpHdmiBridgeCap(dockCaps) && !dpHdmiBridgeCap(sinkCaps));
+    assert(dpBridge2Lane(dockCaps, 2u) && !dpBridge2Lane(dockCaps, 4u) && !dpBridge2Lane(dockCaps, 1u));
+    assert(!dpBridge2Lane(sinkCaps, 2u));
+    uint8_t dpBranch[16] = {};
+    memcpy(dpBranch, dockCaps, 16u);
+    dpBranch[5] = 0x01u;                 /* downstream port present, type 0 = DP, not HDMI */
+    assert(!dpHdmiBridgeCap(dpBranch));
+
+    MockPhy ph{};
+    MmioOps pio{&ph, phyRd, phyWr, auxDelay};
+    DpRate r{};
+    assert(dpRateFor(5400u, r));
+
+    /* Identified dock: 0x202 reads DEFER while a pattern is set, fresh-TPS3 ladder, EQ+SYM+align
+       without CR bits, then a TPS1 pass proves CR per lane and TPS3 again; pattern-off latches 0x77. */
+    MockSink wq{};
+    wq.wchQuirk = true;
+    wq.deferRead0x202 = true;
+    MmioOps wio{&wq, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(wio);
+    LinkTrainResult lt = dpLinkTrain(wio, pio, r, 2u, dockCaps, 0u, true);
+    assert(lt.rc == 0 && lt.stage == 3 && lt.crLoops == 1u);
+    /* status is the post-TPS1-pass TPS3 read: CR_DONE+SYMBOL_LOCKED per lane (0x55) and alignment */
+    assert(lt.v == 0u && lt.p == 2u && lt.status[0] == 0x55u && (lt.status[2] & 1u));
+    assert(wq.wchLatched77 && wq.dpcd[0x202] == 0x77u && (wq.dpcd[0x204] & 1u));
+    assert(wq.eqWideReads > 0u);
+    assert(wq.dpcd[0x102] == 0u && wq.regs[kDpStateCtrl >> 2] == 0u);
+
+    /* Without the bridge identification the same sink fails at EQ: no global behaviour change. */
+    MockSink plain{};
+    plain.wchQuirk = true;
+    MmioOps pio2{&plain, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(pio2);
+    lt = dpLinkTrain(pio2, pio, r, 2u, dockCaps, 0u, false);
+    assert(lt.rc == -73 || lt.rc == -72);
+    assert(!plain.wchLatched77 && plain.dpcd[0x102] == 0u);
+
+    /* Per-lane validation: a second lane that never reports done must never be accepted. */
+    MockSink bad{};
+    bad.wchQuirk = true;
+    bad.wchBadLane = true;
+    MmioOps bio{&bad, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(bio);
+    lt = dpLinkTrain(bio, pio, r, 2u, dockCaps, 0u, true);
+    assert(lt.rc != 0 && !bad.wchLatched77);
+
+    /* Wedged 0x11: the PE2 -> PE3 kick unwedges it for the next attempt. */
+    MockSink wedged{};
+    wedged.wchQuirk = true;
+    wedged.wchSticky = true;
+    MmioOps edio{&wedged, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(edio);
+    lt = dpLinkTrain(edio, pio, r, 2u, dockCaps, 0u, true);
+    assert(lt.rc == -73 && lt.stage == 2 && !wedged.wchSticky);
+    lt = dpLinkTrain(edio, pio, r, 2u, dockCaps, 0u, true);
+    assert(lt.rc == 0 && wedged.wchLatched77 && wedged.dpcd[0x202] == 0x77u);
+
+    /* Mainline direct 4-lane timing is untouched: BOE 3840x2400 @ 588 MHz stays selected on HBR2 x4. */
+    uint8_t edid[256];
+    boeEdid(edid);
+    VideoMode mode{};
+    assert(bestExternalMode(edid, 256, 5400, 4, 240, mode) && mode.pclkKhz == 588000 &&
+           mode.hdisplay == 3840 && mode.vdisplay == 2400);
+    assert(!dpBridge2Lane(dockCaps, 4u));
+    /* HKC IG27Q-class sink on the two-lane dock: generic selection gives 2560x1440@60 at HBR2 x2. */
+    uint8_t hkc[128] = {};
+    memcpy(hkc, edid, 64u);              /* header + vendor bytes */
+    memset(hkc + 64u, 0, 64u);
+    writeDtd(hkc + 54u, 24150u, 2560u, 160u, 1440u, 41u);
+    hkc[62] = 48u; hkc[63] = 32u;        /* hFront 48, hSync 32 */
+    hkc[64] = 0x35u; hkc[65] = 0x00u;    /* vFront 3, vSync 5 */
+    hkc[54u + 17u] = 0x18u;              /* digital separate sync */
+    fillEdidChecksum(hkc);
+    EdidSummary hs{};
+    assert(parseEdidBlock0(hkc, hs) && hs.hActive == 2560u && hs.vActive == 1440u);
+    assert(bestExternalMode(hkc, 128, 5400, 2, 240, mode) && mode.hdisplay == 2560 && mode.vdisplay == 1440 &&
+           mode.pclkKhz == 241500u && modeMilliHz(mode) >= 59900u && modeMilliHz(mode) <= 60100u);
+    assert(!bestExternalMode(hkc, 128, 2700, 2, 240, mode));
+    /* 1080p50 CTA VIC 31 is parsed for bridges that only advertise it. */
+    VideoMode v31{};
+    assert(ctaVicMode(31u, v31) && v31.hdisplay == 1920u && v31.vdisplay == 1080u &&
+           v31.pclkKhz == 148500u && modeMilliHz(v31) == 50000u && externalModeFits(v31, 2700u, 2u));
 }
 
 struct MockGeniState {
@@ -1273,6 +1444,14 @@ void testDpuMirror()
     assert(!desktopPort(unpackPort(packPort(0, 3, 3, 0xff01, true))));
     assert(!desktopPort(unpackPort(packPort(0, 2, 4, 0xff01, true))));
     assert(!desktopPort(unpackPort(0)));
+    /* Pin D / F combo port: DP Alt Mode (mux 3) on a two-lane pin assignment is a desktop port */
+    assert(dpCombo(unpackPort(packPort(0, 3, 4, 0xff01, true))));
+    assert(desktopPort(unpackPort(packPort(0, 3, 4, 0xff01, true))));
+    assert(desktopPort(unpackPort(packPort(1, 3, 6, 0xff01, true))));
+    assert(!desktopPort(unpackPort(packPort(0, 3, 4, 0xff01, false))));
+    assert(!desktopPort(unpackPort(packPort(0, 3, 3, 0xff01, true))));
+    assert(!desktopPort(unpackPort(packPort(0, 3, 4, 0xff00, true))));
+    assert(!dpCombo(unpackPort(packPort(0, 2, 4, 0xff01, true))));
     /* Formula reproduces the live Linux eDP INTF_5 state (2944x1840@90, wide bus) */
     VideoMode e{};
     e.pclkKhz = 522540; e.hdisplay = 2944; e.hsyncStart = 2952; e.hsyncEnd = 2984; e.htotal = 3024;
@@ -1559,6 +1738,7 @@ int main()
     testFastMirror();
     testConnectorSelection();
     testGenericModes();
+    testBridgeQuirk();
     testFastModes();
     testMdpClock();
     testPortArbitration();
