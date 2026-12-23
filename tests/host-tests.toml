@@ -148,15 +148,13 @@ timeout = 120
 
 [[test]]
 id = "update-incremental"
-description = "PR #55 ESP/userland lossless incremental updater and rollback"
+description = "Upstream transactional ESP/userland incremental updater and rollback"
 paths = [
-  "tools/update/incremental.py",
-  "tools/update/cli.py",
-  "tools/x1e-update.py",
+  "tools/update.py",
+  "tools/test_update.py",
   "tools/check-bootargs-len.py",
-  "tests/test_incremental_update.py",
 ]
-command = "python3 tests/test_incremental_update.py"
+command = "python3 tools/test_update.py"
 timeout = 180
 
 [[test]]
@@ -455,4 +453,85 @@ paths = [
   "tools/usb4/test_panel.py",
 ]
 command = "python3 -m unittest discover -s tools/usb4 -p 'test_panel.py'"
+timeout = 60
+
+[[test]]
+id = "cpugov-topo"
+description = "CPU topology detection: 12-core default and 10-core X1P-64-100 masks"
+paths = [
+  "tools/stage1-kc/native-display/X1ECpuTopology.h",
+  "tools/stage1-kc/native-display/test_cpugov_topo.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_cpugov_topo.cpp -o {tmp}/test_cpugov_topo && {tmp}/test_cpugov_topo"
+timeout = 60
+
+[[test]]
+id = "memlat"
+description = "CPuCP MEMLAT SCMI 0x80 wire protocol and topology masks"
+paths = [
+  "tools/stage1-kc/native-display/X1EMemlat.h",
+  "tools/stage1-kc/native-display/test_memlat.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_memlat.cpp -o {tmp}/test_memlat && {tmp}/test_memlat"
+timeout = 60
+
+[[test]]
+id = "usb-poll"
+description = "USB poll timeout helper state machine"
+paths = [
+  "tools/stage1-kc/native-usb/X1EUsbPoll.h",
+  "tools/stage1-kc/native-usb/test_usb_poll.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb tools/stage1-kc/native-usb/test_usb_poll.cpp -o {tmp}/test_usb_poll && {tmp}/test_usb_poll"
+timeout = 60
+
+[[test]]
+id = "usb-rx"
+description = "DWC3.1 bulk IN receiver and queue state"
+paths = [
+  "tools/stage1-kc/native-usb/X1EUsbRx.h",
+  "tools/stage1-kc/native-usb/test_usb_rx.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb tools/stage1-kc/native-usb/test_usb_rx.cpp -o {tmp}/test_usb_rx && {tmp}/test_usb_rx"
+timeout = 60
+
+[[test]]
+id = "usb4-p0-orientation"
+description = "USB4/DP P0 orientation, handback and retimer ownership model"
+paths = [
+  "tools/stage1-kc/native-usb4/test_p0_orientation.cpp",
+  "tools/stage1-kc/native-usb4/X1EP0Orientation.inc",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_p0_orientation.cpp -o {tmp}/test_p0_orientation && {tmp}/test_p0_orientation"
+timeout = 60
+
+[[test]]
+id = "usb4-asm-nvme"
+description = "ASM246x late NVMe enumeration and cable generation guard"
+paths = [
+  "tools/stage1-kc/native-usb4/test_asm_nvme/**",
+  "tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h",
+  "tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h",
+]
+command = "python3 tools/stage1-kc/native-usb4/test_asm_nvme/run.py"
+timeout = 120
+
+[[test]]
+id = "wifi-quality"
+description = "Wi-Fi RSSI/link-quality sysctl calculation"
+paths = [
+  "tools/stage1-kc/native-wifi/X1EWifiQuality.h",
+  "tools/stage1-kc/native-wifi/test_wifi_quality.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-wifi tools/stage1-kc/native-wifi/test_wifi_quality.cpp -o {tmp}/test_wifi_quality && {tmp}/test_wifi_quality"
+timeout = 60
+
+[[test]]
+id = "metal-free-wakeup"
+description = "Free-wakeup display link refresh policy"
+paths = [
+  "tools/stage4-native-metal/X1EFreeWakeup.hpp",
+  "tools/stage4-native-metal/test_free_wakeup.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage4-native-metal tools/stage4-native-metal/test_free_wakeup.cpp -o {tmp}/test_free_wakeup && {tmp}/test_free_wakeup"
 timeout = 60

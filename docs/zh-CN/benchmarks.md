@@ -26,6 +26,32 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 
 在[重建内核后的单轮对照](npu.md#kernel-ab)中，候选版纯 GPU → NPU 协同为 **20,689 → 22,671 (+9.58%)**。原有自动启动配置曾出现意外重启。改用[延后启动并检查设备状态](npu.md#startup-retest)后连续通过 3 次启动。三轮套件的同缓冲区调度中位耗时（DCVS）为 1.50 → 1.45 ms，底层复位原因未确认。
 
+<a id="release-26c60"></a>
+
+### 12 月 23 日 外接显示器 3840×2400 120 Hz
+
+以下为 Yoga Slim 7x（26C60）左上口的实测。右侧口和左下口目前只测过 60 Hz。
+
+| 项目 | 60 Hz | 120 Hz |
+| --- | --- | --- |
+| 时序 | 显示器声明的时序 | 分辨率和刷新率不变，总时序缩短为 3920×2420（1138.4 MHz） |
+| 色彩 | 每通道 8 位 | 每通道 6 位加抖动 |
+| 链路 | DisplayPort 四通道 | HBR3 四通道，不压缩 |
+| 外屏欠载 | 0 | 0 |
+
+- 外屏中断换算为每秒 **120.0** 次，内屏同时保持 90 Hz。在系统里来回切换 60 / 120 Hz 五次，全部成功。
+- 这台显示器声明的 120 Hz 时序需要 588 MHz 的显示引擎时钟，芯片上限为 575 MHz，直接使用会欠载。缩短消隐区后不再欠载。
+- **应用动画的帧率**　内屏（90 Hz）为主显示器时，应用在外屏上的动画帧率取决于它使用的同步接口：
+
+  | 主显示器 | 同步接口 | 每秒回调 | 每秒画面交换 |
+  | --- | --- | ---: | ---: |
+  | 内屏 90 Hz | `CADisplayLink` | 90.2 | 89.5 |
+  | 内屏 90 Hz | `CVDisplayLink` | 121.7 | 118.7 |
+  | 外屏 120 Hz | `CADisplayLink` | 120.1 | 118.7 |
+
+  只有 `CADisplayLink` 受主显示器影响。把外屏设为主显示器后，两种接口都约为每秒 120 次画面交换。M1 Max 上也观察到同样的差别：主屏 120 Hz 时，165 Hz 虚拟屏上 `CADisplayLink` 为 120.2 次/秒，`CVDisplayLink` 为 165.8 次/秒。推测与 macOS 的多显示器同步机制有关，具体原因待验证，尚未用实体外屏在 Mac 上对照。
+- **网页动画**　Safari 使用的 WebKit 默认把网页动画限制在约 60 帧。内屏作主显示器时，外屏上的 Safari 实测 60.0 帧/秒。同一引擎关闭 `PreferPageRenderingUpdatesNear60FPSEnabled` 后为 119.1 帧/秒，testufo 显示 118–123 帧，并经现场目视确认。testufo 仍会提示同步失败，原因待查。
+
 <a id="dec23"></a>
 
 ### 12 月 23 日 USB4 / 雷电与外接显示器实测
@@ -59,7 +85,7 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 ### 12 月 19 日实机进展
 
 - **照片（Photos XR）与 Color LCD 色彩描述文件**：修复 Color LCD 下零平面 554 路径的“所有照片 / 月 / 年”图库网格缩略图空白（先发布线性收据再唤醒、按批次限定实际写者并触发图库切层，搭配 ARM64 NEON 554 写回 ~2.2–2.4 ms）。在 26C60 完成 TRACE 版与正式版各 3 次冷启动、30 次图库往返、单张查看、编辑及完整 HDR 开关实测，GPU 重置 `0`。默认仍为 `X1E_PHOTOS_XR=0`（实体屏短帧闪烁与 HDR 色准仍建议目视核对）。详见 [Photos XR 说明](../../tools/stage4-native-metal/photos/README.md)。
-- **灵动岛与矮菜单栏（`compact_menubar.py`）**：原位替换本机 `SystemAppearance.bundle/Contents/Resources/Assets.car` 中的 `Eraserhead_1986` 矢量图，菜单栏由 `45 pt` 降至 `35 pt` 并保留活跃灵动岛（`57×28 pt`、离顶 `4 pt`），支持 `26C60`/`26C62`（原始 SVG 哈希相同）；26C62 重启实测 `35 pt`，WindowServer/MenuBarAgent 无新增错误。不改可执行文件、无需重建信任缓存（见[安装教程 §6.3](install.md#compact-menubar)）。
+- **灵动岛与矮菜单栏（`compact_menubar.py`）** · 在 26C60 上修改本机 `Assets.car` 中的 `Eraserhead_1986` 后，菜单栏从 45 pt 降至 35 pt，活动卡片约 57×28 pt，离顶 4 pt。社区在 26C62 重启后也测得 35 pt 的顶部内缩，该版本的卡片显示待目视确认。[安装教程](install.md#compact-menubar) · [社区实测 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 - **USB4 / 雷电 4（阶段里程碑，源码已于 12 月 20 日合入仓库）**：完成 Port 0/1/2 三口 Host Router 冷启（10,000 次控制读 0 错，系统信息显示 `Qualcomm 0x05C6:0x0938`）、根治 CL0 硬复位、与 M1 Max MacBook Pro 完成双向 XDomain 发现（枚举 `Qualcomm / Yoga Slim 7x` 与 `Internet Protocol`）及 ThunderboltIP 雷电网桥 `en5`（双向 `ping` 10/10 0% 丢包，64 MiB TCP Yoga→Mac 实测 **380.13 MiB/s / 3.189 Gbps**）。PCIe/USB3/DP 隧道及动态并发多口压测仍在推进中。
 - **社区修复（`6ba03ad`，`#21/#22/#23/#24`）**：`mockfs` 类型号改为 `24`（`vfs.generic.maxtypenum` `1836016492 → 29`，`lsvfs 0.00s`）、6 处 SMMU GR0 `TLBIALLNSNH` 偏移修正（`0x78 → 0x68`）、ELAN `0x04f3:0x3303` 触控板支持与 `SnapI2CHID` 叶锁保护环形队列加固。已在 83ED `26C60` 实机验收通过（三看门狗与 GPU 重置为 `0`，零新增崩溃）。
 
@@ -152,3 +178,5 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 ### 正确性
 
 改动涉及 GPU 或显示时，必须同时跑 `tools/stage4-native-metal/probes/pixel_regression.m`，结果须为 21/21 通过。只提升跑分、但破坏渲染正确性的 PR 不会被接受。
+
+要检查计算着色器向不同 mip 层写入的结果，请按 `tools/stage4-native-metal/probes/mip_writes.mm` 文件开头的命令编译并运行。测试轮换绑定并切换管线，分别覆盖 2、4、8 张纹理。12 行结果应全部为 `bad=0`。若第 0 层读到更高层的值，请检查写入是否仍指向纹理基准层。

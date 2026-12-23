@@ -44,7 +44,6 @@ static constexpr uint32_t kOpChargeLimit    = 0x48u;
 static constexpr uint32_t kNotifBatStatus   = 0x80u;
 static constexpr uint32_t kNotifBatInfo     = 0x81u;
 static constexpr uint32_t kNotifChargeState = 0x83u;
-static constexpr uint32_t kUnknownTime      = 0xFFFFFFFFu;
 static constexpr uint32_t kNominalVoltageMv = 7720u;
 static constexpr uint32_t kOpUcsiRead       = 0x11u;
 static constexpr uint32_t kOpUcsiWrite      = 0x12u;
@@ -197,7 +196,7 @@ static_assert(sizeof(BattInfoPayload) == 724u, "X1E battery info payload must be
 struct __attribute__((packed)) BattStatusPayload {
     uint32_t battery_state;       // BIT(0)=discharging, BIT(1)=charging, BIT(2)=critical
     uint32_t capacity;            // mWh or mAh
-    uint32_t rate;                // mW or mA (unsigned magnitude)
+    uint32_t rate;                // signed mW or mA carried in a 32-bit wire field
     uint32_t battery_voltage;     // mV
     uint32_t power_state;         // BIT(0)=online, BIT(1)=discharging, BIT(2)=charging
     uint32_t charging_source;     // 1=AC, 2=USB, 3=Wireless
@@ -230,14 +229,7 @@ struct BattSnapshot {
     uint8_t manufactureMonth;
     uint16_t manufactureYear;
     uint16_t manufactureDate;
-    uint32_t timeToEmptySec;
-    uint32_t timeToFullSec;
-    bool timeToEmptyValid;
-    bool timeToFullValid;
-    uint32_t rawTimeToEmptySec;
-    uint32_t rawTimeToFullSec;
-    bool rawTimeToEmptyValid;
-    bool rawTimeToFullValid;
+    x1e_batt_policy::Estimate times;
     int percent;
     bool external;
     bool charging;
@@ -384,13 +376,10 @@ public:
         if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
             setNum("Temperature", (int64_t)s.tempDeciK * 10);
         }
-        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.timeToEmptySec, s.timeToEmptyValid);
-        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.timeToFullSec, s.timeToFullValid);
+        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
+        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
         const bool wantFull = s.charging || (s.external && s.full);
-        const uint32_t remainingMinutes = wantFull
-            ? (s.timeToFullValid ? ttfMinutes : x1e_batt_policy::kUnknownMinutes)
-            : (s.timeToEmptyValid ? tteMinutes : x1e_batt_policy::kUnknownMinutes);
-        setTimeRemaining(static_cast<int>(remainingMinutes));
+        setTimeRemaining(static_cast<int>(wantFull ? ttfMinutes : tteMinutes));
         setNum("AvgTimeToEmpty", tteMinutes);
         setNum("AvgTimeToFull", ttfMinutes);
         setNum("DesignCycleCount9C", 1000);

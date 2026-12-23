@@ -26,6 +26,32 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="release-26c60"></a>
+
+### December 23: external display at 3840×2400 120 Hz
+
+Measured on the upper-left port of a Yoga Slim 7x (26C60). The right and lower-left ports have only been tested at 60 Hz so far.
+
+| Item | 60 Hz | 120 Hz |
+| --- | --- | --- |
+| Timing | As advertised by the display | Same resolution and refresh rate, totals shortened to 3920×2420 (1138.4 MHz) |
+| Color | 8 bits per channel | 6 bits per channel with dithering |
+| Link | Four DisplayPort lanes | Four HBR3 lanes, uncompressed |
+| External underruns | 0 | 0 |
+
+- External display interrupts work out to **120.0** per second while the internal panel stays at 90 Hz. Switching between 60 and 120 Hz in System Settings succeeded five times out of five.
+- The 120 Hz timing this display advertises needs a 588 MHz display engine clock. The chip tops out at 575 MHz, so that timing underruns. Shorter blanking removes the underruns.
+- **App animation rate:** with the 90 Hz internal panel as the main display, animation on the external display depends on which sync API the app uses:
+
+  | Main display | Sync API | Callbacks per second | Swaps per second |
+  | --- | --- | ---: | ---: |
+  | Internal, 90 Hz | `CADisplayLink` | 90.2 | 89.5 |
+  | Internal, 90 Hz | `CVDisplayLink` | 121.7 | 118.7 |
+  | External, 120 Hz | `CADisplayLink` | 120.1 | 118.7 |
+
+  Only `CADisplayLink` follows the main display. With the external display as main, both APIs reach about 120 swaps per second. An M1 Max shows the same split: with a 120 Hz main display, a 165 Hz virtual display gets 120.2 callbacks per second from `CADisplayLink` and 165.8 from `CVDisplayLink`. We suspect macOS multi-display synchronization, but the cause is unconfirmed and we have not repeated the comparison on a Mac with a physical external display.
+- **Web animation:** WebKit, the engine Safari uses, holds web animation near 60 fps by default. Safari on the external display measured 60.0 fps with the internal panel as main. The same engine with `PreferPageRenderingUpdatesNear60FPSEnabled` off measured 119.1 fps, and testufo reported 118–123 fps, confirmed by eye on site. testufo still reports a sync failure, cause not yet known.
+
 <a id="dec23"></a>
 
 ### USB4 / Thunderbolt and external display tests on December 23
@@ -152,3 +178,5 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 ### Correctness
 
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
+
+To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.

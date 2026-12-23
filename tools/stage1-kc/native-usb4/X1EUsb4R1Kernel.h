@@ -35,6 +35,7 @@
 #include "X1EUsb4PcieTunnel.h"
 #include "X1EUsb4NvmeBlock.h"
 #include "../native-display/X1EPanPort.h"
+#include "../native-display/X1ETypecPanSnapshot.h"
 #include "QcomRpmh.h"
 #include "X1EPlatformShared.h"
 
@@ -896,6 +897,10 @@ struct R1Context {
     uint64_t propReadLastTxNs = 0ULL;
     uint8_t propReadRetries = 0u;
     volatile bool hotplugMonitorEnabled = false;
+    // linkActive falls before storage, paths and the retimer are torn down.
+    // Publish completion separately. Never infer it from an idle link alone.
+    volatile bool dockDetached = false;
+    uint32_t dockProfileSaved = 0u;
     volatile bool linkActive = false;
     volatile bool hpUnplugSimulated = false;
     uint32_t lastUnplugSeen = 0u;
@@ -1384,8 +1389,8 @@ struct R1Context {
 
         if (ringLock) IOLockLock(ringLock);
         pauseAndResetRxQueue();
-        (void)r1McuDisconnect(bus, boot);
-        (void)ps8830SetSafe(bus, 30000u);
+        const int disconnectRc = r1McuDisconnect(bus, boot);
+        const int retimerRc = ps8830SetSafe(bus, 30000u);
         pathsEnabled = false;
         tbipE2eActive = false;
         tbipPathsPending = false;
@@ -1419,6 +1424,7 @@ struct R1Context {
         reconnectCooldownUntilNs = monotonicNs() + 500000000ULL;
         boot.step = "detached";
         if (ringLock) IOLockUnlock(ringLock);
+        __atomic_store_n(&dockDetached, !targetPort && !disconnectRc && !retimerRc, __ATOMIC_RELEASE);
         IOLog("[x1e-usb4-hp] detached cleanly (hpDisc=%u), waiting for re-attach\n", hotplugDisconnects);
     }
 
@@ -1537,7 +1543,7 @@ struct R1Context {
         panWord = curPan;
         panExt = curExt;
         syncQmpOrientationLocked(ori);
-        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        switchRetimerToUsb4(ori, activeRetimer);
         if (ps8830Rc != 0 || !sameUsb4Cable()) {
             if (ringLock) IOLockUnlock(ringLock);
             reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
@@ -2849,7 +2855,47 @@ struct R1Context {
         }
         if (nvmeBlock) return 0;
         IOSleep(30u);
-        if (pcieTunnel.bringUpAndScan(bus, targetPort) && pcieTunnel.diag.nvme.found) {
+        // Only a failed scan of the known P0/P1 ASM246x chain asks for this guard.
+        // PAN generation catches an unplug/replug in the same orientation.
+        uint64_t cableGen = 0;
+        const uint32_t asmPort = targetPort;
+        auto sameAsmCable = [this, asmPort, &cableGen]() {
+            if (asmPort > 1u || targetPort != asmPort ||
+                devRouter.vendor != 0x174cu || devRouter.device != 0x2463u ||
+                !portClaimed || !treeValid || !devRouterValid || !pcieTunnelActive || nvmeBlock ||
+                !__atomic_load_n(&linkActive, __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&downstreamActive, __ATOMIC_ACQUIRE) || !panWord) {
+                IOLog("[x1e-usb4-pcie] ASM refused state claim=%d tree=%d router=%d path=%d link=%d ds=%d pan=%#x\n",
+                      portClaimed, treeValid, devRouterValid, pcieTunnelActive, linkActive, downstreamActive, panWord);
+                return false;
+            }
+            const auto pan = x1e_typec_dp::unpackPort(panWord);
+            if (!pan.valid || pan.mux != 4u || !sameUsb4Cable()) {
+                IOLog("[x1e-usb4-pcie] ASM cable unavailable pan=%#x ext=%#x\n", panWord, panExt);
+                return false;
+            }
+            OSDictionary *match = IOService::serviceMatching("AppleParavirtDisplay");
+            if (!match) { IOLog("[x1e-usb4-pcie] ASM no match\n"); return false; }
+            IOService *disp = IOService::copyMatchingService(match);
+            match->release();
+            if (!disp) { IOLog("[x1e-usb4-pcie] ASM no provider\n"); return false; }
+            x1e_typec::PanSnapshot snap{};
+            const auto kr = disp->callPlatformFunction("X1ETypecPanSnapshotV1", false,
+                                                       reinterpret_cast<void *>(uintptr_t(asmPort)),
+                                                       &snap, nullptr, nullptr);
+            disp->release();
+            if (kr != kIOReturnSuccess || !snap.valid || snap.port != asmPort || !snap.generation || snap.open ||
+                snap.mux != 4u || snap.orientation != pan.orientation || snap.svid != pan.svid ||
+                snap.ext != panExt || (cableGen && snap.generation != cableGen)) {
+                IOLog("[x1e-usb4-pcie] ASM PAN rejected p%u got=%u kr=%#x gen=%llu/%llu valid=%u mux=%u ext=%#x\n",
+                      asmPort, unsigned(snap.port), unsigned(kr), (unsigned long long)snap.generation, (unsigned long long)cableGen,
+                      unsigned(snap.valid), unsigned(snap.mux), unsigned(snap.ext));
+                return false;
+            }
+            if (!cableGen) cableGen = snap.generation;
+            return true;
+        };
+        if (pcieTunnel.bringUpAndScan(bus, targetPort, sameAsmCable) && pcieTunnel.diag.nvme.found) {
             const auto &ne = pcieTunnel.diag.nvme;
             auto *blk = new X1EUsb4NvmeBlock;
             if (blk) {
@@ -3182,6 +3228,8 @@ struct R1Context {
         bus.targetPort = targetPort;
         // 先确认显示驱动没有占用该口，再碰任何硬件
         if (!claimPort(true)) { boot.step = "port-busy"; boot.err = kPortBusyError; return kPortBusyError; }
+        if (!boot.powered) dockProfileSaved = 0u;
+        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
         if (!bus.mapAll()) { boot.step = "map-failed"; boot.err = -100; return -100; }
 
         size_t fwLen = 0;
@@ -3332,6 +3380,25 @@ struct R1Context {
         portClaimed = take;
         if (usedForDp && targetPort == 1u) dpRetimerPending = true;
         return true;
+    }
+
+    bool dockTraffic() const
+    {
+        return __atomic_load_n(&linkActive, __ATOMIC_ACQUIRE) || __atomic_load_n(&downstreamActive, __ATOMIC_ACQUIRE) ||
+               devRouterValid || pcieTunnelActive || pcieTunnel.isActive() || nvmeBlock ||
+               peerValid || pathsEnabled || tbipE2eActive || tbipPathsPending;
+    }
+
+    // Keep only a previously observed USB3 + Pin D profile, paired with the
+    // pre-USB4 QMP selector. A reconnect sees the already-cleared retimer.
+    void switchRetimerToUsb4(uint8_t ori, bool activeRetimer)
+    {
+        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
+        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        if (targetPort || ps8830Rc || !boot.phySaved.valid || dockProfileSaved) return;
+        if ((psBefore[0] == 0x21u || psBefore[0] == 0x23u) && psBefore[1] == 0x85u && !psBefore[2] &&
+            boot.phySaved.typec == (2u | ((psBefore[0] >> 1) & 1u)))
+            dockProfileSaved = (uint32_t(psBefore[0]) << 16) | (uint32_t(psBefore[1]) << 8);
     }
 
     bool retimerIdle()
@@ -4150,7 +4217,7 @@ struct R1Context {
             monitorPendingConnection();
             return 0;
         }
-        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        switchRetimerToUsb4(ori, activeRetimer);
         IOLog("[x1e-usb4-r2] PS8830 rc=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x\n",
               ps8830Rc, psBefore[0], psBefore[1], psBefore[2],
               psTarget[0], psTarget[1], psTarget[2], psAfter[0], psAfter[1], psAfter[2]);
@@ -4416,7 +4483,7 @@ struct R1Context {
             IOLog("[x1e-usb4-min] PAN query port=%u not ready, fallback ori=0\n", targetPort);
         }
 
-        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        switchRetimerToUsb4(ori, activeRetimer);
         IOLog("[x1e-usb4-min] PS8830 rc=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x\n",
               ps8830Rc, psBefore[0], psBefore[1], psBefore[2],
               psTarget[0], psTarget[1], psTarget[2], psAfter[0], psAfter[1], psAfter[2]);
@@ -4595,6 +4662,8 @@ struct R1Context {
     void shutdown()
     {
         stopKeepaliveThread();
+        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
+        dockProfileSaved = 0u;
         hotplugMonitorEnabled = false;
         retimerRetry = false;
         if (usb4Net) usb4Net->setLinkUp(false);

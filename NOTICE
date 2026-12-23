@@ -8,15 +8,15 @@ file's header or in the upstream project, for example:
 - tools/stage1-kc/native-input/: based on Snapintosh SnapI2CHID (MIT, see its LICENSE)
 - files adapted from xnulinux / UniXNU (BSD-2-Clause-Patent, APSL-2.0, MIT)
 - tools/stage4-native-metal/: patches to UniXNU NativeMetal (MIT, NativeMetal-x1e-v59.patch
-  against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch)
+  against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch;
+  mesa-85fda3b-loop-fmad.patch by GuangYiDing, from UniXNU cd5d1f5d)
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
   and applies them
-- tools/update/incremental.py and tests/test_incremental_update.py: integrated from
-  sqlsec/Snapdragon-Hackintosh PR #55 (MIT, author matyle); the PR's single-file
-  tools/update.py is not vendored — it lives in the tools/update package and the
-  single tools/x1e-update.py CLI
+- tools/update.py and tools/test_update.py: transactional ESP/userland updater and
+  rollback tool integrated from sqlsec/Snapdragon-Hackintosh PR #55 (MIT, author matyle);
+  tools/x1e-update.py keeps the extended YGAP toolkit and delegates incremental commands
 - tools/macos/yogastatus/: ported and adapted from onepluspad-2pro-macos
   userland/menubar (commit 70ef6ee1, BSD-2-Clause-Patent, Copyright (c) 2026
   yzddmr6 and contributors; see tools/macos/yogastatus/{LICENSE,ORIGIN.toml,

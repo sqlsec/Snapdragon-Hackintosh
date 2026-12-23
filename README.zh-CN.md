@@ -18,6 +18,7 @@
   <a href="docs/zh-CN/install.md">安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
   <a href="docs/zh-CN/architecture.md">工作原理</a> ·
+  <a href="docs/zh-CN/bringup-pitfalls.md">踩坑记录</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
@@ -66,18 +67,15 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | OV02C10 前置摄像头 | 🟡 | 可选驱动和 CMIO 扩展；`X1E Camera.app` 直连录像与隐私开关已验证。`X1E Camera` 扩展已是 `[activated enabled]`；`X1E FaceTime HD Camera` 已枚举，CMIO 抓帧与 Photo Booth 预览干净；腾讯会议可选到并显示该相机，但预览出现不规则白色块渲染缺陷（未解决，不宣称修复） |
 | YogaStatus 状态栏（可选） | ✅ | 从 OPP `userland/menubar` 移植的 profile 驱动 `YogaStatus.app`（BSD-2-Clause-Patent）：显示 CPU 三簇、内存、网络、电池、GPU 频率/温度、90 Hz 刷新率与亮度；省略无硬件 boot-switch/旋转控制；真机快照已验证，登录项已暂存 |
 | [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
-| 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关切换已实测，不宣称硬件 4K HEVC 已修复 |
-| 外接显示器（USB-C DP） | ✅ | 上游 2026-12-23 实测：三个口 **3840×2400 60 Hz**，内屏保持 90 Hz；2560×1600 屏支持镜像、扩展、60 / 120 / 144 Hz 与 10 档 HiDPI。本地 26C62 另做过 SAC DM72u 3840×2160 镜像/扩展、外接 head 几何/取帧与光标映射物理验证。 |
+| 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关已实测，不宣称硬件 4K HEVC 已修复 |
+| 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。 |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 | 🔧 | 26C60 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
+| 雷电 / USB4 | 🔧 | 26C60/26C62 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
 | 睡眠与唤醒 | ⏳ | 待验证 |
 | iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
+| App Store iOS / iPadOS 应用 | ⏳ | 社区实测可下载安装，启动阶段因 FairPlay `-42004` 失败（尚未验证可用，跟踪在 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
 
-✅ 已在实机验证 · 🟡 有条件验证或修复已暂存待真机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED，32 GB）上验证过，其他骁龙 X 机型尚未确认兼容。
-
-**26C62 实测说明（2026-12-21）：** 干净集成分支通过 31 项 host tests 并构建出集成 26C62 KC/ADT。**新 KC/ADT 与 CMIO 维护 TOML 已于 2026-12-21 UTC 经用户批准的 Ubuntu Live 会话部署并启动**（全量 ESP 备份、读回哈希、`BootOrder`/`BootNext` 未改、3 次正常重启）。低电量模式 CPU/GPU 上限、AC 满电电池字段与新 KC 配对的 NativeMetal bundle `0a65110c…`（`gl_mipmap_test`，旧备份 `c4b488cb…`）已直接验证，Photos `CAMetalLayer setPixelFormat` 已修（用户确认相片正常）；Weather 15:51 的 `CAMetalLayer setPixelFormat` 崩溃已由 bundle `1f1e5289…` 的 Weather XR 策略修复（进程/窗口存活，画面待目视确认）。#41 4K HEVC 解码仍为 `decOk=0` / VT-DS `-12903`；#31/#32/#33 上游修复后仍有 ALS `ambient_light:0`、早期时钟 Dec 2、AWDL/IPv4 残余；#42 离线修复已测但 live Preboot 未改；CMIO 扩展已安装为 `[activated waiting for user]`（待用户点击）；PR #29 睡眠保持禁用（`x1e_sleep_enable=0`）；USB4 继续保持 opt-in/仅 26C60。SAC DM72u 4K 外接、拔电/充电、CMIO 启用及其它物理验收仍为 **PENDING_USER**；证据位于 `local-recovery/26c62/next-goal/` 与 [install.md](docs/zh-CN/install.md#9-免重装更新与版本升级)。
-
-**晚间真机验证更新（2026-12-21 UTC，同一已部署 KC/TOML）：** SAC DM72u 4K 镜像画面正常；外接 head 报告 `X1EExternalFetch=Yes`、flips/swaps 单调增长（6117→31435）、fallback 0/skips 0、cursor 561→26246，10–15 分钟 WindowServer 光标/type-11 错误为 0。Quartz 扩展模式得到两个独立显示器（DM72u 3840×2160@60 + Color LCD 2944×1840@90）；两轮镜像↔扩展切换与双屏点击测试通过（`ALL_DISPLAYS_CLICKED windows=2 distinct=2`），恢复镜像并完成热插拔恢复。电池放电平均 −3072 mA（raw 容量 −62 mAh、剩余 137–195 分钟）；充电平均 +1910 mA（+16.739 W、容量 8252→8264、充满时间 18→19 分钟）；扩展坞+充电下低电量上限（`2515200 kHz`/`gpuMaxOpp=2`）再次验证并恢复。CMIO 扩展经维护启动 `lp-sip0=2051` + 系统设置开关变为 `[activated enabled]`，默认 `2050` 重启保持；`X1E FaceTime HD Camera` 已枚举，TCC 授权后的 CMIO 应用抓到干净 1920×1080 帧（`phase7c-cmio-gui.png`），Photo Booth 预览干净。腾讯会议 3.50.0 在 TCC 允许后可选用并显示相机，但预览闪烁不规则白色块（`phase7c-tencent-stripes-screenshot.png`）——仅腾讯渲染/GPU 路径出现，**未修复**。新 KC+bundle 的 `gl_mipmap_test` 返回 `GL_MIPMAP_OK`；ALS/FastRPC 仍 `ambient_light:0`/`reports=0`/缺 `oemconfig.so`；#41 仍 `dec=4 decOk=0`；Photos（13，`CAMetalLayer setPixelFormat`）、Weather（7，VFX/Swift）与 cryptexd（33，live Preboot 未改）仍未解决。仍延后：3 次正常关机/`shutdown_stall`、AirPods/AirDrop/AWDL/IPv4 物理、live Preboot 修复（需单独批准）、USB/dock 除显示热插拔、远程 GitHub 更新。证据：`local-recovery/26c62/next-goal/phase7c-physical-results.md`。
+✅ 已在实机验证 · 🟡 已验证但有保留条件，或修复已暂存待真机验证 · 🔧 调试中 · ⏳ 待验证。表中结果来自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。可选配置 `X1E_SOC=x1p-64-100-16g` 面向 10 核 X1P-64-100，社区实测使用了另含本地修复的构建。[安装教程](docs/zh-CN/install.md) · [社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## 快速开始
 

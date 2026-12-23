@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <initializer_list>
 
 using namespace x1e_batt_policy;
 
@@ -24,11 +25,11 @@ static void testDecodeRate()
 {
     // Positive charge current in mAh/mA.
     RateSample r = decodeRate(1327u, 1u, 8814u, false);
-    CHECK(r.valid && !r.negative && r.magnitude == 1327u && r.milliamps == 1327);
+    CHECK(r.valid && !r.negative && r.milliamps == 1327);
 
     // Negative discharge sample must stay negative (old code rejected sign bit).
     r = decodeRate(rawNeg(-3013), 1u, 8814u, true);
-    CHECK(r.valid && r.negative && r.magnitude == 3013u && r.milliamps == -3013);
+    CHECK(r.valid && r.negative && r.milliamps == -3013);
 
     // Discharging flag with positive magnitude -> negative.
     r = decodeRate(1500u, 1u, 8814u, true);
@@ -60,6 +61,10 @@ static void testDecodeRate()
     r = decodeRate(0x80000000u, 1u, 8814u, true);
     CHECK(!r.valid && r.milliamps == 0);
 
+    CHECK(!decodeRate(1100u, 0u, 0xFFFFFFFFu, false).valid);
+    CHECK(!decodeRate(1100u, 0xFFFFFFFFu, 8000u, false).valid);
+    CHECK(decodeRate(rawNeg(-11883), 0u, 8195u, true).milliamps == -1450);
+
     // Largest positive signed sample converts without overflow.
     r = decodeRate(0x7FFFFFFFu, 0u, 3000u, false);
     CHECK(r.valid && r.milliamps == static_cast<int32_t>((0x7FFFFFFFULL * 1000ULL) / 3000ULL));
@@ -89,127 +94,115 @@ static void testEstimatorEmaAndJumps()
 
 static void testTimeEstimates()
 {
-    Estimator e;
-    estimatorObserve(e, -3000);
+    TimeState state;
+    state.observe(-3000, 1, 31, false);
     Inputs in;
     in.curCap = 6000u;
     in.fullCap = 6500u;
-    in.powerUnit = 1u;
     in.voltageMv = 8500u;
-    in.discharging = true;
-    Estimate out = computeEstimate(in, e);
-    CHECK(out.tteValid && out.tteFallback && !out.ttfValid);
-    CHECK(out.tteSec == 7200u && out.tteMinutes == 120u);
-    CHECK(out.ttfMinutes == kUnknownMinutes);
-    CHECK(selectTimeRemainingMinutes(false, false, false, out) == 120u);
+    Estimate out = computeEstimate(in, state);
+    CHECK(out.tteSec == 7200u && secondsToMinutes(out.tteSec) == 120u);
+    CHECK(secondsToMinutes(out.ttfSec) == kUnknownMinutes);
 
     // mWh/mW capacity path (voltage included).
-    estimatorReset(e);
-    estimatorObserve(e, -3000);
-    in = Inputs{};
     in.curCap = 50000u;
     in.fullCap = 55000u;
     in.powerUnit = 0u;
-    in.voltageMv = 8500u;
-    in.discharging = true;
-    out = computeEstimate(in, e);
+    out = computeEstimate(in, state);
     const uint32_t expectedSec = static_cast<uint32_t>((50000ULL * 3600000ULL) / (3000ULL * 8500ULL));
-    CHECK(out.tteValid && out.tteFallback && out.tteSec == expectedSec);
-    CHECK(out.tteMinutes == (expectedSec + 59u) / 60u);
+    CHECK(out.tteSec == expectedSec);
+    CHECK(secondsToMinutes(out.tteSec) == (expectedSec + 59u) / 60u);
 
-    // Charging fallback uses capacity delta to full.
-    estimatorReset(e);
-    estimatorObserve(e, 2000);
+    // Charging fallback uses the capacity delta to full.
+    state.observe(2000, 5, 35, true);
     in = Inputs{};
     in.external = true;
     in.charging = true;
     in.curCap = 4000u;
     in.fullCap = 6000u;
-    in.powerUnit = 1u;
-    in.voltageMv = 8800u;
-    out = computeEstimate(in, e);
-    CHECK(out.ttfValid && out.ttfFallback && !out.tteValid);
-    CHECK(out.ttfSec == 3600u && out.ttfMinutes == 60u);
-    CHECK(selectTimeRemainingMinutes(true, false, true, out) == 60u);
+    out = computeEstimate(in, state);
+    CHECK(out.tteSec == kUnknownTime);
+    CHECK(out.ttfSec == 3600u && secondsToMinutes(out.ttfSec) == 60u);
+    in.curCap = 6000u;
+    CHECK(computeEstimate(in, state).ttfSec == 0u);
+    in.curCap = 0xFFFFFFFFu;
+    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
+    in.curCap = 4000u;
+    in.fullCap = 0xFFFFFFFFu;
+    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
 
-    // Full on AC: real 0-minute time-to-full, not 65535.
-    estimatorReset(e);
-    in = Inputs{};
-    in.external = true;
+    // Paused by an AC charge limit, then fully charged.
+    state.observe(0, 10, 40, true);
     in.charging = false;
+    in.fullCap = 6000u;
+    out = computeEstimate(in, state);
+    CHECK(out.tteSec == kUnknownTime && out.ttfSec == kUnknownTime);
     in.full = true;
     in.curCap = 6000u;
-    in.fullCap = 6000u;
-    out = computeEstimate(in, e);
-    CHECK(out.ttfValid && out.ttfFallback && out.ttfSec == 0u && out.ttfMinutes == 0u);
-    CHECK(selectTimeRemainingMinutes(false, true, true, out) == 0u);
+    CHECK(computeEstimate(in, state).ttfSec == 0u);
 
-    // Raw battmgr reply wins when valid; zero and kUnknownTime are invalid.
-    estimatorReset(e);
-    estimatorObserve(e, -3000);
     in = Inputs{};
-    in.rawTteValid = true;
-    in.rawTteSec = 1234u;
-    in.rawTtfValid = true;
-    in.rawTtfSec = 100u;
-    in.curCap = 6000u;
-    in.powerUnit = 1u;
-    out = computeEstimate(in, e);
-    CHECK(out.tteValid && !out.tteFallback && out.tteSec == 1234u && out.tteMinutes == 21u);
-    CHECK(out.ttfValid && !out.ttfFallback && out.ttfSec == 100u && out.ttfMinutes == 2u);
+    CHECK(computeEstimate(in, state).tteSec == 0u);
+    in.curCap = 3000u;
+    CHECK(computeEstimate(in, state).tteSec == kUnknownTime);
+    CHECK(secondsForCapacity(6000u, 0, 1u, 8500u) == kUnknownTime);
+    CHECK(secondsForCapacity(6000u, -1000, 0u, 2999u) == kUnknownTime);
+    CHECK(secondsForCapacity(6000u, -1000, 0u, 0xFFFFFFFFu) == kUnknownTime);
+    CHECK(secondsForCapacity(0xFFFFFFFFu, -1000, 1u, 8500u) == kUnknownTime);
+    CHECK(secondsForCapacity(4000000000u, -1, 1u, 8500u) == kMaxSeconds);
+    CHECK(secondsToMinutes(kMaxSeconds) == kMaxMinutes);
+    CHECK(secondsToMinutes(0xFFFFFFFEu) == kMaxMinutes);
+}
 
-    in.rawTteSec = 0u;
-    in.rawTtfSec = kUnknownTime;
+static void testTimeFreshness()
+{
+    TimeState state;
+    Inputs in;
+    in.curCap = 6000u;
+    in.fullCap = 7000u;
+    state.observe(-3000, 1, 31, false);
+    state.empty.update(1234u, 61);
+    state.full.update(100u, 66);
+    Estimate out = computeEstimate(in, state);
+    CHECK(out.tteSec == 1234u && secondsToMinutes(out.tteSec) == 21u);
+    CHECK(out.ttfSec == kUnknownTime);
+    state.observe(-3000, 26, 56, false);
+    state.observe(-3000, 51, 81, false);
+    CHECK(!state.expire(60));
+    CHECK(state.expire(61));
+    CHECK(state.full.seconds == 100u);
+    CHECK(computeEstimate(in, state).tteSec == 7200u);
+    CHECK(state.expire(66));
+    CHECK(state.full.seconds == kUnknownTime);
+
+    // Unknown and zero replies invalidate a previously good firmware value.
+    for (uint32_t invalid : {0u, kUnknownTime}) {
+        state.empty.update(123u, 130);
+        state.empty.update(invalid, 131);
+        CHECK(computeEstimate(in, state).tteSec == 7200u);
+    }
+
+    // A fresh sample after a long gap must start a new EMA with no old times.
+    state.empty.update(123u, 130);
+    state.observe(-1000, 81, 111, false);
+    CHECK(state.current.avgMa == -1000 && state.current.samples == 1u);
+    CHECK(computeEstimate(in, state).tteSec == 21600u);
+    CHECK(state.expire(111));
+    CHECK(!state.expire(112));
+    CHECK(computeEstimate(in, state).tteSec == kUnknownTime);
+
+    // A source transition clears both raw replies, even with unchanged sign.
+    state.observe(-1000, 120, 150, false);
+    state.empty.update(123u, 180);
+    state.full.update(456u, 180);
+    state.observe(-3000, 125, 155, true);
+    CHECK(state.empty.seconds == kUnknownTime && state.full.seconds == kUnknownTime);
+    CHECK(state.current.avgMa == -3000 && state.current.samples == 1u);
     in.external = true;
     in.charging = true;
-    in.curCap = 5900u;
-    in.fullCap = 6000u;
-    out = computeEstimate(in, e);
-    CHECK(!out.tteValid && !out.ttfValid); // raw invalid, no matching fallback direction
-
-    // Zero current / no EMA: unknown, never fabricated from division.
-    estimatorReset(e);
-    in = Inputs{};
-    in.curCap = 6000u;
-    in.fullCap = 6500u;
-    in.powerUnit = 1u;
-    in.discharging = true;
-    out = computeEstimate(in, e);
-    CHECK(!out.tteValid && out.tteMinutes == kUnknownMinutes);
-    uint32_t sec = 123u;
-    CHECK(!secondsForCapacity(6000u, 0, 1u, 8500u, sec));
-    CHECK(!secondsForCapacity(6000u, -1000, 0u, 2999u, sec));
-
-    // Overflow clamps to kMaxSeconds/kMaxMinutes (not 65535 sentinel).
-    estimatorReset(e);
-    estimatorObserve(e, -1);
-    in = Inputs{};
-    in.curCap = 4000000000u;
-    in.powerUnit = 1u;
-    in.discharging = true;
-    out = computeEstimate(in, e);
-    CHECK(out.tteValid && out.tteSec == kMaxSeconds && out.tteMinutes == kMaxMinutes);
-
-    // Stale estimator (no fresh status update): no fabricated fallback.
-    estimatorReset(e);
-    estimatorObserve(e, -3000);
-    in = Inputs{};
-    in.curCap = 6000u;
-    in.powerUnit = 1u;
-    in.discharging = true;
-    in.estimatorStale = true;
-    out = computeEstimate(in, e);
-    CHECK(!out.tteValid && out.tteMinutes == kUnknownMinutes);
-
-    // Full-on-AC does not depend on the estimator being fresh.
-    in = Inputs{};
-    in.external = true;
-    in.full = true;
-    in.curCap = 6000u;
-    in.fullCap = 6000u;
-    in.estimatorStale = true;
-    out = computeEstimate(in, e);
-    CHECK(out.ttfValid && out.ttfSec == 0u && out.ttfMinutes == 0u);
+    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
+    state.full.update(101u, 185);
+    CHECK(computeEstimate(in, state).ttfSec == 101u);
 }
 
 int main()
@@ -217,6 +210,7 @@ int main()
     testDecodeRate();
     testEstimatorEmaAndJumps();
     testTimeEstimates();
+    testTimeFreshness();
     if (gFailures) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);
         return 1;

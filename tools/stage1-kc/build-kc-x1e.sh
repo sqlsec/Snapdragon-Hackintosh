@@ -51,7 +51,10 @@ if [ "${X1E_USB4:-0}" = "1" ]; then
 fi
 USB4_ADDON=()
 if [ "${X1E_USB4_U1:-0}" = "1" ]; then
-  [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 ]] || { echo 'USB4 U1 requires X1E_KC_PROFILE=26C60' >&2; exit 1; }
+  case "${X1E_KC_PROFILE:-legacy}" in
+    26C60|26C62) ;;
+    *) echo 'USB4 U1 requires X1E_KC_PROFILE=26C60 or 26C62' >&2; exit 1 ;;
+  esac
 fi
 if [ "${X1E_USB4_FW_CHECK:-0}" = "1" ]; then
   [[ "${X1E_USB4_U1:-0}" == 1 && "${WIFI_ADDON:-1}" == 1 ]] || {
@@ -1139,6 +1142,11 @@ ls -lh "$KC_OUT"
 # Stage 5 W4: WCN7850 firmware travels as the DarwinBoot addon (<kernel>.gpuaddon + /chosen/memory-map/GpuAddon).
 # The .gpuaddon must be deployed next to the KC whenever the ADT has the placeholder (WIFI_ADDON=0 builds neither).
 ADT_ADDON=()
+ADT_SOC=()
+# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1p-64-100-16g.
+if [[ -n "${X1E_SOC:-}" ]]; then
+  ADT_SOC=(--soc "$X1E_SOC")
+fi
 rm -f "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
 if [ "${WIFI_ADDON:-1}" = "1" ]; then
   # W5: wpa_supplicant + launchd job + install script ride in the addon (served by X1EWifi as sysctl debug.x1e_wifi_*)
@@ -1146,9 +1154,11 @@ if [ "${WIFI_ADDON:-1}" = "1" ]; then
   python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "${USB4_ADDON[@]}" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
   ADT_ADDON=(--addon)
 fi
+# X1E_ADT_GAMUT=sRGB is a workaround for systems where WindowServer asks for a 10-bit two-plane (b3a8)
+# framebuffer and aborts in a loop. Unset or empty keeps the gamut of the identity profile (Rec2020 on 27.3).
 ADT_GAMUT=()
-if [[ -n "${X1E_ADT_DISPLAY_GAMUT:-}" ]]; then ADT_GAMUT=(--display-gamut "$X1E_ADT_DISPLAY_GAMUT"); fi
-python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" "${ADT_GAMUT[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
+[ -z "${X1E_ADT_GAMUT:-}" ] || ADT_GAMUT=(--display-gamut "$X1E_ADT_GAMUT")
+python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_SOC[@]}" "${ADT_GAMUT[@]}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
 llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   verify_args=(--apple-kc "$KC27_BIN")

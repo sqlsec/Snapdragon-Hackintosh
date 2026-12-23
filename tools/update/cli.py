@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from . import atomic, incremental, install, manifest, payload, preboot, trust, upgrade
+from . import atomic, install, manifest, payload, preboot, trust, upgrade
 
 
 def _print(value: object) -> None:
@@ -218,95 +217,6 @@ def _cmd_trust_verify_module(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_esp(args: argparse.Namespace) -> int:
-    esp = args.esp or incremental.detect_esp_mount()
-    if esp is None:
-        raise incremental.UpdateError("ESP mountpoint not found; pass --esp <mountpoint>")
-    kc_dir = args.kc_dir or incremental.resolve_kc_dir(args.efi_dir, args.kc_profile)
-    plan = incremental.build_esp_plan(
-        esp,
-        efi_dir=args.efi_dir,
-        kc_dir=kc_dir,
-        config_path=args.config,
-        machine_env_path=args.machine_env,
-        profile=args.kc_profile,
-        reset_config=args.reset_config,
-    )
-    incremental.print_esp_plan(plan)
-    if not args.execute:
-        print(
-            "\nRead-only update plan. Add --execute to apply updates; "
-            "APFS Data and other OS partitions are untouched."
-        )
-        return 0
-    incremental.execute_esp_plan(
-        plan,
-        backup_root=args.backup_dir,
-        arm_bootnext=not args.no_bootnext,
-    )
-    return 0
-
-
-def _cmd_macos(args: argparse.Namespace) -> int:
-    selected = [s.strip() for s in args.components.split(",") if s.strip()] if args.components else None
-    if args.target:
-        key = args.ssh_key
-        if key is None and "X1E_LAB_KEY" in os.environ:
-            key = Path(os.environ["X1E_LAB_KEY"])
-        return incremental.run_macos_via_ssh(
-            args.target,
-            ssh_key=key,
-            ssh_opts=args.ssh_opt,
-            selected=selected,
-            execute=args.execute,
-            is_rollback=False,
-            from_backup=None,
-        )
-    incremental.update_macos_local(
-        args.root,
-        repo_root=incremental.ROOT,
-        selected=selected,
-        execute=args.execute,
-        run_codesign=not args.no_codesign,
-    )
-    return 0
-
-
-def _cmd_rollback_domain(args: argparse.Namespace) -> int:
-    if args.domain == "esp":
-        esp = args.esp or incremental.detect_esp_mount()
-        if esp is None:
-            raise incremental.UpdateError("ESP mountpoint not found; pass --esp <mountpoint>")
-        incremental.rollback_esp(
-            esp,
-            config_template=args.config,
-            from_backup=args.from_backup,
-            execute=args.execute,
-            arm_bootnext=not args.no_bootnext,
-        )
-        return 0
-    if args.target:
-        key = args.ssh_key
-        if key is None and "X1E_LAB_KEY" in os.environ:
-            key = Path(os.environ["X1E_LAB_KEY"])
-        return incremental.run_macos_via_ssh(
-            args.target,
-            ssh_key=key,
-            ssh_opts=args.ssh_opt,
-            selected=None,
-            execute=args.execute,
-            is_rollback=True,
-            from_backup=str(args.from_backup) if args.from_backup else None,
-        )
-    incremental.rollback_macos_local(
-        args.root,
-        from_backup=args.from_backup,
-        execute=args.execute,
-        run_codesign=not args.no_codesign,
-    )
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="x1e-update", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -393,43 +303,6 @@ def build_parser() -> argparse.ArgumentParser:
     rg.add_argument("--dry-run", action="store_true")
     rg.set_defaults(func=_cmd_rollback_upgrade)
 
-    esp = sub.add_parser("esp", help="incrementally update <ESP>/EFI/UniXNU/ (read-only plan by default)")
-    esp.add_argument("--esp", type=Path, help="mounted FAT32 ESP / XBOOTLDR path (auto-detected on Linux)")
-    esp.add_argument("--kc-profile", default="legacy", choices=("legacy", "26C60", "26C60-control"))
-    esp.add_argument("--efi-dir", type=Path, default=incremental.ROOT / "build" / "efi")
-    esp.add_argument("--kc-dir", type=Path, default=None)
-    esp.add_argument("--config", type=Path, default=incremental.ROOT / "config" / "unixnu.toml")
-    esp.add_argument("--machine-env", type=Path, default=incremental.ROOT / "config" / "machine.env")
-    esp.add_argument("--backup-dir", type=Path, default=incremental.ROOT / "build" / "update-backup")
-    esp.add_argument("--reset-config", action="store_true", help="do not preserve installed [boot] timeout/default settings")
-    esp.add_argument("--no-bootnext", action="store_true", help="do not arm one-shot UEFI BootNext via efibootmgr on Linux")
-    esp.add_argument("--execute", action="store_true", help="apply the update plan (default: read-only preview)")
-    esp.set_defaults(func=_cmd_esp)
-
-    mac = sub.add_parser("macos", help="incrementally update macOS userland components (local or SSH)")
-    mac.add_argument("--root", type=Path, default=Path("/"), help="local macOS root path (default: /)")
-    mac.add_argument("--target", help="remote running Yoga macOS SSH target (e.g. user@host)")
-    mac.add_argument("--ssh-key", type=Path, default=None, help="optional SSH identity file for --target")
-    mac.add_argument("--ssh-opt", action="append", default=[], help="extra ssh/scp -o option (repeatable)")
-    mac.add_argument("--components", help="comma-separated component subset")
-    mac.add_argument("--no-codesign", action="store_true", help="skip ad-hoc codesign (offline/non-Darwin tests)")
-    mac.add_argument("--execute", action="store_true", help="apply the update plan (default: read-only preview)")
-    mac.set_defaults(func=_cmd_macos)
-
-    rb = sub.add_parser("rollback", help="roll back ESP (.prev / --from-backup) or macOS userland components")
-    rb.add_argument("domain", nargs="?", default="esp", choices=("esp", "macos"))
-    rb.add_argument("--esp", type=Path, help="mounted FAT32 ESP / XBOOTLDR path (for `rollback esp`)")
-    rb.add_argument("--config", type=Path, default=incremental.ROOT / "config" / "unixnu.toml")
-    rb.add_argument("--from-backup", type=Path, default=None, help="specific backup snapshot directory")
-    rb.add_argument("--root", type=Path, default=Path("/"), help="local macOS root path (for `rollback macos`)")
-    rb.add_argument("--target", help="remote running Yoga macOS SSH target (for `rollback macos`)")
-    rb.add_argument("--ssh-key", type=Path, default=None)
-    rb.add_argument("--ssh-opt", action="append", default=[])
-    rb.add_argument("--no-codesign", action="store_true")
-    rb.add_argument("--no-bootnext", action="store_true")
-    rb.add_argument("--execute", action="store_true", help="apply the rollback (default: read-only preview)")
-    rb.set_defaults(func=_cmd_rollback_domain)
-
     bk = sub.add_parser("backup")
     bk.add_argument("--root", required=True)
     bk.add_argument("--archive", required=True)
@@ -476,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args) or 0)
-    except (manifest.ManifestError, atomic.UpdateError, incremental.UpdateError, upgrade.UpgradeError, install.InstallError, trust.TrustError, preboot.PrebootError, OSError, ValueError) as error:
+    except (manifest.ManifestError, atomic.UpdateError, upgrade.UpgradeError, install.InstallError, trust.TrustError, preboot.PrebootError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
 

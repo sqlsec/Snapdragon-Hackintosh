@@ -238,10 +238,217 @@ def streamline_submissions(text):
     return text
 
 
+def wait_for_cg_surface_writes(text):
+    """Finish CoreGraphics' accelerated IOSurface writes before the CPU can map them.
+
+    QuartzCore's CG contexts only commit and call -waitUntilScheduled; ImageIO
+    then calls IOSurfaceLock and reads the pixels. On Apple GPUs that lock waits
+    for the GPU, through the accelerator's IOSurfaceDeviceCache. This driver
+    does not register one, so the lock returns early and exports lose whatever
+    the GPU has not drawn yet. Wait here instead, for that one caller only:
+    WindowServer, on-screen drawables and an app's own command buffers keep the
+    normal meaning of -waitUntilScheduled. X1E_CG_SURFACE_WAIT=0 turns it off.
+    """
+    marker = "    BOOL _writesDirectSurface;\n"
+    text = replace_once(text, marker, marker + "    BOOL _x1eWritesSurface; // set before _commitRegState becomes 2\n")
+    marker = "    if (explicitWrites.count > 0 || !writeRanges.empty()) {\n"
+    text = replace_once(text, marker, """    BOOL x1eWritesSurface = explicitWrites.count > 0;
+    for (const NMV2PhysRange &r : writeRanges)
+        if (r.iosurfaceId || r.fallbackSurfPtr) x1eWritesSurface = YES;
+""" + marker)
+    text = replace_once(text, """    [_waitCond lock];
+    _commitRegState = 2u;
+""", """    [_waitCond lock];
+    _x1eWritesSurface = x1eWritesSurface;
+    _commitRegState = 2u;
+""")
+    text = replace_once(text, "- (void)waitUntilScheduled {\n", """static bool x1e_cg_surface_wait_caller(const void *pc) {
+    static const char *opt = getenv("X1E_CG_SURFACE_WAIT");
+    if ((opt && *opt == '0') || nm_v2_is_window_server_proc()) return false;
+    Dl_info info;
+    return dladdr(pc, &info) && info.dli_fname &&
+           strstr(info.dli_fname, "/QuartzCore.framework/") != nullptr;
+}
+- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+""")
+    return replace_once(text, """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
+}
+- (void)waitUntilCompleted {
+""", """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish = _x1eWritesSurface && !reentrant && !onPresentQ;
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
+    if (x1eFinish && x1e_cg_surface_wait_caller(x1eCaller)) [self waitUntilCompleted];
+}
+- (void)waitUntilCompleted {
+""").replace("""(__bridge void *)st);
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish""", """(__bridge void *)st);
+    BOOL x1eFinish = NO;
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish""")
+
+
 def replace_once(source, marker, replacement):
     if source.count(marker) != 1:
         raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
     return source.replace(marker, replacement, 1)
+
+
+def compute_mip_writes(text):
+    # v59 has no mip descriptor packing. Adapt the texture-view path from
+    # UniXNU/NativeMetal 24d1597, without changing ordinary or graphics slices.
+    text = '#include "X1EMipWrite.hpp"\n' + text
+    limit = "static constexpr uint32_t kNMV2MaxTextureSlots = 128;"
+    text = replace_once(text, limit, limit + """
+static_assert(kNMV2MaxTextureSlots == x1e_mip::textures);
+static_assert(NM_A740_BINDLESS_SLOT_COUNT == x1e_mip::slot(2));
+static_assert(NM_A740_SLOT_TEXTURE_BASE == 32);
+static_assert(NM_A740_SLOT_ARGBUF_BASE >= x1e_mip::first + x1e_mip::levels);
+static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == x1e_mip::afterTier1);""")
+    pack = "- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords"
+    text = replace_once(text, pack + ";", pack + ";\n"
+                        "- (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;")
+    text = replace_once(text, pack + " {", """- (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords {
+    if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+    const uint32_t totalMips = _hwDescMips ? _hwDescMips : (uint32_t)(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1);
+    if (mipLevel >= totalMips) return NO;
+    if (mipLevel == 0u) {
+        return [self _packA740Descriptor:outDwords];
+    }
+    const uint32_t mipW = (_desc.width >> mipLevel) ? (uint32_t)(_desc.width >> mipLevel) : 1u;
+    const uint32_t mipH = (_desc.height >> mipLevel) ? (uint32_t)(_desc.height >> mipLevel) : 1u;
+    const uint32_t hwSamples = nm_v2_tex_hw_sample_count(self);
+    NmA740TextureDescParams p{};
+    p.width = mipW;
+    p.height = mipH;
+    p.depth_or_layers =
+        (_desc.textureType == MTLTextureType3D)
+            ? (uint32_t)((_desc.depth >> mipLevel) ? (_desc.depth >> mipLevel) : 1u)
+            : (uint32_t)nm_v2_total_slices_for_desc(_desc);
+    p.mip_levels = 1u;
+    p.sample_count = hwSamples;
+    p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    p.layout = _layout;
+    p.tex_type = nm_v2_map_tex_type(_desc.textureType);
+    if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+        p.tex_type = NM_A740_TEX_2D;
+    }
+    p.chroma_midpoint_x = 1;
+    p.chroma_midpoint_y = 1;
+    if (_hasMipLayout) {
+        const uint32_t absLevel = (uint32_t)_baseMipLevel + mipLevel;
+        if (_baseMipLevel >= _mipLayout.mip_levels || absLevel >= _mipLayout.mip_levels) {
+            return NO;
+        }
+        const uint64_t lvlDelta =
+            (uint64_t)_mipLayout.level_offset[absLevel] - (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+        p.gpu_va = _res.gpu_va + lvlDelta;
+        p.stride_bytes = _mipLayout.level_pitch[absLevel];
+        p.array_pitch_bytes =
+            (_desc.textureType == MTLTextureType3D && _mipLayout.level_size[absLevel] > 0u && p.depth_or_layers > 0u)
+                ? (uint32_t)(_mipLayout.level_size[absLevel] / (uint64_t)p.depth_or_layers)
+                : _mipLayout.layer_size_bytes;
+    } else {
+        return NO;
+    }
+    return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
+}
+
+""" + pack + " {")
+
+    # Function, specialized clone, threadgroup variant, compute pipeline.
+    for anchor, extra in (
+        ("    BOOL _usesBufferVaTable;", "    x1e_mip::Layout _mipWrites;"),
+        ("    fn->_usesBufferVaTable = src->_usesBufferVaTable;", "    fn->_mipWrites = src->_mipWrites;"),
+    ):
+        if text.count(anchor) != 2:
+            raise ValueError(f"Expected two mip layout sites for {anchor}")
+        text = text.replace(anchor, anchor + "\n" + extra)
+    anchor = "    pso->_usesBufferVaTable = fn->_usesBufferVaTable;"
+    text = replace_once(text, anchor, anchor + "\n    pso->_mipWrites = fn->_mipWrites;")
+
+    # Validate the reflection before publishing a compiler or cache result.
+    anchor = "        if (fn->_hasAirCompiled) {\n            if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);"
+    text = replace_once(text, anchor, """        x1e_mip::Layout mipWrites{};
+        const auto &reflection = compiled.reflection;
+        for (uint32_t i = 0; i < reflection.binding_count && reflection.bindings; ++i) {
+            const NmAirBinding &b = reflection.bindings[i];
+            if (b.kind != x1e_mip::binding) continue;
+            if (reflection.stage != NM_AIR_STAGE_COMPUTE || b.desc_set != 0 ||
+                b.access != NM_AIR_ACCESS_WRITE ||
+                !mipWrites.append(b.metal_index, b.desc_slot, b.buffer_size)) {
+                nm_air_shader_free(&compiled);
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid compute mip table");
+                return NO;
+            }
+        }
+
+""" + anchor)
+    anchor = "        fn->_usesBufferVaTable = NO;"
+    text = replace_once(text, anchor, anchor + "\n        fn->_mipWrites = mipWrites;")
+    anchor = "            if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {"
+    text = replace_once(text, anchor, """            if (b.kind == x1e_mip::binding) {
+                if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
+                else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
+                continue;
+            }
+""" + anchor)
+
+    # Equal masks can describe different first-use orders.
+    anchor = "        CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));"
+    text = replace_once(text, anchor, anchor + """
+        if (fn->_mipWrites.count) {
+            CC_SHA256_Update(&ctx, fn->_mipWrites.base, (CC_LONG)sizeof(fn->_mipWrites.base));
+        }""")
+    for pipe in ("pso", "targetPipe"):
+        anchor = f"_lastCsBindlessPso->_usesBufferVaTable != {pipe}->_usesBufferVaTable ||"
+        indent = "        " if pipe == "pso" else "            "
+        text = replace_once(text, anchor, anchor + "\n" + indent +
+                            f"!_lastCsBindlessPso->_mipWrites.matches({pipe}->_mipWrites) ||")
+    anchor = "        (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, &descPool, &descPoolOff);"
+    text = replace_once(text, anchor, """        if (_pipeline->_mipWrites.count) {
+            csPoolBytes = std::max(csPoolBytes, (size_t)_pipeline->_mipWrites.end() * NM_A740_BINDLESS_DESC_BYTES);
+        }
+""" + anchor)
+    anchor = "            BOOL texWritable = !_pipeline->_hasBindingReflection"
+    return replace_once(text, anchor, """            const uint32_t baseSlot = _pipeline->_mipWrites.base[t];
+            if (baseSlot) {
+                const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips : (uint32_t)tex->_desc.mipmapLevelCount;
+                if (!mips || (size_t)(baseSlot + x1e_mip::levels) * NM_A740_BINDLESS_DESC_BYTES > csPoolBytes) {
+                    NMV2_LOCK(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"invalid compute mip table bounds");
+                    }
+                    return NO;
+                }
+                for (uint32_t m = 0; m < x1e_mip::levels; ++m) {
+                    if (m >= mips) {
+                        memcpy(slotPtr(baseSlot + m), slotPtr(baseSlot + mips - 1u), NM_A740_BINDLESS_DESC_BYTES);
+                    } else if (![tex _packA740DescriptorForMipLevel:m outDwords:slotPtr(baseSlot + m)]) {
+                        NMV2_LOCK(_cmdBuf) {
+                            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                                [NSString stringWithFormat:@"cannot pack texture %u mip %u", t, m]);
+                        }
+                        return NO;
+                    }
+                }
+            }
+""" + anchor)
 
 
 def prepare(source, output):
@@ -252,6 +459,7 @@ def prepare(source, output):
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
+    text = wait_for_cg_surface_writes(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
@@ -724,6 +932,9 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = sandbox_cache_and_ro_pcm(text)
     text = air_compiler_pool(text)
     text = dynamic_threadgroup_source(text)
+    text = compute_mip_writes(text)
+    # Last, so that nm_x1e_boot_arg_set is defined.
+    text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
 
 def sandbox_cache_and_ro_pcm(text):

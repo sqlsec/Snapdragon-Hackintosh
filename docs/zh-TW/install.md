@@ -20,6 +20,7 @@
    - [6.2 靈動島按需顯示](#dynamic-island)
    - [6.3 壓低選單列](#compact-menubar)
 7. [部署並開機](#7-部署並開機)
+   - [7.1 無損增量更新與回退](#incremental-update)
 8. [進入桌面後的設定](#8-進入桌面後的設定)
 9. [免重裝更新與版本升級](#9-免重裝更新與版本升級)
 10. [還原與疑難排解](#10-還原與疑難排解)
@@ -32,7 +33,7 @@
 
 | 項目 | 需求 |
 | --- | --- |
-| 筆電 | Lenovo Yoga Slim 7x Gen 9（型號 **83ED**，中國大陸名稱 YOGA Air 14s 驍龍版），X1E-78-100。目前只驗證過 32 GB 記憶體版本 |
+| 筆電 | Lenovo Yoga Slim 7x Gen 9（型號 **83ED**，中國大陸名稱 YOGA Air 14s 驍龍版），X1E-78-100（12 核 / 32 GB，預設配置）。同型號 83ED 的 **X1P-64-100（10 核 4+3+3 / 16 GB）** 可用 `X1E_SOC=x1p-64-100-16g` 建置，見第 6 節；其他記憶體 / 核心組合未驗證 |
 | 儲存 | NVMe 上至少 **100 GB** 未配置空間給 macOS（僅夠最小驗證，日常安裝軟體建議 **≥ 200 GB**），Linux 端另需約 **60 GB** 存放建置產物 |
 | Mac | 一台 Apple 晶片 Mac：製作系統碟（第 4.2 步）必須用到，之後還用來編譯 GPU Metal 外掛、音訊 HAL 外掛與影片常駐程式 |
 | 選用 | 一個 USB-C 有線網路卡（方便除錯） |
@@ -207,6 +208,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-ath12k.sh` 複製 UniXNU/Ath12kWifi 的固定提交 `61c3fac`，套用 [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch)（AWDL / AirDrop 引擎與 WCN7850 資料路徑修正），再下載鎖定版本的 Linux、wpa_supplicant 原始碼，產生 `build/ath12k/src`。Wi-Fi 驅動 X1EWifi 與 wpa_supplicant 都由此編譯。
 - `build-kc-x1e.sh` 編譯核心與所有原生 kext，再與 Apple kext 連結成 `build/efi/kc-x1e.macho`，同時產生 `.adt`（裝置樹，含你的序號）與 `.gpuaddon`（Wi-Fi / 藍牙韌體包）。
 - `build-kc-x1e.sh` 會自動把 Apple 開源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 標頭檔克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
+- **X1P-64-100 / 16 GB 機型（選配配置）**：預設 ADT 按 12 核 X1E-78-100（4+4+4）與 32 GiB DRAM 產生。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在建置指令前設定 `X1E_SOC=x1p-64-100-16g`（等價於 `build_x1e_adt.py --soc x1p-64-100-16g`：10 個 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 調頻的利用率分叢集取樣（`x1e-cpufreq`）與記憶體調頻（`x1e-memlat`）的 SCMI 遮罩會在執行時透過 `ml_get_cpu_number()` 探測 CPU 拓撲，探測失敗時回到 12 核預設。對應開機項目還需把 `cpus=12` 改為 `cpus=10`，並把 `x1e-gpu-va-gib=7` 改為 `x1e-gpu-va-gib=4`（16 GB 記憶體）；不設定 `X1E_SOC` 時行為不變。 貢獻者在 26C62 上測試的 10 核版本另含本機顯示、NVRAM 和 ADSP 修正。僅合入機型適配時曾出現 WindowServer 反覆當機。純主線版本在 X1P 上的啟動仍待驗證。[社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 - `X1E_MACOS_BUILD=custom` 跳過只對維護者那份 26C62 信任快取的雜湊校驗。信任快取要和系統碟是同一個 macOS 版本，用 4.2 裡那個 IPSW 生成（只在本機 `build/` 裡用，不要提交或分享）：
 
 ```bash
@@ -226,6 +228,8 @@ profile=26C62
 tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw --out "build/xnu-x1e/$profile/efi/kc-x1e.macho.trustcache"
 X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 ```
+
+如果 WindowServer 每約 5 秒中止一次，當機報告提到 `b3a8` 影格緩衝（選單列空白、沒有桌面），用 `X1E_ADT_GAMUT=sRGB` 重新建置。其他情況不要設定，27.3 預設色域是 Rec2020。這個辦法來自社群（#63），我們的 83ED 不需要。
 
 `26C62-control` 對照組使用步驟 4.1 的輸入。將 `profile` 改為該值，重新產生配套信任快取並建置。各組產物分別位於 `build/xnu-x1e/<profile>/efi/`。部署前依步驟 2 備份，在步驟 7 用 `sudo tools/deploy-esp.sh --kc-profile 26C62` 選擇實驗組。回復時從 Linux 用預設指令部署已備妥的 `legacy` 套件。首次開機後曾意外重啟，詳見[實測紀錄](benchmarks.md)。
 
@@ -305,7 +309,9 @@ pgrep -x MenuBarAgent
 
 ### 6.3 選配：壓低選單列並保留靈動島（26C60、26C62）
 
-**實測**（Yoga Slim 7x，macOS 27.3 26C60/26C62，預設機型 `Mac17,11`，1472×920 HiDPI）：選單列從 45 pt 降到 35 pt。26C62 的 `Eraserhead.svg` 與 26C60 相同（同一固定 SHA-256）；在已套用第 6.2 節 `MenuBarAgent` 補丁的 26C62 機器上重開機實測 `NSScreen.visibleFrame` 頂部內縮 35 pt，WindowServer/MenuBarAgent 啟動初期無 error/fault，靈動島活動卡片目視檢查仍待使用者確認。活動卡片約 57×28 pt，上方留約 4 pt 空隙。本節只替換一個資源檔，不改執行檔，也不必重新產生信任快取。與第 6.2 節一起使用僅做過快速驗證。
+**26C60 實測**（Yoga Slim 7x，macOS 27.3，`Mac17,11`，1472×920 HiDPI）。選單列從 45 pt 降至 35 pt，活動卡片約 57×28 pt，上方留約 4 pt 空隙。此步驟只替換一個資源檔，沿用原信任快取。
+
+**26C62 社群實測**。原始 SVG 的 SHA-256 與 26C60 相同。貢獻者在已安裝 MenuBarAgent 補丁的機器上重新開機後，測得 `NSScreen.visibleFrame` 頂端內縮 35 pt。開機後 5 分鐘內 WindowServer 和 MenuBarAgent 的新增錯誤數為 0。該版本的活動卡片仍待目視確認。 [社群實測 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
 **原理**。WindowServer 從 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的向量圖 `Eraserhead_1986` 讀取螢幕形狀：
 - 只有靈動島時，選單列固定約 92 個實體像素（45 pt）；
@@ -334,10 +340,15 @@ sudo umount "$SYS" && hdiutil detach /dev/diskN
 python3 tools/macos/compact_menubar.py --system /
 ```
 
+腳本成功後再執行下一步。以下指令會依系統組建編號建立備份目錄。如果目錄已存在，指令會停止。此時先核對原備份與 `SHA256SUMS` 中 `original/Assets.car` 的校驗值。
+
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
-sudo mkdir -p /var/root/SystemAppearance-26C62-orig &&
-sudo cp -p "$car" /var/root/SystemAppearance-26C62-orig/ &&
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo mkdir -m 700 "$backup" &&
+sudo cp -p "$car" "$backup/Assets.car" &&
+sudo cmp "$car" "$backup/Assets.car" &&
 sudo mount -uw / &&
 sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
@@ -347,16 +358,19 @@ sudo reboot
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo test -f "$backup/Assets.car" &&
 sudo mount -uw / &&
-sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C62-orig/Assets.car "$car" &&
+sudo install -o root -g wheel -m 644 "$backup/Assets.car" "$car" &&
 sudo reboot
 ```
 
-恢復後的雜湊應與 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升級系統後腳本會拒絕新版本，請勿重複使用舊產物。`--island-scale`、`--depth` 等參數可以微調形狀，但只有預設值經過實測。
+恢復後的雜湊應與 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升級系統後請依新系統卷宗重新產生檔案。`--island-scale`、`--depth` 等參數可以微調形狀，但只有預設值經過實測。
 
 ## 7. 部署並開機
 
-部署指令碼在寫入 ESP 前會檢查各開機項目的參數。依 [DarwinBoot 原始碼](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，參數只能使用 ASCII，含空格最多 1023 位元組。可先執行 `python3 tools/check-bootargs-len.py`。`macos-dp` 僅剩 14 位元組，暫時擴充容量請在 `macos` 項目附加 `x1e-apfs-grow=1`，完成後移除。
+部署指令碼在寫入 ESP 前會檢查各開機項目的參數。依 [DarwinBoot 原始碼](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，參數只能使用 ASCII，含空格最多 1023 位元組。可先執行 `python3 tools/check-bootargs-len.py`。`macos-dp` 還有 22 位元組，暫時擴充容量請在 `macos` 項目附加 `x1e-apfs-grow=1`，完成後移除。
 
 ```bash
 sudo tools/deploy-esp.sh
@@ -376,13 +390,43 @@ sudo tools/deploy-esp.sh
 
 第一次開機會輸出大量詳細日誌，這是正常現象。想再次進入 macOS 時，在 Linux 中重新執行 `sudo efibootmgr --bootnext <編號>`，或在韌體開機選單（開機時按 F12）選擇「UniXNU (macOS)」。
 
+<a id="incremental-update"></a>
+
+### 7.1 無損增量更新與回退
+
+日常更新開機程式、核心集合（`kc-x1e.macho*`）或 macOS 使用者空間元件時，可使用 `tools/update.py`。工具預設為**唯讀預覽**（比對已安裝與候選產物的 SHA-256，不寫入磁碟），加上 `--execute` 才會執行原子替換，且全程不觸碰 APFS `Data` 卷、其他系統分割區或 `BootOrder`。
+
+1. **增量更新 ESP 開機程式與核心**（在 Yoga 的 Linux 上自動偵測 ESP；在 Windows 11 WSL2 掛載 ESP/XBOOTLDR 或外接 USB FAT32 開機碟時傳入 `--esp <掛載點> --no-bootnext`）：
+
+   ```bash
+   sudo python3 tools/update.py esp
+   sudo python3 tools/update.py esp --execute
+   ```
+
+   執行時工具會先離線核驗 PE32+、`MH_FILESET`、ADT / `GpuAddon` 一致性、TrustCache 以及開機參數長度（≤ 1,023 位元組），略過 SHA-256 未變的檔案，寫入前自動將整個 ESP 檔案與主/備 GPT 分割表備份至 `build/update-backup/`，將核心套件（`KC`、ADT、`TrustCache`、`GpuAddon`）與選單作為同一輪事務更新（中斷時保留 `macos-prev` 可啟動，重試時複用已校驗的 `EFI/UniXNU/Payloads.prev/` 完整回退快照），保留 `unixnu.toml` 中使用者自訂的 `[boot]` 設定、未知自訂 `[[entry]]` 項目與機型參數（如 `cpus=10`），並在雙 ESP 環境下依目標分割區 GUID 與載入器路徑精確設定一次性 `BootNext`。若需切換實驗設定可加上 `--kc-profile 26C60`。
+2. **增量更新 macOS 使用者空間元件**（涵蓋已建置的 `NativeAdrenoMetalV2.bundle`、`X1EAudio.driver`、`x1e-vt-encoderd`、`x1e-bluetool`、`x1e-absentd`、`x1e-dp0d`，於 Yoga 本機或透過 SSH 遠端執行）：
+
+   ```bash
+   python3 tools/update.py macos --target user@<Yoga 的 IP>
+   python3 tools/update.py macos --target user@<Yoga 的 IP> --execute
+   ```
+
+3. **一鍵回退**：若新核心異常，開機時在 UniXNU 選單直接選擇 `macOS 27 (previous kernel, rollback)` 即可啟動上一版核心；需要永久回退 ESP 或使用者空間元件時（同樣先預覽、加 `--execute` 生效）：
+
+   ```bash
+   sudo python3 tools/update.py rollback esp --execute
+   python3 tools/update.py rollback macos --target user@<Yoga 的 IP> --execute
+   ```
+
+   從備份目錄回退時（`--from-backup`），只恢復 UniXNU 自己的檔案，並補回 ESP 上缺少的其他開機檔案。備份之後被其他系統更新過的開機檔案保持不變。
+
 ## 8. 進入桌面後的設定
 
 | 項目 | 做法 |
 | --- | --- |
 | **APFS 擴充** | 在開機參數中暫時加入 `x1e-apfs-grow=1`，開機一次，容器就會擴充至整個分割區；**擴充完成後務必從 `unixnu.toml` 移除該參數** |
-| **開機參數長度上限** | 僅限 ASCII，有效長度 **≤ 1,023 位元組**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 已佔 1,009 位元組，僅剩 14 位元組）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等參數前先執行 `python3 tools/check-bootargs-len.py` |
-| **關閉系統自動更新** | 避免 macOS 自動升級破壞已配套的 `26C60` 信任快取與驅動基線：將 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中 `AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`ConfigDataInstall`、`CriticalUpdateInstall` 設為 `0` |
+| **開機參數長度上限** | 僅限 ASCII，有效長度 **≤ 1,023 位元組**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 佔 1,001 位元組，最長開機項目佔 1,012 位元組，餘 11 位元組）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等參數前先執行 `python3 tools/check-bootargs-len.py` |
+| **關閉系統自動更新** | 避免 macOS 自動升級破壞已配套的 `26C62` 信任快取與驅動基線：將 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中 `AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`ConfigDataInstall`、`CriticalUpdateInstall` 設為 `0` |
 | **新碟必查設定（自製碟避坑）** | 若依第 4.2 步自製全新系統碟，核對：① launchd 已停用 `com.apple.watchdogd`（漏設會在開機 ~90 秒觸發 `watchdogd exited` panic）；② `/Library/Preferences/com.apple.windowserver.plist` 與 `.GlobalPreferences.plist` 已設 `CAEnableFramebufferCompression=0`、`CAEnableIOSurfaceCompression=0`、`CAEnableDeepFramebuffer=0`（防黑畫面只見游標）；③ 已安裝並簽署 `x1e-absentd` |
 | **GPU 加速** | 在 Mac（Apple Silicon 或 Intel `x86_64`）上先執行一次 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh`（取得 NativeMetal `f884d7e` 與 Mesa `85fda3b`，套用 `v59` 修補並編譯 Mesa），再執行 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` 產生 `NativeAdrenoMetalV2.bundle`，再執行 `TARGET=user@<Yoga 的 IP> tools/macos/install-native-metal.sh` 安裝 |
 | **外接顯示器 / 觸控螢幕** | 在 Mac 上執行 `clang -O2 -arch arm64 -o x1e-dp0d tools/stage1-kc/native-display/x1e-dp0d.c`，把 `x1e-dp0d` 與 `x1e-display-ready.sh` 複製到 Yoga 的 `/usr/local/libexec/`，把 `org.x1e.dp0.plist`、`org.x1e.display-ready.plist` 複製到 `/Library/LaunchDaemons/`（擁有者 `root:wheel`），再從開機選單選 `macOS 27 (90 Hz, native GPU, USB-C displays)`。3 個 USB-C 埠都能接 DP 顯示器，帶觸控的顯示器一條線即可 |
@@ -391,7 +435,7 @@ sudo tools/deploy-esp.sh
 | **音訊 / 感測器韌體** | 把 `/lib/firmware/qcom/x1e80100/LENOVO/83ED/` 複製到 macOS 的 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/`。目前完整桌面啟動項預設讓核心音訊引擎休眠（`x1e-audio=1`）：請在啟動參數加入 `x1e-adsp-pas=2 x1e-audio=3`，或在系統內依序執行 `sysctl -w debug.x1e_adsp_pas=2`、等待 `debug.x1e_adsp_pas` 為 12（GLINK up）、執行 `sysctl -w debug.x1e_audio_ctrl=50`、等待 `debug.x1e_audio_status` 為 `st=70` 後重新啟動 `coreaudiod` 讓 `X1EAudioHAL` 連接。 |
 | **低電量模式上限（選用）** | 在 Mac 上執行 `tools/macos/build-lowpowerd-macos.sh`，把 `/usr/local/libexec/x1e-lowpowerd` 與 `tools/macos/org.x1e.lowpowerd.plist` 安裝為 `root:wheel` 並載入；它把 `NSProcessInfo.lowPowerModeEnabled` 鏡像到 `debug.x1e_lowpower`。26C62 KC 僅在 TSENS 熱上限以下套用已驗證上限（CPU level 8 = 2515.2 MHz，GPU OPP 2 = 390 MHz）；用 `sysctl debug.x1e_lowpower debug.x1e_cpufreq_clusters` 讀回。未安裝守護程式時可執行 `sudo sysctl -w debug.x1e_lowpower=1` / `=0` 做受控測試（重新開機清除）。 |
 | **音訊 HAL / 影片硬體加速** | 在 Mac 上分別執行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 與 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
-| **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond`、`dasd`、`watchdogd` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
+| **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）；`/usr/libexec/dasd` 維持啟用，讓 DuetActivityScheduler 與 iCloud 照片同步正常運作。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
 | **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
 
 
@@ -399,15 +443,17 @@ sudo tools/deploy-esp.sh
 
 ### USB4、Thunderbolt 與外接螢幕
 
-只接螢幕時，先依上表安裝兩個顯示輔助程式，再選 `macos-dp`。使用 USB4 外接盒或 ThunderboltIP 網路橋接時，先依 6.1 節準備 26C60 核心與信任快取。在 Linux 下將 `/mnt/windows-ro` 換成自己的 Windows **唯讀**掛載點，將 6.1 節的 KC 建置指令換成下方指令。擷取的韌體存放在本機 `build/` 目錄。
+只接螢幕時，先依上表安裝兩個顯示輔助程式，再選 `macos-dp`。使用 USB4 外接盒或 ThunderboltIP 網路橋接時，先依 6.1 節準備 26C62 核心與信任快取。在 Linux 下將 `/mnt/windows-ro` 換成自己的 Windows **唯讀**掛載點，將 6.1 節的 KC 建置指令換成下方指令。擷取的韌體存放在本機 `build/` 目錄。
 
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
-X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
+X1E_KC_PROFILE=26C62 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
 python3 tools/check-bootargs-len.py
 ```
 
-採用預設的 `WIFI_ADDON=1`，讓建置指令碼封裝 USB4 微控制器韌體。指令碼會執行 `verify_26c60.py --usb4-u1`。依第 7 節一併部署配套的 KC、ADT、信任快取與 GPU 附加檔。依上表安裝 ADSP 所需的音訊與感測器韌體以及顯示輔助程式。開機時選擇 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 參數，占用 1023 位元組中的 1020 位元組。
+採用預設的 `WIFI_ADDON=1`，讓建置指令碼封裝 USB4 微控制器韌體。指令碼會執行 `verify_26c60.py --usb4-u1`。依第 7 節一併部署配套的 KC、ADT、信任快取與 GPU 附加檔。依上表安裝 ADSP 所需的音訊與感測器韌體以及顯示輔助程式。開機時選擇 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 參數，占用 1023 位元組中的 1012 位元組。
+
+**4K 級螢幕 120 Hz**　`macos-dp` 和 `macos-usb4` 已包含 `x1e-dpr=2`。螢幕與線材支援 HBR3 四通道，且有 HBR2 無法承載的模式時，外接螢幕會直接以該更新率啟動，60 Hz 仍可在系統設定中選擇。頻寬放不下 24 位元色彩時，改用每通道 6 位元加抖動。螢幕宣告的時序超出顯示引擎的能力時，驅動程式維持解析度和更新率不變，縮短消隱區，這個時序並非螢幕所宣告。啟動失敗會退回 HBR2，直到下次插拔。部分應用程式的動畫會跟隨主要顯示器的更新率，把外接螢幕設為主要顯示器後可達到約 120 幀。畫面不穩定時，可改選 60 Hz，或將參數改為 `x1e-dpr=1`，讓連結維持 HBR2。[實測](benchmarks.md#release-26c60)
 
 **在 macOS 確認連線**　左上為 Port 0，左下為 Port 1，右側為 Port 2。螢幕透過 USB-C 直連。換接硬碟時拔下螢幕線，接上外接盒。換回螢幕前先退出整顆外接硬碟，等所有卷宗消失再拔線。
 
@@ -422,6 +468,8 @@ system_profiler SPDisplaysDataType
 
 在裝有 Python 3 的 Yoga 上執行 `python3 tools/usb4/check_panel.py`，可比對 IORegistry 與系統資訊中的 Thunderbolt 裝置樹，輸出僅含狀態與數量。檢查外接盒時加上 `--require-device`，檢查 ThunderboltIP 直連時加上 `--require-peer`。
 
+**重新插入 ASM246x 後看得到硬碟盒卻找不到磁碟**。在 P0 或 P1，若 USB4 路由器為 `174c:2463`，且初次掃描只找到兩級 `1b21:2463` PCIe 橋接器，驅動程式會每隔 50 毫秒重新檢查一次 `03:00.0`，最多 30 次。只有連線世代和路由仍相符、連續兩次讀到同一個 NVMe 端點，才設定該端點。請用 `diskutil list external` 與 Finder 核對磁碟和掛載狀態。單靠 `spd=40G` 或雷電面板中的硬碟盒無法確認磁碟已就緒。P2 沿用原流程。
+
 若 USB4 啟動失敗，請讓該埠保持空置，將螢幕接至運作正常的連接埠。下次開機可選 `macos-dp` 回到單獨使用 DP 的設定。預設建置為 `X1E_USB4=0`。手動寫入暫存器、強制斷線等硬體實驗需要在 `X1E_USB4=1` 的基礎上另加 `X1E_USB4_LAB=1` 編譯。
 
 ### YogaStatus 選單列（選用）
@@ -434,20 +482,11 @@ system_profiler SPDisplaysDataType
 
 ## 9. 免重裝更新與版本升級
 
-宿主 CLI `python3 tools/x1e-update.py` 實作 YGAP-01/02/03。它只操作目錄樹，逐檔驗證 SHA-256，支援 `--dry-run`，並刻意拒絕對真實區塊裝置替換 System/Preboot。可在 macOS 或 Ubuntu Live 執行；若 macOS 無法寫入 FAT ESP 子目錄，請從 Ubuntu Live 對已掛載 ESP 執行。
+擴充宿主 CLI `python3 tools/x1e-update.py` 實作 YGAP-01/02/03。它只操作目錄樹，逐檔驗證 SHA-256，支援 `--dry-run`，並刻意拒絕對真實區塊裝置替換 System/Preboot。可在 macOS 或 Ubuntu Live 執行；若 macOS 無法寫入 FAT ESP 子目錄，請從 Ubuntu Live 對已掛載 ESP 執行。
 
-**增量 ESP 與使用者態更新（PR #55，統一 CLI）。** PR #55 的無損更新器已併入同一個 CLI 的 `esp`、`macos`、`rollback` 子命令；不另設 `tools/update.py`，也不保留重複實作。所有子命令預設唯讀預覽，只有 `--execute` 才寫入。`esp` 驗證 PE32+、MH_FILESET KC、ADT/GpuAddon 一致性、trustcache 模組與 1,023 位元組 boot-args 上限，跳過 SHA-256 未變檔案，備份被替換檔案，把上一套一致核心輪換到 `Payloads.prev/`，保留 `[boot]` 設定並加入 `macos-prev` 回退項。`macos` 可在本機（`--root`）或透過 SSH（`--target`）更新已建構的使用者態元件，帶時間戳備份與可選 ad-hoc 簽名。`rollback` 還原 ESP 的 `.prev`/備份快照或使用者態備份快照。不會觸碰 APFS Data 或 `BootOrder`。
+**增量 ESP 與使用者態更新（PR #55）。** 增量 ESP/使用者態更新與回退由 `tools/update.py` 實作，見[第 7.1 節](#incremental-update)。事務更新器驗證 PE32+、MH_FILESET KC、ADT/GpuAddon 一致性、trustcache 模組與 1,023 位元組 boot-args 上限，跳過 SHA-256 未變檔案，寫入前備份 ESP/GPT，把上一套一致核心輪換到 `Payloads.prev/`，保留自訂 `[boot]` 設定與項目，並加入 `macos-prev` 回退項。`tools/x1e-update.py` 提供下方擴充工具命令，並將 `esp`、`macos`、`rollback` 委派給 `tools/update.py`，不重複實作。不會觸碰 APFS Data 或 `BootOrder`。
 
-```bash
-sudo python3 tools/x1e-update.py esp                 # 唯讀預覽
-sudo python3 tools/x1e-update.py esp --execute
-python3 tools/x1e-update.py macos --target user@<Yoga IP>
-python3 tools/x1e-update.py macos --target user@<Yoga IP> --execute
-sudo python3 tools/x1e-update.py rollback esp --execute
-python3 tools/x1e-update.py rollback macos --target user@<Yoga IP> --execute
-```
-
-宿主測試：`tests/test_incremental_update.py` 覆蓋 PR #55 的驗證器與可移植佈局；既有 `tests/test_update.py` 覆蓋 15 項本機 manifest/image/upgrade/trust/Preboot 測試。本機 Yoga 的真實 ESP 執行仍為 `PENDING_USER`。
+宿主測試：`python3 tools/test_update.py` 覆蓋事務更新器；`python3 -m unittest discover -s tests -p 'test_update.py' -v` 覆蓋擴充工具包。擴充 ESP/使用者態面板在本機 Yoga 的實際執行仍為 `PENDING_USER`。
 
 **更新前後版本核對：**
 
@@ -528,11 +567,12 @@ python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # 日誌簽章計�
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
 - **Metal AIR-to-IR3 平行著色器編譯調校**：`NativeAdrenoMetalV2` 預設啟用 4 槽平行 AIR-to-IR3 編譯池（`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`）並重疊冷啟動 VS/FS 管線階段編譯。除錯時可設 `NATIVE_METAL_AIR_COMPILER_WORKERS=1` 退回單槽序列編譯，或以 `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` 調整閒置釋放逾時。
 - **「照片」啟動退出或圖庫縮圖空白（[社群實測 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主線已合入 Photos/Color XR 像素與色域修復（PR #10，`b7acd86`），選用 `X1E_PHOTOS_XR=1` 建置現已同時修復 Color LCD 下「所有照片 / 月 / 年」圖庫縮圖空白與 NEON 554 寫回（詳見 [Photos XR 說明](../../tools/stage4-native-metal/photos/README.zh-TW.md)；預設仍為 `X1E_PHOTOS_XR=0`）。若仍在使用舊版或紀錄出現 `unsupported extended range format`，可將內建螢幕色彩描述檔從 Color LCD 暫時切為 sRGB IEC61966-2.1，再開啟「照片」，遇到回復提示選擇不重新開啟視窗。
-- **16 GiB 記憶體版 83ED 配置（[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社群實測顯示 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同為 `0x880000000`，僅實體 DRAM 區間為 `0x800000000 .. 0xC00000000`（32 GiB 為 `0x800000000 .. 0x1000000000`）；用 `build_x1e_adt.py --board-profile 83ed-16` 選擇單一來源 `boards/yoga-83ed.toml` 中的設定（`tools/test_board_profile.py` 驗證兩種配置），實際開機前仍需實機確認。
-- **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。目前 ADT 固定為 83ED 的 12 核三叢集和 32 GiB DRAM 配置，X1P-42-100 與 16 GiB 機型適配歡迎於 #7 彙整。
+- **16 GiB / X1P-64-100 的 83ED（社群實測）**。Yoga Slim 7 14Q8X9（83ED，X1P-64-100，10 核 4+3+3，16 GB）使用 `X1E_SOC=x1p-64-100-16g` 建置 ADT（`dram-base=0x880000000`、`dram-size=0x380000000`、10 個 MPIDR、7P+3E），開機項目設 `cpus=10` 與 `x1e-gpu-va-gib=4`；補丁 0035 在 12–16 GiB 區間將 `hw.memsize` / `mem_actual` 歸整為 16 GiB。僅 16 GiB 記憶體的 Slim 7x 實體 DRAM 區間見[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)（`0x800000000 .. 0xC00000000`，32 GiB 為 `0x800000000 .. 0x1000000000`）。
+- **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。ADT 預設仍為 83ED 的 12 核 X1E-78-100 與 32 GiB 配置，可用 `build_x1e_adt.py --soc` 選擇內建設定，或用 `--mpidrs`、`--dram-base`、`--dram-size`、`--ecore-count` 覆寫；X1P-42-100 等其他機型適配歡迎於 #7 彙整。
 
 - **冷開機後時鐘停在 `2026-12-02` 無法同步（實測）**。`ArmDTPlatform` 在無硬體 RTC 讀回時以 `2026-12-02` 作為開機底值，連網後由 `timed` 透過 NTP 校回。若本機代理工具開啟了 **TUN + Fake-IP** 模式，需對 UDP 123 設定直連（`DST-PORT,123,DIRECT`）並在 `fake-ip-filter` 中排除 `time.apple.com`、`time.asia.apple.com`、`time.euro.apple.com` 與 `time*.g.aaplimg.com`，否則 `timed` 會因 Fake-IP 逾時無法校時。
 - **「系統設定 → 使用者與群組」變更登入密碼報 `5103`（實測）**。由於缺少 Apple SEP，`SecureToken` 無法使用，屬於目前架構限制而非裝機損壞。
+- **Apple 帳號登入卡住並逾時（`akd` 回傳 `-7029`）或 iCloud 照片不同步（[社群實測 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驅動必須回報 en0 鏈路品質；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 檢查（應回傳 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步還需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放進 `k27-deny-exec`（預設 `config/unixnu.toml` 已不包含它）。
 - **已知預期現象（勿誤判為故障）**。冷開機 Wi-Fi 自動連線約需 90–100 秒；開機偶發一次 `locationd` 報告（系統自動重啟）與日誌中的 `MTLAssetUpgraderD` / `akd BAA failed` 皆屬已知背景雜訊，不影響日常使用。
 - **macOS 卡住或黑畫面**：長按電源鍵關機，再開機就會依原本的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次開機的核心日誌**：macOS 的驅動程式會把日誌寫到 iSC 分割區尾端的 512 KiB 環狀緩衝區。回到 Linux 後執行：

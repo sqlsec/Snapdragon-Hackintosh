@@ -17,21 +17,18 @@ struct RateSample {
     bool valid = false;
     bool negative = false;
     int32_t milliamps = 0;
-    uint32_t magnitude = 0;
 };
 
-// Battmgr status.rate is a signed 32-bit magnitude; 0xFFFFFFFF and INT32_MIN are
+// Battmgr status.rate is a signed 32-bit value; 0xFFFFFFFF and INT32_MIN are
 // invalid sentinels, never currents. powerUnit 0 = mWh/mW (convert mW->mA via
-// pack voltage), non-zero = mAh/mA. Sign is negative when discharging OR the
+// pack voltage), 1 = mAh/mA. Sign is negative when discharging OR the
 // signed rate is negative, so negative discharge samples cannot flip positive.
 static inline RateSample decodeRate(uint32_t rawRate, uint32_t powerUnit,
                                      uint32_t voltageMv, bool discharging)
 {
     RateSample out;
-    if (rawRate == 0xFFFFFFFFu) return out;
+    if (rawRate == 0xFFFFFFFFu || rawRate == 0x80000000u || powerUnit > 1u) return out;
     const int32_t signedRate = static_cast<int32_t>(rawRate);
-    const int32_t int32Min = (-2147483647 - 1);
-    if (signedRate == int32Min) return out;
 
     if (signedRate == 0) {
         out.valid = true;
@@ -43,13 +40,11 @@ static inline RateSample decodeRate(uint32_t rawRate, uint32_t powerUnit,
         : static_cast<uint64_t>(signedRate);
     uint64_t milliamps = magnitude;
     if (powerUnit == 0u) {
-        if (voltageMv < kMinValidVoltageMv) return out;
+        if (voltageMv < kMinValidVoltageMv || voltageMv == 0xFFFFFFFFu) return out;
         milliamps = (magnitude * 1000ULL) / voltageMv;
     }
-    if (milliamps > 0x7FFFFFFFULL) milliamps = 0x7FFFFFFFULL;
 
     out.valid = true;
-    out.magnitude = static_cast<uint32_t>(milliamps);
     out.negative = (milliamps != 0ULL) && (discharging || signedRate < 0);
     out.milliamps = out.negative
         ? -static_cast<int32_t>(milliamps)
@@ -85,147 +80,126 @@ static inline void estimatorObserve(Estimator &e, int32_t amperageMa)
         e.samples = 1;
         return;
     }
-    const int32_t delta = amperageMa - e.avgMa;
-    e.avgMa += delta / static_cast<int32_t>(kEmaWindow);
-    if (e.avgMa == 0) e.avgMa = amperageMa;
+    const int64_t delta = static_cast<int64_t>(amperageMa) - e.avgMa;
+    e.avgMa += static_cast<int32_t>(delta / kEmaWindow);
     if (e.samples != 0xFFFFFFFFu) ++e.samples;
 }
+
+// BAT_STATUS and the two time replies arrive independently. A late reply for
+// one direction must not extend the lifetime of the other.
+struct TimeReply {
+    uint32_t seconds = kUnknownTime;
+    uint64_t deadline = 0;
+
+    void update(uint32_t value, uint64_t expires) {
+        seconds = value == 0u ? kUnknownTime : value;
+        deadline = seconds == kUnknownTime ? 0u : expires;
+    }
+
+    bool expire(uint64_t now) {
+        if (!deadline || now < deadline) return false;
+        *this = {};
+        return true;
+    }
+};
+
+struct TimeState {
+    Estimator current;
+    TimeReply empty;
+    TimeReply full;
+    uint64_t statusDeadline = 0;
+
+    void observe(int32_t ma, uint64_t now, uint64_t expires, bool changedSource) {
+        if (changedSource) *this = {};
+        expire(now);
+        estimatorObserve(current, ma);
+        statusDeadline = expires;
+    }
+
+    bool expire(uint64_t now) {
+        if (statusDeadline && now >= statusDeadline) {
+            *this = {};
+            return true;
+        }
+        const bool expiredEmpty = empty.expire(now);
+        const bool expiredFull = full.expire(now);
+        return expiredEmpty || expiredFull;
+    }
+};
 
 struct Inputs {
     bool external = false;
     bool charging = false;
-    bool full = false;             // external && !charging && !discharging && pct>=98
-    bool discharging = false;
-    bool rawTteValid = false;
-    bool rawTtfValid = false;
-    uint32_t rawTteSec = 0;        // 0 and kUnknownTime are invalid
-    uint32_t rawTtfSec = 0;
+    bool full = false;
     uint32_t curCap = 0;
     uint32_t fullCap = 0;
-    uint32_t powerUnit = 1;        // 0 = mWh, non-zero = mAh
+    uint32_t powerUnit = 1; // 0 = mWh, 1 = mAh
     uint32_t voltageMv = 0;
-    bool estimatorStale = false;   // no fresh BAT_STATUS within bound
 };
 
 struct Estimate {
-    uint32_t tteSec = 0;
-    uint32_t ttfSec = 0;
-    bool tteValid = false;
-    bool ttfValid = false;
-    bool tteFallback = false;
-    bool ttfFallback = false;
-    uint32_t tteMinutes = kUnknownMinutes;
-    uint32_t ttfMinutes = kUnknownMinutes;
+    uint32_t tteSec = kUnknownTime;
+    uint32_t ttfSec = kUnknownTime;
 };
 
-static inline uint32_t secondsToMinutes(uint32_t seconds, bool valid)
+static inline uint32_t secondsToMinutes(uint32_t seconds)
 {
-    if (!valid || seconds == kUnknownTime) return kUnknownMinutes;
+    if (seconds == kUnknownTime) return kUnknownMinutes;
     uint64_t minutes = (static_cast<uint64_t>(seconds) + 59ULL) / 60ULL;
     if (minutes > kMaxMinutes) minutes = kMaxMinutes;
     return static_cast<uint32_t>(minutes);
 }
 
-// Convert a capacity delta to seconds at a signed current. Rejects zero current,
-// unknown pack voltage for mWh data and overflow; clamps to kMaxSeconds so a
-// valid estimate never collides with the 65535-minute "unknown" sentinel.
-static inline bool secondsForCapacity(uint32_t capacity, int32_t amperageMa,
-                                       uint32_t powerUnit, uint32_t voltageMv,
-                                       uint32_t &outSeconds)
+// Clamp to kMaxSeconds so a valid estimate never collides with 65535 minutes.
+static inline uint32_t secondsForCapacity(uint32_t capacity, int32_t amperageMa,
+                                          uint32_t powerUnit, uint32_t voltageMv)
 {
-    if (capacity == 0u || amperageMa == 0) return false;
+    if (!capacity || capacity == 0xFFFFFFFFu || amperageMa == 0 || powerUnit > 1u)
+        return kUnknownTime;
     const uint64_t magnitude = amperageMa < 0
         ? static_cast<uint64_t>(-static_cast<int64_t>(amperageMa))
         : static_cast<uint64_t>(amperageMa);
-    if (magnitude == 0u) return false;
 
     uint64_t seconds = 0u;
     if (powerUnit == 0u) {
-        if (voltageMv < kMinValidVoltageMv) return false;
+        if (voltageMv < kMinValidVoltageMv || voltageMv == 0xFFFFFFFFu) return kUnknownTime;
         const uint64_t divisor = magnitude * static_cast<uint64_t>(voltageMv);
-        if (divisor == 0u) return false;
         seconds = (static_cast<uint64_t>(capacity) * 3600000ULL) / divisor;
     } else {
         seconds = (static_cast<uint64_t>(capacity) * 3600ULL) / magnitude;
     }
     if (seconds == 0u) seconds = 1u;
     if (seconds > kMaxSeconds) seconds = kMaxSeconds;
-    outSeconds = static_cast<uint32_t>(seconds);
-    return true;
+    return static_cast<uint32_t>(seconds);
 }
 
-// Resolve effective time-to-empty/full. Raw battmgr replies win when valid and
-// non-zero; otherwise bounded EMA estimates fill the gap. Full-on-AC yields a
-// real 0-minute time-to-full instead of leaving the 65535 sentinel.
-static inline Estimate computeEstimate(const Inputs &in, const Estimator &est)
+// Prefer a live firmware time. Keep 0 for a known endpoint (full on AC,
+// empty on battery). A charge limit can pause charging below full capacity.
+static inline Estimate computeEstimate(const Inputs &in, const TimeState &state)
 {
     Estimate out;
-
-    if (in.rawTteValid && in.rawTteSec != 0u && in.rawTteSec != kUnknownTime) {
-        out.tteSec = in.rawTteSec;
-        out.tteValid = true;
-        out.tteMinutes = secondsToMinutes(out.tteSec, true);
-    }
-    if (in.rawTtfValid && in.rawTtfSec != 0u && in.rawTtfSec != kUnknownTime) {
-        out.ttfSec = in.rawTtfSec;
-        out.ttfValid = true;
-        out.ttfMinutes = secondsToMinutes(out.ttfSec, true);
-    }
-
-    if (in.external && !in.charging && in.full) {
+    if (!state.statusDeadline) return out;
+    if (in.external && in.full) {
         out.ttfSec = 0u;
-        out.ttfValid = true;
-        out.ttfMinutes = 0u;
-        out.ttfFallback = true;
+        return out;
     }
-
-    if (!out.tteValid && !in.external && !in.charging) {
+    const int32_t ma = state.current.avgMa;
+    if (!in.external && !in.charging) {
+        out.tteSec = state.empty.seconds;
         if (in.curCap == 0u) {
             out.tteSec = 0u;
-            out.tteValid = true;
-            out.tteMinutes = 0u;
-            out.tteFallback = true;
-        } else if (!in.estimatorStale && est.valid && est.avgMa < 0) {
-            uint32_t seconds = 0u;
-            if (secondsForCapacity(in.curCap, est.avgMa, in.powerUnit,
-                                   in.voltageMv, seconds)) {
-                out.tteSec = seconds;
-                out.tteValid = true;
-                out.tteFallback = true;
-                out.tteMinutes = secondsToMinutes(seconds, true);
-            }
+        } else if (out.tteSec == kUnknownTime && ma < 0) {
+            out.tteSec = secondsForCapacity(in.curCap, ma, in.powerUnit, in.voltageMv);
+        }
+    } else if (in.external && in.charging) {
+        out.ttfSec = state.full.seconds;
+        if (out.ttfSec == kUnknownTime && ma > 0 && in.fullCap != 0u &&
+            in.fullCap != 0xFFFFFFFFu && in.curCap != 0xFFFFFFFFu) {
+            out.ttfSec = in.fullCap <= in.curCap ? 0u :
+                secondsForCapacity(in.fullCap - in.curCap, ma, in.powerUnit, in.voltageMv);
         }
     }
-
-    if (!out.ttfValid && in.charging && in.external &&
-        !in.estimatorStale && est.valid && est.avgMa > 0) {
-        if (in.fullCap > in.curCap) {
-            uint32_t seconds = 0u;
-            if (secondsForCapacity(in.fullCap - in.curCap, est.avgMa, in.powerUnit,
-                                   in.voltageMv, seconds)) {
-                out.ttfSec = seconds;
-                out.ttfValid = true;
-                out.ttfFallback = true;
-                out.ttfMinutes = secondsToMinutes(seconds, true);
-            }
-        } else if (in.fullCap != 0u && in.curCap >= in.fullCap) {
-            out.ttfSec = 0u;
-            out.ttfValid = true;
-            out.ttfMinutes = 0u;
-            out.ttfFallback = true;
-        }
-    }
-
     return out;
-}
-
-static inline uint32_t selectTimeRemainingMinutes(bool charging, bool full,
-                                                   bool external,
-                                                   const Estimate &e)
-{
-    const bool wantFull = charging || (external && full);
-    if (wantFull) return e.ttfValid ? e.ttfMinutes : kUnknownMinutes;
-    return e.tteValid ? e.tteMinutes : kUnknownMinutes;
 }
 
 } // namespace x1e_batt_policy

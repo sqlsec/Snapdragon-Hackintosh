@@ -32,6 +32,9 @@
 #include "DroidVMVirtioGpu.h"
 #include "X1EDpuTiming.h"
 #include "X1EEdpAux.h"
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+#include "X1ETypecPanSnapshot.h"
+#endif
 #include "X1ETypecDp.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
@@ -43,6 +46,7 @@
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
 #include "X1ELowPower.h"
+#include "X1ECpuTopology.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
@@ -65,6 +69,7 @@ extern "C" void x1e_boot_wdog_disarm(void);
 extern "C" bool x1e_sleep_enabled(void);
 extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
+extern "C" int ml_get_cpu_number(uint32_t phys_id);
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include "X1EDisplayPacing.h"
 #include "X1EDpuSlotMap.h"
@@ -147,6 +152,9 @@ static int gX1EExternalIrq = 0;
 static int gX1EExternalRates = 0;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+static x1e_typec::PanPublisher gTypecSnapshots{};
+#endif
 static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
 #if X1E_USB4_HANDOFF
 static x1e_usb4::ReservedPan gUsb4Pan{};
@@ -365,7 +373,8 @@ bool AppleParavirtGPU::start(IOService *provider)
     gX1EExternalIrq = gX1ESecondPort && irqs == 2u;
     uint32_t rates = 0;
     PE_parse_boot_argn("x1e-dpr", &rates, sizeof(rates));
-    gX1EExternalRates = gX1ESecondPort && rates == 1u;
+    gX1EExternalRates = gX1ESecondPort && rates >= 1u && rates <= 2u;
+    x1e_typec_dp::gDpFastMode = gX1ESecondPort && rates == 2u ? 1 : 0;   // HBR3 where the sink has a mode HBR2 cannot carry
     gX1EExtend = gX1ESecondPort ? 1 : 0;
     setProperty("DisplayPortCount", gX1ESecondPort ? 2ULL : 1ULL, 32);
     registerService();
@@ -424,6 +433,7 @@ private:
     x1e_typec_dp::ExternalIdentity fExternalId{};   // from the sink's EDID; empty mfg = the original CYS panel
     void setExternalPanel(const x1e_typec_dp::Dp0State &link);
     x1e_typec_dp::ExternalTimings fExternalTimings{};
+    bool fExternalFast;
     IOReturn switchExternalRate(uint32_t hz);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
     bool createExternalHead(IOService *provider);
@@ -2051,6 +2061,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_io_boost, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eIoBoostSysctl, "I",
             "X1E gov=3 storage I/O floor level for active clusters within 30ms of I/O (0=off, 1..12)");
 
+static x1e_cputopo::Topology x1eDetectedTopology()
+{
+    x1e_cputopo::Topology detected;
+    if (x1e_cputopo::detect(ml_get_cpu_number, detected))
+        return detected;
+    return x1e_cputopo::defaultTopology();
+}
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2109,29 +2127,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     const bool animBoost = (gX1ECpuAnimStreak >= 3u);
 
     if (gov == 3) {
-        uint32_t maxU[3] = { 0u, 0u, 0u };
-        uint32_t sumU[3] = { 0u, 0u, 0u };
-        bool okSample = true;
-        for (uint32_t c = 0; c < 12u; ++c) {
-            uint64_t b = 0, idl = 0;
-            if (x1e_get_cpu_busy_idle(c, &b, &idl) != 0) {
-                okSample = false;
-                break;
-            }
-            if (gX1EPerCpuInit) {
-                uint64_t db = (b >= gX1EPrevCpuBusy[c]) ? (b - gX1EPrevCpuBusy[c]) : 0ULL;
-                uint64_t di = (idl >= gX1EPrevCpuIdle[c]) ? (idl - gX1EPrevCpuIdle[c]) : 0ULL;
-                uint64_t tot = db + di;
-                uint32_t u = (tot > 0ULL) ? static_cast<uint32_t>((db * 100ULL) / tot) : 0u;
-                if (u > 100u) u = 100u;
-                uint32_t d = c >> 2;
-                if (u > maxU[d]) maxU[d] = u;
-                sumU[d] += u;
-            }
-            gX1EPrevCpuBusy[c] = b;
-            gX1EPrevCpuIdle[c] = idl;
-        }
-        if (okSample && gX1EPerCpuInit) {
+        const x1e_cputopo::Topology topo = x1eDetectedTopology();
+        x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
+            topo.map, x1e_get_cpu_busy_idle, gX1EPrevCpuBusy, gX1EPrevCpuIdle, gX1EPerCpuInit);
+        const uint32_t *maxU = sample.maxU;
+        const uint32_t *sumU = sample.sumU;
+        if (sample.ok && gX1EPerCpuInit) {
             uint32_t rIdx = gX1EUtilRingIdx;
             gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
             if (gX1EUtilRingCount < kX1EUtilWinTicks)
@@ -2139,7 +2140,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             uint32_t peakMaxU = 0u;
             for (uint32_t d = 0; d < 3u; ++d) {
                 if (maxU[d] > peakMaxU) peakMaxU = maxU[d];
-                gX1EUtilRing[d][rIdx] = sumU[d] / 4u;
+                gX1EUtilRing[d][rIdx] = sample.avgU[d];
                 uint32_t acc = 0u;
                 for (uint32_t k = 0; k < gX1EUtilRingCount; ++k)
                     acc += gX1EUtilRing[d][k];
@@ -2199,7 +2200,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (anyChange && gX1ECpuFreqReady) {
                 (void)x1eCpuFreqSetClusterLevels(nextL, false);
             }
-        } else if (okSample) {
+        } else if (sample.ok) {
             gX1EPerCpuInit = true;
         }
     } else {
@@ -2378,7 +2379,8 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
                                            gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
     } else if (val == 1) {
         int mrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
+                                         x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
         if (mrc == 0) {
             gX1EMemlatDdrMinKhz = 200000u;
             (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
@@ -2781,17 +2783,12 @@ void x1eAudioGlinkPoll()
 static bool gX1EPmicUp = false;
 static uint32_t gX1EBattPollTicks = 0u;
 static x1e_batt::BattSnapshot gX1EBattSnap = {
-    .timeToEmptySec = x1e_batt::kUnknownTime,
-    .timeToFullSec = x1e_batt::kUnknownTime,
-    .rawTimeToEmptySec = x1e_batt::kUnknownTime,
-    .rawTimeToFullSec = x1e_batt::kUnknownTime,
     .desiredStop = 100u,
     .desiredResume = 95u,
     .appliedStop = 100u,
     .appliedResume = 95u,
 };
-static x1e_batt_policy::Estimator gX1EBattEstimator;
-static uint64_t gX1EBattLastStatusTime = 0;
+static x1e_batt_policy::TimeState gX1EBattTime;
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
 static int32_t gX1ETypecPanEnable = 0;
 static bool gX1EUcsiDeferred = false;
@@ -2828,34 +2825,30 @@ static void x1eBattScheduleSeconds(uint64_t &deadline, uint32_t seconds)
     clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 }
 
-static void x1eBattRefreshTimesLocked()
+static void x1eBattObserveRateLocked(bool changedSource, uint64_t deadline)
 {
-    x1e_batt_policy::Inputs in;
-    in.external = gX1EBattSnap.external;
-    in.charging = gX1EBattSnap.charging;
-    in.full = gX1EBattSnap.full;
-    in.discharging = (gX1EBattSnap.batState & 1u) != 0;
-    in.rawTteValid = gX1EBattSnap.rawTimeToEmptyValid;
-    in.rawTteSec = gX1EBattSnap.rawTimeToEmptySec;
-    in.rawTtfValid = gX1EBattSnap.rawTimeToFullValid;
-    in.rawTtfSec = gX1EBattSnap.rawTimeToFullSec;
-    in.curCap = gX1EBattSnap.curCap;
-    in.fullCap = gX1EBattSnap.fullCap;
-    in.powerUnit = gX1EBattSnap.powerUnit;
-    in.voltageMv = gX1EBattSnap.voltageMv;
-    const uint64_t now = mach_absolute_time();
-    if (gX1EBattLastStatusTime == 0 || now < gX1EBattLastStatusTime) {
-        in.estimatorStale = true;
-    } else {
-        uint64_t ageNs = 0;
-        absolutetime_to_nanoseconds(now - gX1EBattLastStatusTime, &ageNs);
-        in.estimatorStale = ageNs > 30ULL * 1000000000ULL;
-    }
-    const x1e_batt_policy::Estimate est = x1e_batt_policy::computeEstimate(in, gX1EBattEstimator);
-    gX1EBattSnap.timeToEmptySec = est.tteValid ? est.tteSec : x1e_batt::kUnknownTime;
-    gX1EBattSnap.timeToEmptyValid = est.tteValid;
-    gX1EBattSnap.timeToFullSec = est.ttfValid ? est.ttfSec : x1e_batt::kUnknownTime;
-    gX1EBattSnap.timeToFullValid = est.ttfValid;
+    auto &snap = gX1EBattSnap;
+    const auto rate = x1e_batt_policy::decodeRate(snap.rate, snap.powerUnit, snap.voltageMv,
+                                                  (snap.batState & 1u) != 0u);
+    snap.amperageMa = rate.valid ? rate.milliamps : 0;
+    gX1EBattTime.observe(snap.amperageMa, mach_absolute_time(), deadline, changedSource);
+}
+
+static void x1eBattPublishServicesLocked();
+
+static void x1eBattInvalidateSamplesLocked()
+{
+    gX1EBattSnap.amperageMa = 0;
+    gX1EBattSnap.times = {};
+    gX1EBattTime = {};
+    // Withdraw live readings from existing services before the validity checks
+    // block publication. A closed PMIC channel may never send another packet.
+    if (gX1ESmartBattery) x1eBattPublishServicesLocked();
+    gX1EBattSnap.infoValid = false;
+    gX1EBattSnap.statusValid = false;
+    gX1EBattNeedInfo = true;
+    gX1EBattNeedStatus = true;
+    gX1EBattNeedTime = true;
 }
 
 static void x1eBattInvalidateTelemetryLocked()
@@ -2866,25 +2859,11 @@ static void x1eBattInvalidateTelemetryLocked()
         gX1EBattSnap.appliedStop = 100u;
         gX1EBattSnap.appliedResume = 95u;
     }
-    gX1EBattSnap.infoValid = false;
-    gX1EBattSnap.statusValid = false;
-    gX1EBattSnap.timeToEmptyValid = false;
-    gX1EBattSnap.timeToFullValid = false;
-    gX1EBattSnap.timeToEmptySec = x1e_batt::kUnknownTime;
-    gX1EBattSnap.timeToFullSec = x1e_batt::kUnknownTime;
-    gX1EBattSnap.rawTimeToEmptySec = x1e_batt::kUnknownTime;
-    gX1EBattSnap.rawTimeToFullSec = x1e_batt::kUnknownTime;
-    gX1EBattSnap.rawTimeToEmptyValid = false;
-    gX1EBattSnap.rawTimeToFullValid = false;
-    x1e_batt_policy::estimatorReset(gX1EBattEstimator);
-    gX1EBattLastStatusTime = 0;
+    x1eBattInvalidateSamplesLocked();
     gX1EBattSnap.appliedStop = 100u;
     gX1EBattSnap.appliedResume = 95u;
     gX1EBattSnap.limitHeld = false;
     gX1EBattNotifSent = false;
-    gX1EBattNeedInfo = true;
-    gX1EBattNeedStatus = true;
-    gX1EBattNeedTime = true;
     gX1EBattNeedLimit = true;
     gX1EBattNextInfo = 0;
     gX1EBattNextStatus = 0;
@@ -2997,6 +2976,9 @@ static void x1ePmicStateCb(void *, QcomGlinkChannel *, int up)
 #if X1E_USB4_HANDOFF
     gUsb4Pan.invalidate();
 #endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+    gTypecSnapshots.invalidateAll();
+#endif
     gX1EPmicUp = (up != 0);
     x1eBattInvalidateTelemetryLocked();
     if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
@@ -3015,6 +2997,9 @@ static void x1eBattPublishServicesLocked()
 {
     if (!gX1EBattSnap.infoValid || !gX1EBattSnap.statusValid || !gX1EDisplay)
         return;
+    auto &s = gX1EBattSnap;
+    s.times = x1e_batt_policy::computeEstimate(
+        {s.external, s.charging, s.full, s.curCap, s.fullCap, s.powerUnit, s.voltageMv}, gX1EBattTime);
     if (!gX1ESmartBattery) {
         gX1ESmartBattery = OSTypeAlloc(AppleSmartBattery);
         if (gX1ESmartBattery) {
@@ -3071,6 +3056,14 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     if (hdr.owner == x1e_batt::kOwnerAltmode) {
         if (auto *tp = x1eTypecState()) {
             tp->rxTotal++;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+            // Polling may receive a late response before the timeout check.
+            const bool panExpired = tp->panReplyDeadline && mach_absolute_time() >= tp->panReplyDeadline;
+            if (panExpired || (hdr.opcode & 0xffu) == 0x13u ||
+                ((hdr.opcode & 0xffu) == x1e_batt::kOpPanNotif &&
+                 (len != sizeof(x1e_batt::PanNotifMsg) || data[12] >= 3u)))
+                gTypecSnapshots.invalidateAll();
+#endif
             if (hdr.opcode == x1e_batt::kOpPanCmd) {
 #if X1E_USB4_HANDOFF
                 // GLINK 收包先于轮询超时处理，迟到的回复不能让旧快照重新有效。
@@ -3142,6 +3135,14 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                               pm.ext[0], pm.ext[1], (unsigned long long)gUsb4Pan.generation, gUsb4Pan.samples);
 #endif
 #endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+                    const bool snapshotOK = !panExpired && !restarting && gX1EPmicUp &&
+                        !__atomic_load_n(&gX1ECpuGovSleeping,__ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gX1ETypecPanEnable,__ATOMIC_ACQUIRE) != 0 &&
+                        pm.type == 2u && !pm.reserved && !(hdr.opcode & 0xff00u) &&
+                        pm.svid == svid && !pm.ext[0] && !pm.ext[1];
+                    gTypecSnapshots.notify(port,pm.orientation,pm.mux,svid,pm.flags,snapshotOK);
+#endif
                     gX1EDpConnectors.update(port, packed, restarting);
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
@@ -3182,12 +3183,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         notification &= 0xFFu;
         gX1EBattSnap.notificationCount++;
         if (notification == x1e_batt::kNotifBatInfo) {
-            gX1EBattSnap.infoValid = false;
-            gX1EBattNeedInfo = true;
-        }
-        if (notification == x1e_batt::kNotifBatStatus ||
-            notification == x1e_batt::kNotifBatInfo ||
-            notification == x1e_batt::kNotifChargeState) {
+            x1eBattInvalidateSamplesLocked();
+        } else if (notification == x1e_batt::kNotifBatStatus ||
+                   notification == x1e_batt::kNotifChargeState) {
             gX1EBattNeedStatus = true;
             gX1EBattNeedTime = true;
         }
@@ -3195,9 +3193,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                (plen == sizeof(x1e_batt::BattInfoPayload) || plen == sizeof(x1e_batt::BattInfoPayload) + 4u)) {
         x1e_batt::BattInfoPayload info;
         memcpy(&info, payload, sizeof(info));
+        const bool unitChanged = !gX1EBattSnap.infoValid || gX1EBattSnap.powerUnit != info.power_unit;
         gX1EBattSnap.infoValid = true;
         gX1EBattSnap.infoRxCount++;
         gX1EBattSnap.powerUnit = info.power_unit;
+        // BAT_STATUS can precede BAT_INFO. Decode it again once the unit is known.
+        if (unitChanged && gX1EBattTime.statusDeadline)
+            x1eBattObserveRateLocked(true, gX1EBattTime.statusDeadline);
         gX1EBattSnap.designCap = info.design_capacity;
         gX1EBattSnap.fullCap = info.last_full_capacity;
         gX1EBattSnap.designMv = info.design_voltage;
@@ -3253,34 +3255,26 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
             if (pct > 100) pct = 100;
             if (pct < 0) pct = 0;
         }
-        x1e_batt_policy::RateSample rate = x1e_batt_policy::decodeRate(
-            st.rate, gX1EBattSnap.powerUnit, st.battery_voltage, disch);
-        const int ma = rate.valid ? rate.milliamps : 0;
-        if (rate.valid) x1e_batt_policy::estimatorObserve(gX1EBattEstimator, ma);
-        else x1e_batt_policy::estimatorReset(gX1EBattEstimator);
+        const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg;
         gX1EBattSnap.percent = pct;
         gX1EBattSnap.external = ext;
         gX1EBattSnap.charging = chg;
         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
-        gX1EBattSnap.amperageMa = ma;
+        uint64_t deadline = 0;
+        x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
+        x1eBattObserveRateLocked(changedSource, deadline);
         gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
-        gX1EBattLastStatusTime = mach_absolute_time();
-        x1eBattRefreshTimesLocked();
         gX1EBattNeedStatus = false;
         x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
         publish = true;
     } else if ((hdr.opcode == x1e_batt::kOpDischargeTime || hdr.opcode == x1e_batt::kOpChargeTime) &&
                plen == sizeof(uint32_t)) {
-        uint32_t seconds = x1e_batt::kUnknownTime;
+        uint32_t seconds = x1e_batt_policy::kUnknownTime;
         memcpy(&seconds, payload, sizeof(seconds));
-        if (hdr.opcode == x1e_batt::kOpDischargeTime) {
-            gX1EBattSnap.rawTimeToEmptySec = seconds;
-            gX1EBattSnap.rawTimeToEmptyValid = seconds != x1e_batt::kUnknownTime && seconds != 0u;
-        } else {
-            gX1EBattSnap.rawTimeToFullSec = seconds;
-            gX1EBattSnap.rawTimeToFullValid = seconds != x1e_batt::kUnknownTime && seconds != 0u;
-        }
-        x1eBattRefreshTimesLocked();
+        auto &reply = hdr.opcode == x1e_batt::kOpDischargeTime ? gX1EBattTime.empty : gX1EBattTime.full;
+        uint64_t deadline = 0;
+        x1eBattScheduleSeconds(deadline, 60u); // two missed 30-second time polls
+        reply.update(seconds, deadline);
         gX1EBattSnap.timeRxCount++;
         publish = true;
     } else if (hdr.opcode == x1e_batt::kOpChargeLimit && plen >= sizeof(uint32_t)) {
@@ -3308,11 +3302,9 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount,
         gX1EBattSnap.stableSerial[0] ? gX1EBattSnap.stableSerial : "-",
-        gX1EBattSnap.timeToEmptyValid ? gX1EBattSnap.timeToEmptySec : x1e_batt::kUnknownTime,
-        gX1EBattSnap.timeToFullValid ? gX1EBattSnap.timeToFullSec : x1e_batt::kUnknownTime,
-        gX1EBattSnap.rawTimeToEmptyValid ? gX1EBattSnap.rawTimeToEmptySec : x1e_batt::kUnknownTime,
-        gX1EBattSnap.rawTimeToFullValid ? gX1EBattSnap.rawTimeToFullSec : x1e_batt::kUnknownTime,
-        gX1EBattEstimator.avgMa, gX1EBattEstimator.samples,
+        gX1EBattSnap.times.tteSec, gX1EBattSnap.times.ttfSec,
+        gX1EBattTime.empty.seconds, gX1EBattTime.full.seconds,
+        gX1EBattTime.current.avgMa, gX1EBattTime.current.samples,
         gX1EBattSnap.notificationCount, gX1EBattSnap.notificationAckCount, gX1EBattSnap.invalidInfoCount,
         gX1EBattSnap.desiredStop, gX1EBattSnap.desiredResume, gX1EBattSnap.limitAckCount,
         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,
@@ -3395,6 +3387,19 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
 static void x1eBattPollStepLocked()
 {
     if (!gX1EBattRunning) return;
+    // Expire estimates even if the firmware has stopped replying altogether.
+    const bool woke = __atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0;
+    if (woke) {
+        gX1EBattTime = {};
+        gX1EBattNeedInfo = true;
+        gX1EBattNeedStatus = true;
+        gX1EBattNeedTime = true;
+        gX1EBattNeedLimit = true;
+    }
+    if (woke || gX1EBattTime.expire(mach_absolute_time())) {
+        if (!gX1EBattTime.statusDeadline) gX1EBattSnap.amperageMa = 0;
+        x1eBattPublishServicesLocked();
+    }
     if (!gX1EGlink.rx.data && gX1EBattSmemMap) {
         volatile uint8_t *smem = reinterpret_cast<volatile uint8_t *>(gX1EBattSmemMap->getVirtualAddress());
         auto part = x1e_adsp_survey::findPartition(smem, x1e_adsp_survey::kHostApps, x1e_adsp_survey::kHostAdsp);
@@ -3417,12 +3422,6 @@ static void x1eBattPollStepLocked()
     if (gX1EPmicUp && gX1EPmicChan) {
         gX1EBattPollTicks++;
         const uint64_t now = mach_absolute_time();
-        if (__atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0) {
-            gX1EBattNeedInfo = true;
-            gX1EBattNeedStatus = true;
-            gX1EBattNeedTime = true;
-            gX1EBattNeedLimit = true;
-        }
         if (!gX1EBattNotifSent) {
             x1e_batt::BattNotificationReq req = {
                 { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeNotify, x1e_batt::kOpReqNotif }, 0u, 0u, 0u, 0u
@@ -3483,6 +3482,9 @@ static void x1eBattPollStepLocked()
                 if (tp->panReplyDeadline && now >= tp->panReplyDeadline) {
 #if X1E_USB4_HANDOFF
                     gUsb4Pan.invalidate();
+#endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+                    gTypecSnapshots.invalidateAll();
 #endif
                     tp->panReplyDeadline = 0;
                     tp->enableSent = false;
@@ -3879,6 +3881,9 @@ static void x1eAdspPauseGlinkCb(void *)
 #if X1E_USB4_HANDOFF
     gUsb4Pan.invalidate();
 #endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+    gTypecSnapshots.invalidateAll();
+#endif
     gX1EBattRunning = false;
     IOLockUnlock(gX1EBattLock);
     if (gX1EBattCall)
@@ -3891,6 +3896,9 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     IOLockLock(gX1EBattLock);
     if (reinit) {
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        gTypecSnapshots.invalidateAll();
+#endif
         gX1EUcsiDeferred = false;
         gX1EPmicChan = nullptr;
         gX1EAudioChan = nullptr;
@@ -4255,6 +4263,16 @@ static void x1eInvalidateReservedPan()
 }
 #endif
 
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+// The single-port USB4 lease is not a predicate for this three-port feed.
+static void x1eInvalidateTypecSnapshotsForPower()
+{
+    if (!gX1EBattLock) return;
+    IOLockLock(gX1EBattLock);
+    gTypecSnapshots.invalidateAll();
+    IOLockUnlock(gX1EBattLock);
+}
+#endif
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4339,6 +4357,10 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
 #if X1E_USB4_HANDOFF
         // 同锁提交模式和代数，避免 2 -> 3 的读者看见上一次会话的通知。
         if (lock && gX1EDpConnectors.reserved) gUsb4Pan.invalidate();
+#endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        if (lock && val != __atomic_load_n(&gX1ETypecPanEnable,__ATOMIC_RELAXED))
+            gTypecSnapshots.invalidateAll();
 #endif
         __atomic_store_n(&gX1ETypecPanEnable, val, __ATOMIC_RELEASE);
         if (val && lock) {
@@ -4462,6 +4484,24 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
+static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > 1 || (value && !gX1ESecondPort)) return EINVAL;
+        if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE)) return EBUSY;
+        __atomic_store_n(&x1e_typec_dp::gDpFastMode, value, __ATOMIC_RELEASE);
+        if (auto *state = x1e_typec_dp::dp0State()) {
+            IOLockLock(state->lock);
+            state->fastFailed = false;
+            IOLockUnlock(state->lock);
+        }
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_fast, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpFastSysctl, "I", "HBR3 external modes: 0=off, 1=EDID timing, 2=shorter blank (change while stopped)");
 static int x1eDpTouchSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     auto *shared = x1ePlatformShared();
@@ -4616,6 +4656,17 @@ static int x1eDpClocksSysctl(struct sysctl_oid *, void *, int, struct sysctl_req
         if (count < 0 || static_cast<size_t>(count) >= sizeof(buffer) - used) break;
         used += static_cast<size_t>(count);
     }
+    volatile uint8_t *dispcc = nullptr;
+    IOMemoryMap *displayClocks = (mmioRd32(gcc, kGccDispAhbCbcr) & kClkOffBit) ? nullptr :
+                                 mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (displayClocks) {
+        KernMmioCtx context{dispcc};
+        const MdpClock mdp = readMdpClock(MmioOps{&context, kernRd32, kernWr32, kernDelayUs});
+        const int count = snprintf(buffer + used, sizeof(buffer) - used, "mdp=%u kHz cfg=%x l=%x alpha=%x mode=%x op=%x\n",
+                                   mdp.khz(), mdp.cfg, mdp.l, mdp.alpha, mdp.mode, mdp.opmode);
+        if (count > 0 && static_cast<size_t>(count) < sizeof(buffer) - used) used += static_cast<size_t>(count);
+        displayClocks->release();
+    }
     mapping->release();
     return SYSCTL_OUT(req, buffer, used + 1u);
 }
@@ -4735,6 +4786,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 gpuFn();
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        x1eInvalidateTypecSnapshotsForPower();
+#endif
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
@@ -4747,6 +4801,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillPowerOn: {
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        x1eInvalidateTypecSnapshotsForPower();
+#endif
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
@@ -4881,6 +4938,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
     {
@@ -4973,7 +5031,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         if (x1eCpuFreqEnsureMappedLocked()) {
             if (mlMode >= 1u) {
                 mlrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
+                                              x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
                 if (mlrc == 0) {
                     (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                        gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
@@ -4999,6 +5058,36 @@ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
     auto *display = static_cast<XnuDisplay *>(p0);
     if (display)
         display->runDpu90HzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
+}
+
+bool x1e_typec_dp::raiseDisplayRails()
+{
+    using namespace x1e_vpu33;
+    X1ERpmhLockGuard guard;
+    MmioWin database{}, rsc{};
+    if (!database.open(kCmdDbPhys, kCmdDbSize, kIOMapInhibitCache)) return false;
+    auto *copy = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!copy) { database.close(); return false; }
+    for (uint32_t at = 0; at < kCmdDbSize; at += 4u) {
+        const uint32_t word = database.rd32(at);
+        memcpy(copy + at, &word, 4u);
+    }
+    database.close();
+    static const char *const names[2] = {"mxc.lvl", "mmcx.lvl"};
+    uint32_t addresses[2] = {}, levels[2] = {};
+    bool found = true;
+    for (uint32_t index = 0; index < 2u; ++index) {
+        QcomRpmhResource rail{};
+        found = found && !qcom_cmd_db_find(copy, kCmdDbSize, names[index], &rail) &&
+                !qcom_rpmh_level_index(&rail, 0xFFFFFFFFu, &levels[index]);
+        addresses[index] = rail.address;
+    }
+    IOFree(copy, kCmdDbSize);
+    if (!found || !rsc.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) return false;
+    const bool done = sendRpmhActiveBatch(rsc, qcom_rsc_layout(rsc.rd32(0)), 1u, addresses, levels, 2u);
+    rsc.close();
+    IOLog("X1EDp: display rails mxc=%u mmcx=%u done=%d\n", levels[0], levels[1], done ? 1 : 0);
+    return done;
 }
 
 #include "X1EExternalDisplay.h"
@@ -5885,6 +5974,13 @@ void XnuDisplay::vblTick(uint64_t hwTs)
         if (fPanel) {
             setProperty("X1EExternalTicks", tickNum, 64);
             setProperty("X1EExternalIrqs", __atomic_load_n(&fDpuIrqCount, __ATOMIC_RELAXED), 64);
+            // externalLinkGated pairs each VSYNC bit with the adjacent sticky underrun bit.
+            // Sample it without clearing the evidence used by the link and rate checks.
+            const uint32_t underrun = __atomic_load_n(&fExternalIrqBit, __ATOMIC_ACQUIRE) >> 1u;
+            if (fDpuMdp && underrun) {
+                const uint32_t status = fDpuMdp[x1e_typec_dp::kMdpIntrStatus / 4u];
+                setProperty("X1EExternalUnderrun", (status & underrun) != 0u);
+            }
             setProperty("X1EExternalWaits", fWaitLatchHeld, 64);
             setProperty("X1EDpuFlips", fDpuFlips, 64);
             setProperty("X1EExternalSwaps", fFrames, 64);
@@ -6265,6 +6361,19 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
                                           void *param1, void *param2, void *param3, void *param4)
 {
     if (functionName) {
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        if (functionName->isEqualTo("X1ETypecPanSnapshotV1")) {
+            const uintptr_t port = reinterpret_cast<uintptr_t>(param1);
+            if (port >= 3u || !param2) return kIOReturnBadArgument;
+            auto &out = *static_cast<x1e_typec::PanSnapshot *>(param2);
+            const bool valid = gTypecSnapshots.copy(unsigned(port),out);
+            if (isInactive() || __atomic_load_n(&gX1ECpuGovSleeping,__ATOMIC_ACQUIRE)) {
+                out = {};
+                return kIOReturnNotReady;
+            }
+            return valid ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+#endif
 #if X1E_USB4_HANDOFF
         if (functionName->isEqualTo(x1e_usb4::kPanFunction)) {
             if (!param1) return kIOReturnBadArgument;
@@ -9378,7 +9487,9 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
-        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))
+        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)) &&
+                                        (!__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) ||
+                                         x1e_typec_dp::dpuFastSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)))
                                       : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
@@ -9695,15 +9806,18 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         IOSleep(40);
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         dpuMirrorDetach(fDpuMdp, st->activeOptions, hw);
+        if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, false);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         st->pipeActive = st->streamReady = st->desktopPrepared = false;
         st->activeOptions = 0u;
+        restoreMdpClockLocked(st);
     };
     if (cmd == 15) {
         snapshot(on);
         if (!on) snprintf(st->status, sizeof(st->status), "dpudump mirror=0");
     } else if (cmd == 14) {
         detach();
+        restoreMdpClockLocked(st);      // also when the stream was prepared but never started
         snprintf(st->status, sizeof(st->status), "mirror off");
     } else {
         char err[128] = {};
@@ -9739,6 +9853,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
             fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
             if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, st->bpp == 18u);
             dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw);
             __asm__ volatile("dsb sy" ::: "memory");
             if (!(opts & kMirOptBorderOnly)) {
@@ -9785,6 +9900,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             snapshot(true);
             IOLog("XnuDisplay: DP0 %s\n", st->status);
             if (!valid) {
+                if (externalIsFast(st->mode)) st->failFast();
                 detach();
                 rc = EIO;
             } else if (extend) {
@@ -10648,7 +10764,7 @@ bool XnuDisplay::createDisplayAttributes()
               appendString(transport, "Downstream", fPanel ? "DisplayPort" : "Other")))
             break;
         if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
-              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? x1e_typec_dp::kExternalMaxSrcWidth : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
+              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? (fExternalFast ? width : x1e_typec_dp::kExternalMaxSrcWidth) : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
