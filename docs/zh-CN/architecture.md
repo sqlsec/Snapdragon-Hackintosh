@@ -51,7 +51,7 @@
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 与平台替身 |
 | `native-usb4/` | X1EUsb4 | 三口 USB4 主机路由器、外置 NVMe 的 PCIe 隧道、XDomain 发现、ThunderboltIP 网桥与系统信息面板 |
 
-GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。WindowServer 的 Apple 私有两平面 YCbCr/P010 IOSurface 格式由固定版本的 `nm_ycbcr_2p_metallib.h` GPU pass 转换为 RGB（位于 `tools/stage4-native-metal/ycbcr/`，移植自 deanu/NativeMetal-A830；来源仓库无 LICENSE 文件，头文件本身无 SPDX 标记），因此在声明 Apple1–Apple3 GPU family 后，动态航拍壁纸仍保持正确颜色。
+GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。WindowServer 的 Apple 私有两平面 YCbCr/P010 IOSurface 格式由固定版本的 `nm_ycbcr_2p_metallib.h` GPU pass 转换为 RGB（位于 `tools/stage4-native-metal/ycbcr/`，移植自 deanu/NativeMetal-A830；来源仓库无 LICENSE 文件，头文件本身无 SPDX 标记），因此在声明 Apple1–Apple3 GPU family 后，动态航拍壁纸仍保持正确颜色。系统 `RenderBox` 框架为 YogaStatus 与登录窗口申请的私有格式 550（`RGB10A8_2P_XR10`）仍被拒绝；Y4 实测背景模糊、圆角与透明度无可辨可见差异，因此不新增 `RGBA16Float` 替代。
 
 ### USB4、雷电网桥和 DisplayPort 共用端口
 
@@ -74,6 +74,8 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 - 安全边界：ESP 部署仅在明确批准、全量备份与回滚保障下执行；后续 live Preboot/固件/BootOrder 写入仍需明确批准；更新/信任工具已做 dry-run/SHA-256/回滚测试；不宣称 Sealed/SSV/FileVault/在线 OTA/SEP。
 - 视频状态字段：`debug.x1e_vpu_status` 中 `dec` 是硬件解码帧数，`decOk` 是 VPU D0 自检标记（不是解码成功次数或故障判据）。
 - **2026-12-21 night-goal 增量：** PR #47（CDSP 共享 MXC）与 PR #55（增量更新器并入 `tools/x1e-update.py`，不重复 CLI）已合入集成分支并通过 host tests；PR #47 的 KC 仅 staging，待用户部署。CMIO 0.2 增加 BT.709 420v、24 缓冲 Metal 兼容池与单调 PTS；host/真机探针通过，但已激活的系统扩展仍为 0.1，直到用户通过 `macos-cmio` 维护启动启用。NativeMetal bundle `724c1f76…2790d`（XR + OPP Apple1..3 家族策略）已安装，探针显示 Apple1–3 为真、Apple4+/Metal3 为假、`gl_mipmap_test` OK；Photos/Weather GUI 复测仍 `PENDING_USER`。`YogaStatus.app`（`0c3b90e615`/`af4e7427ac`，已安装二进制 `80aad1f0…486f`）由 `boards/yoga-83ed.status-profile.json5` 驱动，host 测试、真机快照与回滚均已验证；无 boot-switch/旋转控制，不修改 Dynamic Island/圆角文件。残余只读取证：ALS 因缺少 `/private/var/firmware/.../sensors` 目录而阻塞（`oemconfig.so` miss、`reports=0`）；#42 live Preboot 只读且缺 `com.apple.security.cryptexd`（离线修复通过）；#41 仍 `dec=2 decOk=0`；`x1e_sleep_enable=0` 未改。
+
+- **2026-12-23 YCbCr/视频收尾结果：** 双平面 540/543 直接读原图（通道序 swizzle + `chroma_linear=1`，不做转换拷贝）在 YOGA 子集探针 `58 PASS / 0 FAIL / 6 KNOWN_DIFF`（`read()` 最近邻已知限制）通过，`photos/test.sh` 通过；WindowServer 路径保持 PR #75（`121 PASS / 7` 个既有 505 精度差）。Y1/Y3 实测真实进程 500/505 使用为 0，只保留每进程/格式 bind 日志（UX-37 `KNOWN-LIMIT`）。Y4 确认 550 调用者是系统私有框架 `RenderBox`；同版 Apple/YOGA YogaStatus 快照与实屏、用户 YOGA YogaStatus 截图和登录窗口照片、宿主强制拒绝 550 对照均未见背景模糊/圆角/透明度差异，因此 550 保持拒绝（UX-38 `KNOWN-LIMIT`，不新增 `RGBA16Float` 替代）。Y5 修正空闲 `dfin` 的 `FinishDelayedFrames -12903` 与 `decOk=0` 诊断误报；4K HEVC 90 帧硬解 `err=0 drop=0`。Y6 最终 bundle `643a5b3e…` 与 daemon `5520e043…` 已安装并通过签名/哈希校验；宿主测试 40/40、`gl_mipmap_test` `GL_MIPMAP_OK`、像素回归在 `NATIVE_METAL_SINGLE_SAMPLE=0` 下 21/21（默认单采样存在文档记录的 `04_msaa4_resolve` 差异）、完整 YCbCr 探针 `58 PASS / 73 FAIL / 6 KNOWN_DIFF`（失败项为未实现 500/505、550 拒绝、既有 240/241 差异）；重启后用户确认动态壁纸、锁屏、登录界面、壁纸选择器、照片、相机、Safari 视频正常，且无崩溃报告引用最终 bundle UUID；天气已知崩溃不在本轮范围。
 
 ## 安全设计
 
