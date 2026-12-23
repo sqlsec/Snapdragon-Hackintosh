@@ -1,0 +1,1256 @@
+Yoga A740 port of UniXNU/NativeMetal f99ddcd (#95, breezecz) and a21c97d (#96, rpone).
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+See LICENSE.NativeMetal. Applies after NativeMetal-x1e-compat.patch.
+Preserves the Yoga status page ABI, ARM image cache revision and A740 barriers.
+Includes the shared compiler result clone, A2D rotation, CPU clean pinning,
+lease cache rollback, single-sample preclear shortcut and release fat LTO.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index cb2b38685279b966064a3bb41a541e4a186e1916..43cc5b4e4465642c329cf2cc7dc896edb04f44a7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,5 +16,5 @@ edition = "2024"
+ license = "MIT"
+ 
+ [profile.release]
+-lto = "thin"
++lto = "fat"
+ codegen-units = 1
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 52babd46da3eaf7d8861cb43ba32a044f95a3adb..4d7a151564440aed458a9c84b8cbdae81d09f770 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -592,10 +592,19 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
+                                                     NmAirInspectedArgBuf *out_argbuf);
+ void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+ 
++/* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
++ * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while
++ * ir3_compiler->shader_count is atomic and glsl_type singleton tables are mutex-guarded).
++ * Callers must keep `compiler` alive until all in-flight nm_air_compile() calls have returned. */
+ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                            const NmAirCompileRequest *req,
+                            NmAirCompiledShader *out_shader);
+ 
++/* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
++ * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
++                                NmAirCompiledShader *dst);
++
+ void        nm_air_shader_free(NmAirCompiledShader *shader);
+ 
+ /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 609b40dd7411d41effe47ddb1275fef1c924411d..132a35294129ac9f1cf4bf9265be509d859516d5 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2226,6 +2226,83 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     return NM_AIR_OK;
+ }
+ 
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
++                                NmAirCompiledShader *dst) {
++    if (!src || !dst) return NM_AIR_ERR_INVALID_ARGUMENT;
++    if (src == dst) return NM_AIR_OK;
++    std::memset(dst, 0, sizeof(*dst));
++
++    auto dup_raw_array = [](const void *ptr, size_t elem_size, size_t count, bool &oom) -> void * {
++        if (!ptr || count == 0) return nullptr;
++        void *p = std::malloc(elem_size * count);
++        if (!p) {
++            oom = true;
++            return nullptr;
++        }
++        std::memcpy(p, ptr, elem_size * count);
++        return p;
++    };
++    auto dup_cstr = [](const char *s, size_t len, bool &oom) -> char * {
++        if (!s) return nullptr;
++        const size_t n = (len > 0) ? len : std::strlen(s);
++        char *p = static_cast<char *>(std::malloc(n + 1));
++        if (!p) {
++            oom = true;
++            return nullptr;
++        }
++        if (n > 0) std::memcpy(p, s, n);
++        p[n] = '\0';
++        return p;
++    };
++
++    bool oom = false;
++    if (src->ir3_bytes && src->ir3_byte_count > 0) {
++        dst->ir3_bytes = static_cast<uint8_t *>(dup_raw_array(src->ir3_bytes, 1, src->ir3_byte_count, oom));
++        dst->ir3_byte_count = dst->ir3_bytes ? src->ir3_byte_count : 0;
++    }
++    if (src->disasm_utf8) {
++        dst->disasm_utf8 = dup_cstr(src->disasm_utf8, src->disasm_bytes, oom);
++        dst->disasm_bytes = dst->disasm_utf8 ? src->disasm_bytes : 0;
++    }
++    if (src->nir_utf8) {
++        dst->nir_utf8 = dup_cstr(src->nir_utf8, src->nir_bytes, oom);
++        dst->nir_bytes = dst->nir_utf8 ? src->nir_bytes : 0;
++    }
++    if (src->error_detail_utf8) {
++        dst->error_detail_utf8 = dup_cstr(src->error_detail_utf8, 0, oom);
++    }
++
++    dst->reflection = src->reflection;
++    dst->reflection.bindings = nullptr;
++    dst->reflection.inputs = nullptr;
++    dst->reflection.outputs = nullptr;
++    dst->reflection.func_constants = nullptr;
++    dst->reflection.ubo_ranges = nullptr;
++    dst->reflection.inline_samplers = nullptr;
++    dst->reflection.imm_words = nullptr;
++
++    dst->reflection.bindings = static_cast<NmAirBinding *>(
++        dup_raw_array(src->reflection.bindings, sizeof(NmAirBinding), src->reflection.binding_count, oom));
++    dst->reflection.inputs = static_cast<NmAirIoSlot *>(
++        dup_raw_array(src->reflection.inputs, sizeof(NmAirIoSlot), src->reflection.input_count, oom));
++    dst->reflection.outputs = static_cast<NmAirIoSlot *>(
++        dup_raw_array(src->reflection.outputs, sizeof(NmAirIoSlot), src->reflection.output_count, oom));
++    dst->reflection.func_constants = static_cast<NmAirFuncConstInfo *>(
++        dup_raw_array(src->reflection.func_constants, sizeof(NmAirFuncConstInfo), src->reflection.func_constant_count, oom));
++    dst->reflection.ubo_ranges = static_cast<NmAirUboRange *>(
++        dup_raw_array(src->reflection.ubo_ranges, sizeof(NmAirUboRange), src->reflection.ubo_range_count, oom));
++    dst->reflection.inline_samplers = static_cast<NmAirInlineSamplerInfo *>(
++        dup_raw_array(src->reflection.inline_samplers, sizeof(NmAirInlineSamplerInfo), src->reflection.inline_sampler_count, oom));
++    dst->reflection.imm_words = static_cast<uint32_t *>(
++        dup_raw_array(src->reflection.imm_words, sizeof(uint32_t), src->reflection.imm_word_count, oom));
++
++    if (oom) {
++        nm_air_shader_free(dst);
++        return NM_AIR_ERR_OUT_OF_MEMORY;
++    }
++    return NM_AIR_OK;
++}
++
+ void nm_air_shader_free(NmAirCompiledShader *shader) {
+     if (!shader) return;
+     std::free(shader->ir3_bytes);
+diff --git a/cpp/air-to-nir/tests/test_air_cache.cpp b/cpp/air-to-nir/tests/test_air_cache.cpp
+index 0a46ed4ca42bc1012fba3868d0d16eb79bc18de1..3e9c44fbb4a58ceab6c2c169f31b2eb851cc18d9 100644
+--- a/cpp/air-to-nir/tests/test_air_cache.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir/air_cache_cabi.h"
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -8,6 +9,7 @@
+ #include <fstream>
+ #include <string>
+ #include <sys/stat.h>
++#include <thread>
+ #include <vector>
+ 
+ namespace {
+@@ -647,6 +649,97 @@ int main(int argc, char **argv) {
+         std::printf("[PASS] NMAIRPK1 read-only mmap pack loader (hit, miss, bad_magic, bad_offset, bad_sha) verified\n");
+     }
+ 
++    // 10. Deep-copy nm_air_shader_clone() + 8-thread concurrent nm_air_compile() & cache store/load
++    //     sharing the single NmAirCompiler* (Mesa Turnip immutable ir3_compiler contract).
++    {
++        NmAirCompileRequest creq{};
++        creq.metallib_bytes = bnd.data();
++        creq.metallib_size = bnd.size();
++        creq.function_name = "tri_vs";
++        creq.flags = 0u;
++
++        NmAirCompiledShader ref_sh{};
++        if (nm_air_compile(comp, &creq, &ref_sh) != NM_AIR_OK || ref_sh.ir3_byte_count == 0) {
++            std::fprintf(stderr, "FAIL: reference compile for concurrent test failed\n");
++            return 1;
++        }
++        // Deep-copy independence check.
++        NmAirCompiledShader cloned{};
++        if (nm_air_shader_clone(&ref_sh, &cloned) != NM_AIR_OK) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone failed\n");
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        if (!compare_shaders_exact(ref_sh, cloned, "shader_clone")) {
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        if (nm_air_shader_clone(nullptr, &cloned) != NM_AIR_ERR_INVALID_ARGUMENT ||
++            nm_air_shader_clone(&ref_sh, nullptr) != NM_AIR_ERR_INVALID_ARGUMENT) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone null guard failed\n");
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        // Mutating a clone must not alias ref_sh.
++        cloned.ir3_bytes[0] ^= 0xFFu;
++        if (cloned.ir3_bytes[0] == ref_sh.ir3_bytes[0]) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone aliased ir3_bytes\n");
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        nm_air_shader_free(&cloned);
++
++        // Concurrent 8-thread compile + atomic cache store/load sharing `comp`.
++        constexpr int kThreads = 8;
++        const std::string par_dir = cache_dir + "/parallel_8t";
++        std::atomic<int> failures{0};
++        std::vector<std::thread> threads;
++        threads.reserve(kThreads);
++        for (int t = 0; t < kThreads; ++t) {
++            threads.emplace_back([&, t]() {
++                for (int iter = 0; iter < 3; ++iter) {
++                    NmAirCompiledShader out{};
++                    const NmAirStatus st = nm_air_compile(comp, &creq, &out);
++                    if (st != NM_AIR_OK || !compare_shaders_exact(ref_sh, out, "concurrent_compile")) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    NmAirCacheKey k{};
++                    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &creq, &k) != NM_AIR_OK) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    const NmAirCacheStatus cst = nm_air_cache_store(par_dir.c_str(), &k, &out);
++                    if (cst != NM_AIR_CACHE_STORED && cst != NM_AIR_CACHE_HIT) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    NmAirCompiledShader loaded{};
++                    if (nm_air_cache_load(par_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &k, &loaded) != NM_AIR_CACHE_HIT ||
++                        !compare_shaders_exact(ref_sh, loaded, "concurrent_cache_load")) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    nm_air_shader_free(&loaded);
++                    nm_air_shader_free(&out);
++                }
++                (void)t;
++            });
++        }
++        for (auto &th : threads) th.join();
++        nm_air_shader_free(&ref_sh);
++        if (failures.load() != 0) {
++            std::fprintf(stderr, "FAIL: concurrent 8-thread compile/cache had %d failures\n", failures.load());
++            return 1;
++        }
++        std::printf("[PASS] nm_air_shader_clone + 8-thread concurrent nm_air_compile & atomic cache I/O verified\n");
++    }
++
+     nm_air_compiler_destroy(comp);
+     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
+     return 0;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index f1a1107fcee801975a0556aadb512c3df1961ec1..776dc231f4b7bc5feb2374ca52201dd3c04d4362 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3822,11 +3822,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // depth, or stencil attachment, emit an empty-body GMEM Clear+Store pre-pass
+                     // (using hardware BLIT_EVENT_CLEAR + BLIT_EVENT_STORE to DDR) and switch the
+                     // cleared attachments to LOAD for the Sysmem pass.
+-                    NmMsaaSysmemClearPrepassPlan pre_plan{};
+-                    g_pm4_last_tag = "clear_prepass_plan";
+-                    st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
+-                    if (st != NM_EMIT_OK) {
+-                        return st;
++                    NmMsaaSysmemClearPrepassPlan pre_plan;
++                    pre_plan.needed = false;
++                    pre_plan.est_dwords = 0u;
++                    if ((rp.sample_count ? rp.sample_count : 1u) > 1u) {
++                        g_pm4_last_tag = "clear_prepass_plan";
++                        st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
++                        if (st != NM_EMIT_OK) {
++                            return st;
++                        }
+                     }
+                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
+                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
+@@ -5802,6 +5806,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
+                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
+ 
++                const uint32_t rot_mode =
++                    (static_cast<uint32_t>(cmd.flags) >> NM_CMD_FLAG_BLIT_ROTATE_SHIFT) & 3u;
++                enum a6xx_rotation hw_rot = ROTATE_0;
++                switch (rot_mode) {
++                    case 1u: hw_rot = ROTATE_90; break;
++                    case 2u: hw_rot = ROTATE_180; break;
++                    case 3u: hw_rot = ROTATE_270; break;
++                    default: hw_rot = ROTATE_0; break;
++                }
++
+                 if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
+                      src_layout != NM_LAYOUT_UBWC_4) ||
+                     (dst_layout != NM_LAYOUT_LINEAR && dst_layout != NM_LAYOUT_TILED_6_3 &&
+@@ -5823,7 +5837,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool dst_comp = (dst_raw != NM_FMT_NONE);
+                 if (src_comp || dst_comp) {
+                     if (!src_comp || !dst_comp || src_raw != dst_raw ||
+-                        src_bw != dst_bw || src_bh != dst_bh ||
++                        src_bw != dst_bw || src_bh != dst_bh || rot_mode != 0u ||
+                         src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
+                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                     }
+@@ -5844,6 +5858,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint16_t eff_dst_fmt = dst_comp ? dst_raw : dst_fmt;
+                 const uint32_t eff_w = src_comp ? ((width + src_bw - 1u) / src_bw) : width;
+                 const uint32_t eff_h = src_comp ? ((height + src_bh - 1u) / src_bh) : height;
++                // Effective dimensions are in blocks for unrotated BC/ASTC copies.
++                // Keep the source window in its original orientation.
++                const bool swap_axes = rot_mode == 1u || rot_mode == 3u;
++                const uint32_t dst_w = swap_axes ? eff_h : eff_w;
++                const uint32_t dst_h = swap_axes ? eff_w : eff_h;
+                 if (src_comp) {
+                     const uint64_t min_row =
+                         static_cast<uint64_t>(eff_w) * static_cast<uint64_t>(pixel_format_bpp(eff_src_fmt));
+@@ -5881,7 +5900,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (dst_ubwc) {
+                     st = nm_a740_validate_ubwc4_surface(
+-                        dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
++                        dst_va, 0u, 0u, dst_w, dst_h, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
+                     if (st != NM_EMIT_OK) return st;
+                     for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                         const auto &res = resources[cmd.resource_start + r];
+@@ -5910,7 +5929,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
+-                    .rotate = ROTATE_0,
++                    .rotate = hw_rot,
+                     .color_format = hw_dst_fmt,
+                     .mask = 0xFu,
+                     .ifmt = dst_ifmt,
+@@ -5921,7 +5940,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+                 const auto gras_blt = GRAS_A2D_BLT_CNTL(
+                     A7XX,
+-                    .rotate = ROTATE_0,
++                    .rotate = hw_rot,
+                     .color_format = hw_dst_fmt,
+                     .mask = 0xFu,
+                     .ifmt = dst_ifmt,
+@@ -6013,7 +6032,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+-                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = eff_w - 1, .y = eff_h - 1);
++                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dst_w - 1, .y = dst_h - 1);
+                 const uint32_t rect[2] = {
+                     static_cast<uint32_t>(tl.value),
+                     static_cast<uint32_t>(br.value),
+@@ -6032,7 +6051,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = eff_w - 1, .y = eff_h - 1);
++                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dst_w - 1, .y = dst_h - 1);
+                 const uint32_t scissor[2] = {
+                     static_cast<uint32_t>(sc_tl.value),
+                     static_cast<uint32_t>(sc_br.value),
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 79c7b5eb224891b4a9cd85812d760413dd173edd..f068150bdc9ad7ee0d1c3306da093776158a6662 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -98,6 +98,8 @@ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+ int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
++uint32_t nm_v2_device_status_flags(NmV2Device *dev);
++int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ 
+ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+@@ -185,6 +187,11 @@ int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id,
+                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
+                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
+                                       uint32_t width, uint32_t height);
++int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id,
++                                              uint32_t src_gen, uint16_t src_kind,
++                                              uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen,
++                                              uint16_t dst_kind, uint16_t dst_flags, uint32_t width,
++                                              uint32_t height, uint32_t rot_mode);
+ int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
+                                           uint32_t shader_gen, uint16_t shader_kind,
+                                           uint16_t shader_flags, uint64_t shader_offset,
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 5e1c16876ff871a2be811fd6656276c981f08c82..1652354007c10351da3fe7dcc9d64039b345a6f7 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -379,6 +379,15 @@ fn arm64_release_store_barrier() {
+     }
+ }
+ 
++/// # Safety
++/// Caller must keep this CPU mapping pinned until the clean completes.
++#[inline]
++pub unsafe fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
++    if ptr != 0 && len > 0 {
++        arm64_clean_dcache_range(ptr as *const u8, len);
++    }
++}
++
+ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     transport: T,
+     params: NativeAdrenoAbiParams,
+@@ -592,12 +601,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
+     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
+     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
+-    pub fn make_gpu_visible_range(
+-        &mut self,
++    pub fn prepare_gpu_visible_range(
++        &self,
+         token: NmResourceToken,
+         byte_offset: u64,
+         byte_len: u64,
+-    ) -> Result<(), XnuAdrenoError> {
++    ) -> Result<Option<(usize, usize)>, XnuAdrenoError> {
+         let bo = self
+             .bos
+             .get(&token.id)
+@@ -615,14 +624,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             if let Some(ptr) = bo.cpu_ptr {
+                 if byte_offset < bo.size_bytes && byte_len > 0 {
+                     let avail = bo.size_bytes - byte_offset;
+-                    let clean_len = byte_len.min(avail);
+-                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
+-                    arm64_clean_dcache_range(clean_ptr, clean_len as usize);
+-                    self.cpu_clean_count += 1;
+-                    self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_len);
++                    let clean_len = byte_len.min(avail) as usize;
++                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) } as usize;
++                    return Ok(Some((clean_ptr, clean_len)));
+                 }
+             }
+         }
++        Ok(None)
++    }
++
++    #[inline]
++    pub fn record_cpu_clean(&mut self, len: usize) {
++        if len > 0 {
++            self.cpu_clean_count += 1;
++            self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(len as u64);
++        }
++    }
++
++    pub fn make_gpu_visible_range(
++        &mut self,
++        token: NmResourceToken,
++        byte_offset: u64,
++        byte_len: u64,
++    ) -> Result<(), XnuAdrenoError> {
++        if let Some((ptr, len)) = self.prepare_gpu_visible_range(token, byte_offset, byte_len)? {
++            unsafe { clean_dcache_range_unlocked(ptr, len); }
++            self.record_cpu_clean(len);
++        }
+         Ok(())
+     }
+ 
+@@ -3284,15 +3312,31 @@ mod tests {
+             kind: ResourceKind::ExternalIoSurface as u16,
+             ..owned_req
+         };
++        // A coherent Yoga may import without explicit cache ops. A non-coherent
++        // transport must always perform both operations, regardless of environment.
++        for coherent in [false, true] {
++            let mut mock = MockXnuTransport::default();
++            if !coherent {
++                mock.params_flags &= !params_flags::OWNED_COHERENT;
++            }
++            let mut backend = XnuAdrenoBackend::new(mock, 1).unwrap();
++            let imp = backend.allocate_or_import(&imp_req).unwrap();
++            assert_eq!(
++                imp.visibility.coherency_mode,
++                CoherencyMode::HostImportExplicitMaint as u32
++            );
++            backend.make_gpu_visible(imp.token).unwrap();
++            backend.make_cpu_visible(imp.token).unwrap();
++            if !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some() {
++                assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
++                assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
++            } else {
++                assert_eq!(backend.cpu_clean_count, 0);
++                assert_eq!(backend.cpu_invalidate_count, 0);
++            }
++            backend.free_bo(imp.token).unwrap();
++        }
+         let imp = backend.allocate_or_import(&imp_req).unwrap();
+-        assert_eq!(
+-            imp.visibility.coherency_mode,
+-            CoherencyMode::HostImportExplicitMaint as u32
+-        );
+-        backend.make_gpu_visible(imp.token).unwrap();
+-        backend.make_cpu_visible(imp.token).unwrap();
+-        assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
+-        assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
+ 
+         // 3. Submit IB + wait + retire reclaims kernel IB BO!
+         let nop_ib = [0x7010_0001u32, 0u32];
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..5fab4589d40aa280f30af5ca139c88c4e30617fa 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -448,6 +448,7 @@ enum PlannedOp {
+         dst: NmResourceToken,
+         width: u32,
+         height: u32,
++        rot_mode: u8,
+     },
+     BlitCopyBufferToTexture {
+         src_buf: NmResourceToken,
+@@ -552,6 +553,19 @@ pub struct CommandPlan {
+ 
+ impl CommandPlan {
+     pub fn new(batch_id: u64, backend_kind: BackendKind, feature_bits: u64, batch_flags: u32) -> Self {
++        let mut plan = Self::new_replacement(batch_id, backend_kind, feature_bits, batch_flags);
++        plan.ops = Vec::with_capacity(64);
++        plan
++    }
++
++    /// A committed batch normally drops the replacement without recording again.
++    /// Keep the same writable state but let Vec grow on the first new operation.
++    pub fn new_replacement(
++        batch_id: u64,
++        backend_kind: BackendKind,
++        feature_bits: u64,
++        batch_flags: u32,
++    ) -> Self {
+         Self {
+             batch_id,
+             backend_kind,
+@@ -560,7 +574,7 @@ impl CommandPlan {
+             active_pass_id: 0,
+             next_pass_id: 1,
+             active_pass_desc: None,
+-            ops: Vec::with_capacity(64),
++            ops: Vec::new(),
+             arenas: PlanArenas::default(),
+             explicit_leases: ResourceLeaseSet::default(),
+             pass_use_resources: BTreeMap::new(),
+@@ -1999,6 +2013,17 @@ impl CommandPlan {
+         dst: NmResourceToken,
+         width: u32,
+         height: u32,
++    ) {
++        self.blit_copy_texture_rotated(src, dst, width, height, 0);
++    }
++
++    pub fn blit_copy_texture_rotated(
++        &mut self,
++        src: NmResourceToken,
++        dst: NmResourceToken,
++        width: u32,
++        height: u32,
++        rot_mode: u8,
+     ) {
+         self.explicit_leases.add(src, ACCESS_READ);
+         self.explicit_leases.add(dst, ACCESS_WRITE);
+@@ -2007,6 +2032,7 @@ impl CommandPlan {
+             dst,
+             width,
+             height,
++            rot_mode: rot_mode & 3,
+         });
+     }
+ 
+@@ -5193,6 +5219,7 @@ impl CommandPlan {
+                     dst,
+                     width,
+                     height,
++                    rot_mode,
+                 } => {
+                     let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
+                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
+@@ -5200,12 +5227,38 @@ impl CommandPlan {
+                     let dst_desc = resources[dst_idx as usize];
+                     validate_ubwc_usage(&src_desc, 1)?;
+                     validate_ubwc_usage(&dst_desc, 1)?;
++                    let (dst_w, dst_h) = if rot_mode == 1 || rot_mode == 3 {
++                        (height, width)
++                    } else {
++                        (width, height)
++                    };
++                    if rot_mode != 0 {
++                        // Reject a rotated copy whose destination extent, row pitch or final
++                        // addressed byte exceeds its view. Tiled layouts are validated separately.
++                        let fits = |r: &NmResourceDescriptor, w: u32, h: u32| {
++                            let (bw, bh, cpp) = crate::format_block_info(r.pixel_format);
++                            if bw != 1 || bh != 1 || cpp == 0 || w == 0 || h == 0
++                                || w > r.width || h > r.height
++                            {
++                                return false;
++                            }
++                            if r.layout != native_metal_schema::ImageLayout::Linear as u16 {
++                                return true;
++                            }
++                            let row = u64::from(w) * u64::from(cpp);
++                            let pitch = u64::from(r.stride_bytes);
++                            row <= pitch && pitch * u64::from(h - 1) + row <= r.gpu_addr.size_bytes
++                        };
++                        if !fits(&src_desc, width, height) || !fits(&dst_desc, dst_w, dst_h) {
++                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                        }
++                    }
+                     // Contract 7: A2D UBWC layout transitions derive flag-plane geometry from
+                     // full surface dims; reject partial sub-rect copies on UBWC surfaces honestly.
+                     if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                         && (width != src_desc.width || height != src_desc.height))
+                         || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+-                            && (width != dst_desc.width || height != dst_desc.height))
++                            && (dst_w != dst_desc.width || dst_h != dst_desc.height))
+                     {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+@@ -5230,7 +5283,9 @@ impl CommandPlan {
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::BlitCopyTexture as u16,
+-                        flags: base_flags,
++                        flags: base_flags
++                            | (u16::from(rot_mode & 3)
++                                << native_metal_schema::command_flags::BLIT_ROTATE_SHIFT),
+                         pass_id: cur_pass_id,
+                         resource_start: 0,
+                         resource_count: 0,
+@@ -8713,3 +8768,23 @@ mod occlusion_query_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn x1e_replacement_plan_allocates_ops_only_on_reuse() {
++    let active = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++    assert!(active.ops.capacity() >= 64);
++    let mut replacement = CommandPlan::new_replacement(2, BackendKind::XnuAdreno, 0, 0);
++    assert_eq!(replacement.ops.capacity(), 0);
++    let token = NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 };
++    for index in 0..65u64 {
++        replacement.write_timestamp(token, index * 8);
++    }
++    assert_eq!(replacement.ops.len(), 65);
++    let capacity = replacement.ops.capacity();
++    replacement.reset_for_reuse(3, BackendKind::XnuAdreno, 0, 0);
++    assert!(replacement.ops.is_empty());
++    assert_eq!(replacement.ops.capacity(), capacity);
++    replacement.write_timestamp(token, 0);
++    assert_eq!(replacement.ops.len(), 1);
++}
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index 45282f75e49be8dc2d3a513072ccbf7541b78b48..a21f3b2122d6f22634fd7f2adcc1476cf88ab9e9 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -171,6 +171,8 @@ impl LastUseFences {
+ pub struct ManagedResource {
+     pub descriptor: NmResourceDescriptor,
+     pub state: ResourceLifecycleState,
++    /// Independent CPU pins survive GPU resets until the dcache operation finishes.
++    cpu_clean_pins: u32,
+     pub active_leases: u32,
+     /// Per-domain max in-flight fence (`(domain_kind << 32) | domain_id -> NmFenceToken`),
+     /// preventing cross-queue fence ordering confusion during out-of-order retirement.
+@@ -285,16 +287,49 @@ impl BindlessDescriptorPool {
+ 
+ /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
+ /// owned by an in-flight command batch until GPU completion retires it.
+-#[derive(Debug, Default, Clone)]
++#[derive(Debug, Clone)]
+ pub struct ResourceLeaseSet {
++    // The full key and accumulated access flags have to match. Never use a
++    // slot containing another generation, a colliding resource or id zero.
++    // Batches move by value through plan, wire, inflight and retirement.
++    // Keep the direct cache with the recycled lease set, not on these stacks.
++    // An empty replacement created by mem::take does not allocate.
++    recent: Option<Box<[(u64, u32, u32); 256]>>,
+     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+     tx_active: bool,
+     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
+ }
+ 
++impl Default for ResourceLeaseSet {
++    fn default() -> Self {
++        Self::with_capacity(0, 0)
++    }
++}
++
+ impl ResourceLeaseSet {
++    #[inline(always)]
++    fn recent_slot(key: (u64, u32)) -> usize {
++        ((key.0 ^ (key.0 >> 8)) as usize) & 255
++    }
++
++    #[inline(always)]
++    fn record_recent(&mut self, key: (u64, u32), mask: u32) {
++        if key.0 != 0 {
++            let cache = self.recent.get_or_insert_with(|| Box::new([(0, 0, 0); 256]));
++            cache[Self::recent_slot(key)] = (key.0, key.1, mask);
++        }
++    }
++
++    #[inline]
++    fn already_leased(&self, key: (u64, u32), mask: u32) -> bool {
++        let Some(cache) = &self.recent else { return false; };
++        let (id, generation, known) = cache[Self::recent_slot(key)];
++        id != 0 && key == (id, generation) && (mask & known) == mask
++    }
++
+     pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
+         Self {
++            recent: None,
+             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
+             tx_active: false,
+             tx_undo: Vec::with_capacity(undo_cap),
+@@ -320,27 +355,30 @@ impl ResourceLeaseSet {
+     pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
+         debug_assert!(!self.tx_active);
+         let key = (token.id, token.generation);
+-        self.leases
+-            .entry(key)
++        if self.already_leased(key, access_mask) { return; }
++        let accumulated = self.leases.entry(key)
+             .and_modify(|(_, mask)| *mask |= access_mask)
+-            .or_insert((token, access_mask));
++            .or_insert((token, access_mask)).1;
++        self.record_recent(key, accumulated);
+     }
+ 
+     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
+         let key = (token.id, token.generation);
++        if self.already_leased(key, access_mask) { return; }
+         if self.tx_active {
+             let prev = self.leases.get(&key).copied();
+             self.tx_undo.push((key, prev));
+         }
+-        self.leases
+-            .entry(key)
++        let accumulated = self.leases.entry(key)
+             .and_modify(|(_, mask)| *mask |= access_mask)
+-            .or_insert((token, access_mask));
++            .or_insert((token, access_mask)).1;
++        self.record_recent(key, accumulated);
+     }
+ 
+     /// Drops every lease and any open transaction, keeping the undo log's capacity.
+     pub fn clear(&mut self) {
+         self.leases.clear();
++        if let Some(cache) = &mut self.recent { cache.fill((0, 0, 0)); }
+         self.tx_active = false;
+         self.tx_undo.clear();
+     }
+@@ -356,6 +394,7 @@ impl ResourceLeaseSet {
+     }
+ 
+     pub fn rollback_tx(&mut self) {
++        if let Some(cache) = &mut self.recent { cache.fill((0, 0, 0)); }
+         self.tx_active = false;
+         for (key, prev) in self.tx_undo.drain(..).rev() {
+             match prev {
+@@ -569,6 +608,7 @@ impl ResourceRegistry {
+             ManagedResource {
+                 descriptor,
+                 state: ResourceLifecycleState::Live,
++                cpu_clean_pins: 0,
+                 active_leases: 0,
+                 last_use_fences: LastUseFences::default(),
+                 parent_token,
+@@ -770,6 +810,7 @@ impl ResourceRegistry {
+         requested: &ResourceLeaseSet,
+     ) -> Result<ResourceLeaseSet, ResourceError> {
+         let mut expanded = ResourceLeaseSet {
++            recent: None,
+             leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
+             tx_active: false,
+             tx_undo: Vec::new(),
+@@ -857,6 +898,38 @@ impl ResourceRegistry {
+         Ok(())
+     }
+ 
++    /// Hold a live BO across an unlocked CPU clean. GPU completion cannot discharge this pin.
++    pub fn pin_cpu_clean(&mut self, token: NmResourceToken) -> Result<(), ResourceError> {
++        self.get_live(token)?;
++        let entry = self.resources.get_mut(&token.id).ok_or(ResourceError::InvalidToken)?;
++        entry.cpu_clean_pins = entry.cpu_clean_pins.checked_add(1)
++            .ok_or(ResourceError::QuotaExceeded("cpu clean pins"))?;
++        Ok(())
++    }
++
++    /// Return true only if this pin deferred a physical destroy that is now ready.
++    pub fn unpin_cpu_clean(&mut self, token: NmResourceToken) -> bool {
++        let Some(entry) = self.resources.get_mut(&token.id) else { return false };
++        if entry.descriptor.token != token || entry.cpu_clean_pins == 0 {
++            return false;
++        }
++        entry.cpu_clean_pins -= 1;
++        if entry.cpu_clean_pins != 0 || entry.active_leases != 0
++            || entry.state != ResourceLifecycleState::PendingDestroy || !entry.last_use_fences.is_empty()
++        {
++            return false;
++        }
++        if let Some(removed) = self.resources.remove(&token.id) {
++            if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
++                self.owned_resident_bytes = self.owned_resident_bytes
++                    .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
++            }
++            self.retired_total += 1;
++            return true;
++        }
++        false
++    }
++
+     pub fn commit_prepared_leases(
+         &mut self,
+         expanded: &ResourceLeaseSet,
+@@ -897,7 +970,7 @@ impl ResourceRegistry {
+             ResourceLifecycleState::Live => {}
+         }
+ 
+-        if entry.active_leases == 0 {
++        if entry.active_leases == 0 && entry.cpu_clean_pins == 0 {
+             entry.state = ResourceLifecycleState::Destroyed;
+             if let Some(removed) = self.resources.remove(&token.id) {
+                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
+@@ -937,6 +1010,7 @@ impl ResourceRegistry {
+                     entry.last_use_fences.retain_unreached(&completed_fence);
+                     if entry.state == ResourceLifecycleState::PendingDestroy
+                         && entry.active_leases == 0
++                        && entry.cpu_clean_pins == 0
+                         && entry.last_use_fences.is_empty()
+                     {
+                         entry.state = ResourceLifecycleState::Destroyed;
+@@ -984,7 +1058,7 @@ impl ResourceRegistry {
+         for (&id, entry) in &mut self.resources {
+             entry.active_leases = 0;
+             entry.last_use_fences.clear();
+-            if entry.state == ResourceLifecycleState::PendingDestroy {
++            if entry.state == ResourceLifecycleState::PendingDestroy && entry.cpu_clean_pins == 0 {
+                 entry.state = ResourceLifecycleState::Destroyed;
+                 to_remove.push(id);
+                 freed.push(entry.descriptor.token);
+@@ -1111,3 +1185,77 @@ impl ResourceRegistry {
+         }
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn x1e_lease_collision_generation_and_rollback() {
++    let mut set = ResourceLeaseSet::default();
++    let mut expected = std::collections::BTreeMap::new();
++    for round in 0..96u32 {
++        if round % 17 == 0 { set.clear(); expected.clear(); }
++        let before = expected.clone();
++        set.begin_tx();
++        for i in 0..144u64 {
++            let t = NmResourceToken { id: (i * 65) % 4160, generation: (round % 3) + 1, kind: 1, flags: 0 };
++            let mask = 1u32 << (round % 3);
++            set.add(t, mask);
++            set.add(t, mask);
++            *expected.entry((t.id, t.generation)).or_insert(0u32) |= mask;
++        }
++        if round % 3 == 0 { set.rollback_tx(); expected = before; } else { set.commit_tx(); }
++        let t = NmResourceToken { id: 65, generation: (round % 3) + 1, kind: 1, flags: 0 };
++        set.insert_no_tx(t, 2);
++        *expected.entry((t.id, t.generation)).or_insert(0u32) |= 2;
++        assert_eq!(set.len(), expected.len());
++        for (t, mask) in set.iter() { assert_eq!(expected[&(t.id, t.generation)], mask); }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn x1e_lease_sets_stay_compact_across_move_clear_and_reuse() {
++    let mut active = ResourceLeaseSet::default();
++    let mut queued = Vec::with_capacity(256);
++    for id in 1..=256u64 {
++        let token = NmResourceToken { id, generation: 1, kind: 1, flags: 0 };
++        active.add(token, 1);
++        active.begin_tx();
++        active.add(token, 2);
++        active.rollback_tx();
++        queued.push(core::mem::take(&mut active));
++        assert!(active.is_empty());
++    }
++    // Bound the storage copied by value at the desktop inflight limit.
++    // A per-batch inline 256-slot cache would add 1.5 MiB to these moves.
++    assert!(core::mem::size_of_val(queued.as_slice()) <= 256 * 128);
++    for (i, mut retired) in queued.into_iter().enumerate() {
++        let token = NmResourceToken { id: i as u64 + 1, generation: 1, kind: 1, flags: 0 };
++        assert_eq!(retired.iter().next(), Some((token, 1)));
++        retired.add(token, 2);
++        assert_eq!(retired.iter().next(), Some((token, 3)));
++        let saved = retired.clone();
++        retired.clear();
++        retired.insert_no_tx(token, 1);
++        assert_eq!(retired.iter().next(), Some((token, 1)));
++        assert_eq!(saved.iter().next(), Some((token, 3)));
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn x1e_lease_cache_is_lazy_and_stays_with_the_recycled_set() {
++    let mut leases = ResourceLeaseSet::with_capacity(256, 32);
++    assert!(leases.recent.is_none());
++    let token = NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 };
++    leases.add(token, 1);
++    let cache = leases.recent.as_ref().unwrap().as_ptr();
++    let mut retired = core::mem::take(&mut leases);
++    assert!(leases.recent.is_none());
++    retired.clear();
++    retired.add(token, 2);
++    assert_eq!(retired.recent.as_ref().unwrap().as_ptr(), cache);
++    assert_eq!(retired.iter().next(), Some((token, 2)));
++    assert!(!retired.already_leased((1, 1), 1));
++    assert!(retired.already_leased((1, 1), 2));
++    assert!(!retired.already_leased((1, 2), 2));
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8d02a9bfa045fbe827aba753ba30facffe380553..d49a34969b30ff9b5f3a29ccc5e3799d73861c73 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -786,6 +786,9 @@ pub struct NmV2Device {
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
++    /// Phase 3 only, always entered before inner. Resource creation, CPU writes,
++    /// fence waits and destruction do not acquire this gate.
++    submit_gate: Mutex<()>,
+     inner: Mutex<DeviceInner>,
+ }
+ 
+@@ -918,6 +921,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         queue_id,
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         status_page_ptr,
++        submit_gate: Mutex::new(()),
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+@@ -1381,6 +1385,32 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_status_flags(dev: *mut NmV2Device) -> u32 {
++    if dev.is_null() {
++        return 0;
++    }
++    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    {
++        let d = unsafe { &*dev };
++        if let Some(sp_ptr) = d.status_page_ptr {
++            if let Some((flags, _, _, _)) =
++                XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++            {
++                return flags;
++            }
++        }
++    }
++    0
++}
++
++/// X1E reserves QUERY bit 10 for the Method 22 capability, not a 2-bit DPU mode.
++/// Use the live status flag and report only the narrow, enabled mode on this ABI.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_dpu_ubwc_scanout_mode(dev: *mut NmV2Device) -> i32 {
++    nm_v2_device_scanout_ubwc_enabled(dev) as i32
++}
++
+ fn resource_alloc_impl(
+     dev: *mut NmV2Device,
+     kind: u16,
+@@ -1971,7 +2001,11 @@ fn resource_create_view_impl(
+     let view_tok = NmResourceToken {
+         id: VIEW_TOKEN_TAG | seq,
+         generation: parent_desc.token.generation,
+-        kind: if view_kind == 0 {
++        // Preserve the IOSurface root identity across nested views. Sync uses the
++        // root's visibility contract and seed, not Shared buffer policy.
++        kind: if root_tok.kind == ResourceKind::ExternalIoSurface as u16 {
++            ResourceKind::ExternalIoSurface as u16
++        } else if view_kind == 0 {
+             ResourceKind::Texture2D as u16
+         } else {
+             view_kind
+@@ -3105,6 +3139,40 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_blit_copy_texture_rotated(
++    batch: *mut NmV2CommandBatch,
++    src_id: u64,
++    src_gen: u32,
++    src_kind: u16,
++    src_flags: u16,
++    dst_id: u64,
++    dst_gen: u32,
++    dst_kind: u16,
++    dst_flags: u16,
++    width: u32,
++    height: u32,
++    rot_mode: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || src_id == 0 || dst_id == 0 || rot_mode > 3 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        p.blit_copy_texture_rotated(
++            token_from_raw(src_id, src_gen, src_kind, src_flags),
++            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
++            width,
++            height,
++            rot_mode as u8,
++        );
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_bind_compute_pipeline(
+     batch: *mut NmV2CommandBatch,
+@@ -7490,7 +7558,7 @@ fn batch_commit_impl(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+-        let mut replacement = CommandPlan::new(
++        let mut replacement = CommandPlan::new_replacement(
+             next_id,
+             BackendKind::XnuAdreno,
+             0,
+@@ -7831,6 +7899,9 @@ fn batch_commit_impl(
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+ 
++        let Ok(_submit_gate) = d.submit_gate.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+@@ -7974,37 +8045,99 @@ fn batch_commit_impl(
+                 clean_roots.len()
+             );
+         }
+-        let mut clean_err: Option<(NmResourceToken, _)> = None;
++        // #95 backport for Yoga v59. There are no upstream Phase 1 pins here, so
++        // explicitly pin the mappings we will touch. This also covers a reset
++        // racing the unlocked clean, which only discards GPU leases.
++        let mut ranges = Vec::new();
+         for &(root_tok, managed_info) in &clean_roots {
+-            let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
++            let (off, bytes) = if managed_info.is_some() {
+                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+-                    Some(Some((s, e))) if e > s => (
+-                        g.backend.make_gpu_visible_range(root_tok, s, e - s),
+-                        e - s,
+-                    ),
+-                    _ => (g.backend.make_gpu_visible(root_tok), sz_bytes),
++                    Some(Some((s, e))) if e > s => (s, e - s),
++                    _ => (0, u64::MAX),
+                 }
+             } else {
+-                (g.backend.make_gpu_visible(root_tok), 0)
++                (0, u64::MAX)
+             };
+-            if let Err(e) = clean_res {
+-                clean_err = Some((root_tok, e));
+-                break;
+-            }
+-            g.root_dirty_byte_range.remove(&root_tok.id);
+-            if let Some((cur_gen, _)) = managed_info {
+-                g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
+-                g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
+-                g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
++            let range = match g.backend.prepare_gpu_visible_range(root_tok, off, bytes) {
++                Ok(range) => range,
++                Err(e) => {
++                    g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
++                    return NM_V2_ERR_BACKEND;
++                }
++            };
++            if range.is_some() || managed_info.is_some() {
++                let logical = managed_info.map_or(0, |(_, size)| size.saturating_sub(off).min(bytes));
++                ranges.push((root_tok, managed_info, range, logical,
++                    g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0)));
+             }
+         }
+         if clean_roots.capacity() <= 1024 {
+             clean_roots.clear();
+             g.clean_roots_scratch = clean_roots;
+         }
+-        if let Some((root_tok, e)) = clean_err {
+-            g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
+-            return NM_V2_ERR_BACKEND;
++        if ranges.iter().any(|r| r.2.is_some()) {
++            for (index, &(tok, _, _, _, _)) in ranges.iter().enumerate() {
++                if g.registry.pin_cpu_clean(tok).is_err() {
++                    // All acquired pins are still live under this same lock.
++                    for &(pinned, _, _, _, _) in &ranges[..index] {
++                        g.registry.unpin_cpu_clean(pinned);
++                    }
++                    g.last_error = "dcache clean: non-live root".to_string();
++                    return NM_V2_ERR_PLAN;
++                }
++            }
++            drop(g);
++            for &(_, _, range, _, _) in &ranges {
++                if let Some((ptr, len)) = range {
++                    // SAFETY: pin_cpu_clean prevents CPU unmap, including on a reset.
++                    unsafe { backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len); }
++                }
++            }
++            g = match d.inner.lock() {
++                Ok(guard) => guard,
++                Err(_) => return NM_V2_ERR_FAULT,
++            };
++            let mut freed = Vec::new();
++            for &(tok, _, _, _, _) in &ranges {
++                if g.registry.unpin_cpu_clean(tok) {
++                    freed.push(tok);
++                }
++            }
++            if !freed.is_empty() {
++                g.finish_retired_tokens(freed);
++            }
++            if g.backend.address_space_generation() != as_gen {
++                g.last_error = "address space changed during dcache clean".to_string();
++                return NM_V2_ERR_BACKEND;
++            }
++            d.drain_pending_cpu_writes(&mut g);
++        }
++        for &(tok, managed, range, logical, before) in &ranges {
++            if g.registry.get_live(tok).is_err() {
++                g.last_error = "dcache clean: root destroyed".to_string();
++                return NM_V2_ERR_PLAN;
++            }
++            // v59 telemetry counts logical managed ranges even on coherent hardware.
++            // Physical bytes are recorded only for non-empty maintenance operations.
++            let mut cleaned_bytes = logical;
++            if let Some((_, len)) = range {
++                g.backend.record_cpu_clean(len);
++            }
++            let after = g.root_cpu_write_gen.get(&tok.id).copied().unwrap_or(0);
++            if before != after {
++                // A concurrent didModifyRange must not be hidden by publishing the old clean.
++                if let Err(e) = g.backend.make_gpu_visible(tok) {
++                    g.last_error = format!("concurrent clean failed: {:?}", e);
++                    return NM_V2_ERR_BACKEND;
++                }
++                cleaned_bytes = cleaned_bytes.saturating_add(managed.map_or(0, |(_, bytes)| bytes));
++            }
++            g.root_dirty_byte_range.remove(&tok.id);
++            if managed.is_some() {
++                g.root_cleaned_cpu_gen.insert(tok.id, after);
++                g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
++                g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
++            }
+         }
+         if dump_commit {
+             eprintln!("[NM-V2-RUST] COMMIT-STEP2 make_gpu_visible done");
+@@ -8902,6 +9035,12 @@ mod tests {
+         let mut fence = 0u64;
+         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        // A replacement can still record and submit through the original handle.
++        let first = fence;
++        assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 8), NM_V2_OK);
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        assert!(fence > first);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+         nm_v2_batch_destroy(batch);
+         assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+         nm_v2_device_destroy(dev);
+@@ -9483,7 +9622,22 @@ mod tests {
+         assert!(fence > 0);
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+-        // 2. Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM (with explicit cache flags);
++        nm_v2_batch_destroy(batch);
++        nm_v2_device_destroy(dev);
++        // 2. Exercise both firmware contracts explicitly. No process-global env mutation.
++        for coherent in [false, true] {
++            let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++            if !coherent {
++                mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
++            }
++            let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
++            check_import_gmem_gate(dev, !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
++            nm_v2_device_destroy(dev);
++        }
++    }
++
++    fn check_import_gmem_gate(dev: *mut NmV2Device, explicit: bool) {
++        // Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM;
+         //    tight unpadded 3048x2032 (stride=12192) does NOT set GMEM_APPROVED_BY_BACKEND.
+         let mut aligned_backing = vec![0u8; 4096 * 256 + 4096];
+         let mut tight_backing = vec![0u8; 3048 * 4 * 2032 + 4096];
+@@ -9530,18 +9684,23 @@ mod tests {
+                 a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                 0
+             );
+-            assert_ne!(
+-                a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
+-                0
+-            );
++            if explicit {
++                assert_ne!(
++                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
++                    0
++                );
++            } else {
++                assert_eq!(
++                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
++                    0
++                );
++            }
+             assert_eq!(
+                 t_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                 0
+             );
+         }
+ 
+-        nm_v2_batch_destroy(batch);
+-        nm_v2_device_destroy(dev);
+     }
+ 
+     #[test]
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 806e591dc325a06782b3e493930eeb1919d7ac26..8894d259f42fc9b6f3251934eef5712953ec5496 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -217,6 +217,8 @@ enum NmCommandFlags {
+     NM_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
+     NM_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
+     NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
++    NM_CMD_FLAG_BLIT_ROTATE_SHIFT         = 8u,
++    NM_CMD_FLAG_BLIT_ROTATE_MASK          = 3u << 8u,
+ };
+ 
+ enum NmBatchFlags {
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index 1817746655ff7ceda3c90c757177073e6e7f1a31..d987abed9b8c7a1b16558b694e2510301be9ee05 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -228,6 +228,8 @@ pub mod command_flags {
+     pub const SAFE_SPLIT_POINT: u16 = 1 << 1;
+     pub const REQUIRES_CACHE_FLUSH: u16 = 1 << 2;
+     pub const REQUIRES_CACHE_INVALIDATE: u16 = 1 << 3;
++    pub const BLIT_ROTATE_SHIFT: u16 = 8;
++    pub const BLIT_ROTATE_MASK: u16 = 3 << 8;
+ }
+ 
+ pub mod batch_flags {
