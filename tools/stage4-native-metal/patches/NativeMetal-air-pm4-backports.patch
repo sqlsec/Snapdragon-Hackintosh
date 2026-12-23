@@ -496,7 +496,7 @@ index 5e1c16876ff871a2be811fd6656276c981f08c82..1652354007c10351da3fe7dcc9d64039
          // 3. Submit IB + wait + retire reclaims kernel IB BO!
          let nop_ib = [0x7010_0001u32, 0u32];
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b7e8263d4 100644
+index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..5fab4589d40aa280f30af5ca139c88c4e30617fa 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
 @@ -448,6 +448,7 @@ enum PlannedOp {
@@ -507,7 +507,36 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
      },
      BlitCopyBufferToTexture {
          src_buf: NmResourceToken,
-@@ -1999,6 +2000,17 @@ impl CommandPlan {
+@@ -552,6 +553,19 @@ pub struct CommandPlan {
+ 
+ impl CommandPlan {
+     pub fn new(batch_id: u64, backend_kind: BackendKind, feature_bits: u64, batch_flags: u32) -> Self {
++        let mut plan = Self::new_replacement(batch_id, backend_kind, feature_bits, batch_flags);
++        plan.ops = Vec::with_capacity(64);
++        plan
++    }
++
++    /// A committed batch normally drops the replacement without recording again.
++    /// Keep the same writable state but let Vec grow on the first new operation.
++    pub fn new_replacement(
++        batch_id: u64,
++        backend_kind: BackendKind,
++        feature_bits: u64,
++        batch_flags: u32,
++    ) -> Self {
+         Self {
+             batch_id,
+             backend_kind,
+@@ -560,7 +574,7 @@ impl CommandPlan {
+             active_pass_id: 0,
+             next_pass_id: 1,
+             active_pass_desc: None,
+-            ops: Vec::with_capacity(64),
++            ops: Vec::new(),
+             arenas: PlanArenas::default(),
+             explicit_leases: ResourceLeaseSet::default(),
+             pass_use_resources: BTreeMap::new(),
+@@ -1999,6 +2013,17 @@ impl CommandPlan {
          dst: NmResourceToken,
          width: u32,
          height: u32,
@@ -525,7 +554,7 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
      ) {
          self.explicit_leases.add(src, ACCESS_READ);
          self.explicit_leases.add(dst, ACCESS_WRITE);
-@@ -2007,6 +2019,7 @@ impl CommandPlan {
+@@ -2007,6 +2032,7 @@ impl CommandPlan {
              dst,
              width,
              height,
@@ -533,7 +562,7 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
          });
      }
  
-@@ -5193,6 +5206,7 @@ impl CommandPlan {
+@@ -5193,6 +5219,7 @@ impl CommandPlan {
                      dst,
                      width,
                      height,
@@ -541,7 +570,7 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
                  } => {
                      let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
                      let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
-@@ -5200,12 +5214,38 @@ impl CommandPlan {
+@@ -5200,12 +5227,38 @@ impl CommandPlan {
                      let dst_desc = resources[dst_idx as usize];
                      validate_ubwc_usage(&src_desc, 1)?;
                      validate_ubwc_usage(&dst_desc, 1)?;
@@ -581,7 +610,7 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
                      {
                          return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                      }
-@@ -5230,7 +5270,9 @@ impl CommandPlan {
+@@ -5230,7 +5283,9 @@ impl CommandPlan {
                      let cmd_idx = commands.len() as u32;
                      commands.push(NmCommandRecord {
                          opcode: CommandOpcode::BlitCopyTexture as u16,
@@ -592,8 +621,32 @@ index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..cce82acbecd5701d4926fa914bb9104b
                          pass_id: cur_pass_id,
                          resource_start: 0,
                          resource_count: 0,
+@@ -8713,3 +8768,23 @@ mod occlusion_query_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn x1e_replacement_plan_allocates_ops_only_on_reuse() {
++    let active = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++    assert!(active.ops.capacity() >= 64);
++    let mut replacement = CommandPlan::new_replacement(2, BackendKind::XnuAdreno, 0, 0);
++    assert_eq!(replacement.ops.capacity(), 0);
++    let token = NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 };
++    for index in 0..65u64 {
++        replacement.write_timestamp(token, index * 8);
++    }
++    assert_eq!(replacement.ops.len(), 65);
++    let capacity = replacement.ops.capacity();
++    replacement.reset_for_reuse(3, BackendKind::XnuAdreno, 0, 0);
++    assert!(replacement.ops.is_empty());
++    assert_eq!(replacement.ops.capacity(), capacity);
++    replacement.write_timestamp(token, 0);
++    assert_eq!(replacement.ops.len(), 1);
++}
 diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
-index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b53be7e05d 100644
+index 45282f75e49be8dc2d3a513072ccbf7541b78b48..a21f3b2122d6f22634fd7f2adcc1476cf88ab9e9 100644
 --- a/rust/metal-plan/src/resource.rs
 +++ b/rust/metal-plan/src/resource.rs
 @@ -171,6 +171,8 @@ impl LastUseFences {
@@ -605,7 +658,7 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
      pub active_leases: u32,
      /// Per-domain max in-flight fence (`(domain_kind << 32) | domain_id -> NmFenceToken`),
      /// preventing cross-queue fence ordering confusion during out-of-order retirement.
-@@ -285,16 +287,45 @@ impl BindlessDescriptorPool {
+@@ -285,16 +287,49 @@ impl BindlessDescriptorPool {
  
  /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
  /// owned by an in-flight command batch until GPU completion retires it.
@@ -614,7 +667,10 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
  pub struct ResourceLeaseSet {
 +    // The full key and accumulated access flags have to match. Never use a
 +    // slot containing another generation, a colliding resource or id zero.
-+    recent: [((u64, u32), u32); 256],
++    // Batches move by value through plan, wire, inflight and retirement.
++    // Keep the direct cache with the recycled lease set, not on these stacks.
++    // An empty replacement created by mem::take does not allocate.
++    recent: Option<Box<[(u64, u32, u32); 256]>>,
      leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
      tx_active: bool,
      tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
@@ -635,24 +691,25 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
 +    #[inline(always)]
 +    fn record_recent(&mut self, key: (u64, u32), mask: u32) {
 +        if key.0 != 0 {
-+            let slot = &mut self.recent[Self::recent_slot(key)];
-+            *slot = (key, mask);
++            let cache = self.recent.get_or_insert_with(|| Box::new([(0, 0, 0); 256]));
++            cache[Self::recent_slot(key)] = (key.0, key.1, mask);
 +        }
 +    }
 +
 +    #[inline]
 +    fn already_leased(&self, key: (u64, u32), mask: u32) -> bool {
-+        let (last, known) = self.recent[Self::recent_slot(key)];
-+        key.0 != 0 && key == last && (mask & known) == mask
++        let Some(cache) = &self.recent else { return false; };
++        let (id, generation, known) = cache[Self::recent_slot(key)];
++        id != 0 && key == (id, generation) && (mask & known) == mask
 +    }
 +
      pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
          Self {
-+            recent: [((0, 0), 0); 256],
++            recent: None,
              leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
              tx_active: false,
              tx_undo: Vec::with_capacity(undo_cap),
-@@ -320,27 +351,30 @@ impl ResourceLeaseSet {
+@@ -320,27 +355,30 @@ impl ResourceLeaseSet {
      pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
          debug_assert!(!self.tx_active);
          let key = (token.id, token.generation);
@@ -685,19 +742,19 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
      /// Drops every lease and any open transaction, keeping the undo log's capacity.
      pub fn clear(&mut self) {
          self.leases.clear();
-+        self.recent.fill(((0, 0), 0));
++        if let Some(cache) = &mut self.recent { cache.fill((0, 0, 0)); }
          self.tx_active = false;
          self.tx_undo.clear();
      }
-@@ -356,6 +390,7 @@ impl ResourceLeaseSet {
+@@ -356,6 +394,7 @@ impl ResourceLeaseSet {
      }
  
      pub fn rollback_tx(&mut self) {
-+        self.recent.fill(((0, 0), 0));
++        if let Some(cache) = &mut self.recent { cache.fill((0, 0, 0)); }
          self.tx_active = false;
          for (key, prev) in self.tx_undo.drain(..).rev() {
              match prev {
-@@ -569,6 +604,7 @@ impl ResourceRegistry {
+@@ -569,6 +608,7 @@ impl ResourceRegistry {
              ManagedResource {
                  descriptor,
                  state: ResourceLifecycleState::Live,
@@ -705,15 +762,15 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
                  active_leases: 0,
                  last_use_fences: LastUseFences::default(),
                  parent_token,
-@@ -770,6 +806,7 @@ impl ResourceRegistry {
+@@ -770,6 +810,7 @@ impl ResourceRegistry {
          requested: &ResourceLeaseSet,
      ) -> Result<ResourceLeaseSet, ResourceError> {
          let mut expanded = ResourceLeaseSet {
-+            recent: [((0, 0), 0); 256],
++            recent: None,
              leases: FxHashMap::with_capacity_and_hasher(requested.len(), Default::default()),
              tx_active: false,
              tx_undo: Vec::new(),
-@@ -857,6 +894,38 @@ impl ResourceRegistry {
+@@ -857,6 +898,38 @@ impl ResourceRegistry {
          Ok(())
      }
  
@@ -752,7 +809,7 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
      pub fn commit_prepared_leases(
          &mut self,
          expanded: &ResourceLeaseSet,
-@@ -897,7 +966,7 @@ impl ResourceRegistry {
+@@ -897,7 +970,7 @@ impl ResourceRegistry {
              ResourceLifecycleState::Live => {}
          }
  
@@ -761,7 +818,7 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
              entry.state = ResourceLifecycleState::Destroyed;
              if let Some(removed) = self.resources.remove(&token.id) {
                  if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
-@@ -937,6 +1006,7 @@ impl ResourceRegistry {
+@@ -937,6 +1010,7 @@ impl ResourceRegistry {
                      entry.last_use_fences.retain_unreached(&completed_fence);
                      if entry.state == ResourceLifecycleState::PendingDestroy
                          && entry.active_leases == 0
@@ -769,7 +826,7 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
                          && entry.last_use_fences.is_empty()
                      {
                          entry.state = ResourceLifecycleState::Destroyed;
-@@ -984,7 +1054,7 @@ impl ResourceRegistry {
+@@ -984,7 +1058,7 @@ impl ResourceRegistry {
          for (&id, entry) in &mut self.resources {
              entry.active_leases = 0;
              entry.last_use_fences.clear();
@@ -778,7 +835,7 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
                  entry.state = ResourceLifecycleState::Destroyed;
                  to_remove.push(id);
                  freed.push(entry.descriptor.token);
-@@ -1111,3 +1181,28 @@ impl ResourceRegistry {
+@@ -1111,3 +1185,77 @@ impl ResourceRegistry {
          }
      }
  }
@@ -807,8 +864,57 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..312dc9d52b1c7f908dbd6116844096b5
 +        for (t, mask) in set.iter() { assert_eq!(expected[&(t.id, t.generation)], mask); }
 +    }
 +}
++
++#[cfg(test)]
++#[test]
++fn x1e_lease_sets_stay_compact_across_move_clear_and_reuse() {
++    let mut active = ResourceLeaseSet::default();
++    let mut queued = Vec::with_capacity(256);
++    for id in 1..=256u64 {
++        let token = NmResourceToken { id, generation: 1, kind: 1, flags: 0 };
++        active.add(token, 1);
++        active.begin_tx();
++        active.add(token, 2);
++        active.rollback_tx();
++        queued.push(core::mem::take(&mut active));
++        assert!(active.is_empty());
++    }
++    // Bound the storage copied by value at the desktop inflight limit.
++    // A per-batch inline 256-slot cache would add 1.5 MiB to these moves.
++    assert!(core::mem::size_of_val(queued.as_slice()) <= 256 * 128);
++    for (i, mut retired) in queued.into_iter().enumerate() {
++        let token = NmResourceToken { id: i as u64 + 1, generation: 1, kind: 1, flags: 0 };
++        assert_eq!(retired.iter().next(), Some((token, 1)));
++        retired.add(token, 2);
++        assert_eq!(retired.iter().next(), Some((token, 3)));
++        let saved = retired.clone();
++        retired.clear();
++        retired.insert_no_tx(token, 1);
++        assert_eq!(retired.iter().next(), Some((token, 1)));
++        assert_eq!(saved.iter().next(), Some((token, 3)));
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn x1e_lease_cache_is_lazy_and_stays_with_the_recycled_set() {
++    let mut leases = ResourceLeaseSet::with_capacity(256, 32);
++    assert!(leases.recent.is_none());
++    let token = NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 };
++    leases.add(token, 1);
++    let cache = leases.recent.as_ref().unwrap().as_ptr();
++    let mut retired = core::mem::take(&mut leases);
++    assert!(leases.recent.is_none());
++    retired.clear();
++    retired.add(token, 2);
++    assert_eq!(retired.recent.as_ref().unwrap().as_ptr(), cache);
++    assert_eq!(retired.iter().next(), Some((token, 2)));
++    assert!(!retired.already_leased((1, 1), 1));
++    assert!(retired.already_leased((1, 1), 2));
++    assert!(!retired.already_leased((1, 2), 2));
++}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 8d02a9bfa045fbe827aba753ba30facffe380553..7b30bbf389f83c44e01d0fcc5286593d66889462 100644
+index 8d02a9bfa045fbe827aba753ba30facffe380553..d49a34969b30ff9b5f3a29ccc5e3799d73861c73 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -786,6 +786,9 @@ pub struct NmV2Device {
@@ -916,6 +1022,15 @@ index 8d02a9bfa045fbe827aba753ba30facffe380553..7b30bbf389f83c44e01d0fcc5286593d
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_batch_bind_compute_pipeline(
      batch: *mut NmV2CommandBatch,
+@@ -7490,7 +7558,7 @@ fn batch_commit_impl(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+-        let mut replacement = CommandPlan::new(
++        let mut replacement = CommandPlan::new_replacement(
+             next_id,
+             BackendKind::XnuAdreno,
+             0,
 @@ -7831,6 +7899,9 @@ fn batch_commit_impl(
          #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
          let seg_res = &borrowed_pm4.0;
@@ -1046,7 +1161,20 @@ index 8d02a9bfa045fbe827aba753ba30facffe380553..7b30bbf389f83c44e01d0fcc5286593d
          }
          if dump_commit {
              eprintln!("[NM-V2-RUST] COMMIT-STEP2 make_gpu_visible done");
-@@ -9483,7 +9616,22 @@ mod tests {
+@@ -8902,6 +9035,12 @@ mod tests {
+         let mut fence = 0u64;
+         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        // A replacement can still record and submit through the original handle.
++        let first = fence;
++        assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 8), NM_V2_OK);
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        assert!(fence > first);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+         nm_v2_batch_destroy(batch);
+         assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+         nm_v2_device_destroy(dev);
+@@ -9483,7 +9622,22 @@ mod tests {
          assert!(fence > 0);
          assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
  
@@ -1070,7 +1198,7 @@ index 8d02a9bfa045fbe827aba753ba30facffe380553..7b30bbf389f83c44e01d0fcc5286593d
          //    tight unpadded 3048x2032 (stride=12192) does NOT set GMEM_APPROVED_BY_BACKEND.
          let mut aligned_backing = vec![0u8; 4096 * 256 + 4096];
          let mut tight_backing = vec![0u8; 3048 * 4 * 2032 + 4096];
-@@ -9530,18 +9678,23 @@ mod tests {
+@@ -9530,18 +9684,23 @@ mod tests {
                  a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
                  0
              );
