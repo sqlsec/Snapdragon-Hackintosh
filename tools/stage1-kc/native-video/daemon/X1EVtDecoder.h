@@ -1017,6 +1017,7 @@ private:
 
     void workerLoop() {
         bool vpuDrainedForFin = false;
+        auto lastProgress = std::chrono::steady_clock::now();
         while (true) {
             uint32_t submitSlot = UINT32_MAX;
             std::vector<uint8_t> submitAu;
@@ -1048,7 +1049,11 @@ private:
                     vpuDrainedForFin = false;
                     sendStatusReply(cc("dfin"), req, 0);
                 } else if (finishWanted && submitSlot == UINT32_MAX && haveSubmitted && !vpuDrainedForFin) {
-                    needDrainForFin = true;
+                    // dfin can be followed by more pictures from the same GOP.
+                    // A hardware drain can discard their references. Let submitted
+                    // pictures complete normally, keeping one drain for a stalled VPU.
+                    needDrainForFin = std::chrono::steady_clock::now() - lastProgress >=
+                                      std::chrono::milliseconds(500);
                 }
             }
 
@@ -1060,6 +1065,7 @@ private:
                         if (f.token == submitToken) { f.submitted = true; break; }
                     }
                     ++totalSubmitted;
+                    lastProgress = std::chrono::steady_clock::now();
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {
                     std::lock_guard<std::mutex> lk(mu);
@@ -1077,6 +1083,7 @@ private:
             X1EVtVpuDecPollResp ev{};
             const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
             if (pr > 0) {
+                lastProgress = std::chrono::steady_clock::now();
                 uint32_t dfl = 1u;
                 bool matched = false;
                 uint64_t syncReq = 0;
