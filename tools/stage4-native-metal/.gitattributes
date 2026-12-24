@@ -1,5 +1,6 @@
 build-bundle-on-mac.sh text eol=lf
 photos/*.patch text eol=lf
+photos/frontend.patch whitespace=-blank-at-eol
 photos/*.sh text eol=lf
 photos/*.hpp text eol=lf
 photos/*.mm text eol=lf
@@ -7,3 +8,8 @@ photos/*.cpp text eol=lf
 prepare-sources-on-mac.sh text eol=lf
 patches/NativeMetal-x1e-compat.patch text eol=lf -whitespace
 probes/native-metal/* text eol=lf
+NativeMetal-depth-frontend.patch text eol=lf -whitespace
+patches/NativeMetal-x1e-v59.patch text eol=lf -whitespace
+patches/NativeMetal-air-x185.patch text eol=lf -whitespace
+patches/NativeMetal-depth-pm4.patch text eol=lf -whitespace
+patches/NativeMetal-x185.sha256 text eol=lf

@@ -828,6 +828,20 @@ inline bool is_existing_dir(const ProbeOps &ops, const std::string &path) {
     return ops.stat_fn(ops.ctx, path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// Check only a confirmed parent. Seatbelt can hide an ancestor while allowing its child.
+// Preserve the real create/write/unlink probe; access() alone never selects a cache.
+inline bool can_create_dir(const ProbeOps &ops, const std::string &dir) {
+    if (!ops.access_fn || !ops.stat_fn) return true;
+    auto slash = dir.rfind('/');
+    std::string parent = slash == std::string::npos ? "." : (slash ? dir.substr(0, slash) : "/");
+    struct stat st{};
+    if (ops.stat_fn(ops.ctx, parent.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return false; }
+        return ops.access_fn(ops.ctx, parent.c_str(), W_OK | X_OK) == 0;
+    }
+    return true;
+}
+
 inline bool mkdir_p_ops(const ProbeOps &ops, const std::string &dir, mode_t mode, int *out_err) {
     if (dir.empty()) return false;
     const std::string clean = strip_trailing_slashes(dir);
@@ -846,7 +860,7 @@ inline bool mkdir_p_ops(const ProbeOps &ops, const std::string &dir, mode_t mode
             const std::string part = clean.substr(pos, end - pos);
             cur = (cur.empty() || cur == "/") ? (cur + part) : (cur + "/" + part);
             if (!is_existing_dir(ops, cur)) {
-                if (ops.mkdir_fn(ops.ctx, cur.c_str(), mode) != 0) {
+                if (!can_create_dir(ops, cur) || ops.mkdir_fn(ops.ctx, cur.c_str(), mode) != 0) {
                     const int e = errno;
                     if (e != EEXIST) {
                         // Tolerate EPERM/EROFS on already-existing ancestor dirs where stat may fail,
@@ -1091,14 +1105,16 @@ inline CacheTarget select_cache_target_impl(const CacheEnvInputs &in,
             const std::string metal_dir = join_path(cand, "com.apple.metal");
             const std::string pack_dir = join_path(metal_dir, "x1e-nmv2-v1");
 
-            (void)ops.mkdir_fn(ops.ctx, cand.c_str(), 0700);
-            if (ops.mkdir_fn(ops.ctx, metal_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            auto prepare = [&](const std::string &path) {
+                if (detail::is_existing_dir(ops, path)) return true;
+                if (!detail::can_create_dir(ops, path)) return false;
+                return ops.mkdir_fn(ops.ctx, path.c_str(), 0700) == 0 || errno == EEXIST ||
+                       detail::is_existing_dir(ops, path);
+            };
+            (void)prepare(cand);
+            if (!prepare(metal_dir) || !prepare(pack_dir)) {
                 last_err = errno;
-                if (!detail::is_existing_dir(ops, metal_dir)) continue;
-            }
-            if (ops.mkdir_fn(ops.ctx, pack_dir.c_str(), 0700) != 0 && errno != EEXIST) {
-                last_err = errno;
-                if (!detail::is_existing_dir(ops, pack_dir)) continue;
+                continue;
             }
 
             int err = 0;

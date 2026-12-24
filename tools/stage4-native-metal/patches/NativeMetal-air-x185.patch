@@ -1,0 +1,703 @@
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -701,13 +701,16 @@
+             meta_.bindings.push_back(vb);
+         }
+ 
+-        if (mip_write_tex_index_ >= 0) {
++        // Layout::append validates reflection in descriptor allocation order.
++        // Texture indices are arbitrary (e.g. the shader writes 67 before 3).
++        for (uint32_t i = 0; i < mip_write_count_; ++i) {
++            const uint32_t t = mip_write_order_[i];
+             NmAirBinding mb{};
+             mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
+             mb.access = NM_AIR_ACCESS_WRITE;
+-            mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
++            mb.metal_index = t;
+             mb.desc_set = stage_desc_set();
+-            mb.desc_slot = 232u;
++            mb.desc_slot = mip_write_base_[t];
+             mb.buffer_size = 16u;
+             std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
+             meta_.bindings.push_back(mb);
+@@ -727,7 +730,14 @@
+     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
+     bool uses_buffer_va_table_ = false;
+     uint32_t imageblock_stride_ = 0;
+-    int32_t mip_write_tex_index_ = -1;
++    // Preserve the original table for the first texture. Two more fit below it,
++    // above framebuffer fetch. Further tables follow all argument buffer slots.
++    uint8_t mip_write_order_[128]{};
++    uint16_t mip_write_base_[128]{};
++    uint32_t mip_write_count_ = 0;
++    static constexpr uint32_t mip_base(uint32_t n) {
++        return n < 3u ? 232u - 16u * n : 1280u + (n - 3u) * 16u;
++    }
+     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
+     nir_builder b_{};
+     LoweredReflectionMeta meta_;
+@@ -3123,27 +3133,28 @@
+ 
+     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
+     // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
+-    // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
++    // texture, select its own runtime-populated table of 16 mip descriptors.
+     nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod) {
+         uint64_t lod_const = 0;
+         if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+             return make_tex_bindless_handle(p);
+         }
+-        if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
+-            if (mip_write_tex_index_ < 0) {
+-                mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
+-            } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
+-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                     "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
++        if (opts_.bindless && p.kind == PtrKind::Texture && entry_.stage == AirStage::Compute) {
++            if (p.metal_index >= 128u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid compute mip texture index");
+                 return nullptr;
++            }
++            uint16_t &base = mip_write_base_[p.metal_index];
++            if (!base) {
++                mip_write_order_[mip_write_count_] = static_cast<uint8_t>(p.metal_index);
++                base = static_cast<uint16_t>(mip_base(mip_write_count_++));
+             }
+             meta_.uses_bindless = true;
+             nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, 15));
+-            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
++            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, base));
+         }
+         return make_tex_bindless_handle(p);
+     }
+-
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -265,7 +265,10 @@
+ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
+     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+     *out_compiler = nullptr;
+-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
++    // Retain the exact X1-85 id for Mesa, but use the gen2 preamble policy.
++    const bool x185 = chip_id == UINT32_C(0x43050c01);
++    const bool gen2 = x185 || chip_id == NM_AIR_CHIP_ADRENO_740;
++    if (!gen2 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+         return NM_AIR_ERR_UNSUPPORTED_CHIP;
+     }
+ 
+@@ -284,14 +287,14 @@
+     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
+     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
+     ctx->dev_info.props.load_shader_consts_via_preamble = false;
+-    if (alias_rt_disabled()) {
++    if (x185 || alias_rt_disabled()) {
+         ctx->dev_info.props.has_alias_rt = false;
+     }
+     if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
+         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+-    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
++    } else if (gen2 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+@@ -312,7 +315,7 @@
+     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
+     if (!preamble_consts_disabled() &&
+         (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+-         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
++         (gen2 && a740_preamble_consts_enabled()))) {
+         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
+     }
+     struct ir3_compiler_options opts{};
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -2436,33 +2436,141 @@
+     }
+ }
+ 
+-// A read-only buffer load may be reordered when nothing in the shader writes memory
+-// (a write through another binding could alias it). Optional opt-in NM_AIR_RO_SSBO_ISAM=1
+-// allows per-slot promotion of explicitly ACCESS_NON_WRITEABLE loads on unwritten slots
+-// when there are no device barriers or unknown/global writes (default OFF for alias soundness).
+-void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+-    static const bool s_optin_per_slot = []() {
+-        const char *e = std::getenv("NM_AIR_RO_SSBO_ISAM");
+-        return e && e[0] == '1';
+-    }();
++static bool def_depends_on_workgroup_xy(const nir_def *d,
++                                        uint32_t comp_mask,
++                                        std::unordered_set<uint64_t> &visited,
++                                        int depth) {
++    if (!d || comp_mask == 0u) return false;
++    if (depth > 32) return true;
++    const uint64_t key =
++        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d)) << 4) |
++        static_cast<uint64_t>(comp_mask & 0xFu);
++    if (!visited.insert(key).second) return false;
++
++    const nir_instr *ins = nir_def_instr(d);
++    if (!ins) return true;
++    switch (ins->type) {
++        case nir_instr_type_load_const:
++        case nir_instr_type_undef:
++            return false;
++        case nir_instr_type_phi:
++            return true;
++        case nir_instr_type_intrinsic: {
++            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
++            switch (intr->intrinsic) {
++                case nir_intrinsic_load_workgroup_id:
++                case nir_intrinsic_load_global_invocation_id:
++                    return (comp_mask & 0x3u) != 0u;
++                case nir_intrinsic_load_local_invocation_id:
++                case nir_intrinsic_load_local_invocation_index:
++                case nir_intrinsic_load_subgroup_invocation:
++                case nir_intrinsic_load_workgroup_size:
++                case nir_intrinsic_load_num_workgroups:
++                case nir_intrinsic_load_ubo:
++                case nir_intrinsic_load_preamble:
++                    return false;
++                default:
++                    return true;
++            }
++        }
++        case nir_instr_type_alu: {
++            const nir_alu_instr *alu = nir_instr_as_alu(ins);
++            const nir_op_info &info = nir_op_infos[alu->op];
++            for (unsigned i = 0; i < info.num_inputs; ++i) {
++                uint32_t src_mask = 0u;
++                if (info.input_sizes[i] > 0) {
++                    const unsigned lim = std::min<unsigned>(info.input_sizes[i], 4u);
++                    for (unsigned c = 0; c < lim; ++c) {
++                        src_mask |= (1u << (alu->src[i].swizzle[c] & 3u));
++                    }
++                } else {
++                    const unsigned lim = std::min<unsigned>(d->num_components, 4u);
++                    for (unsigned c = 0; c < lim; ++c) {
++                        if (comp_mask & (1u << c)) {
++                            src_mask |= (1u << (alu->src[i].swizzle[c] & 3u));
++                        }
++                    }
++                }
++                if (def_depends_on_workgroup_xy(alu->src[i].src.ssa, src_mask, visited, depth + 1)) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        default:
++            return true;
++    }
++}
++
++void promote_readonly_ssbo_can_reorder(nir_shader *nir, bool post_unroll = false) {
++    const char *env = std::getenv("NM_AIR_RO_SSBO_ISAM");
++    const bool allow_disjoint_ro_isam = (!env || !env[0] || env[0] != '0');
++    const char *env_unw = std::getenv("NM_AIR_RO_SSBO_UNWRITTEN");
++    const bool allow_unwritten_ro_isam = allow_disjoint_ro_isam && (!env_unw || !env_unw[0] || env_unw[0] != '0');
++    const char *env_maxc = std::getenv("NM_AIR_RO_SSBO_ISAM_MAX_COMP");
++    bool has_env_maxc = false;
++    uint32_t max_isam_comp_env = 1u;
++    if (env_maxc && env_maxc[0]) {
++        const unsigned long v = std::strtoul(env_maxc, nullptr, 10);
++        if (v >= 1ul && v <= 4ul) {
++            max_isam_comp_env = static_cast<uint32_t>(v);
++            has_env_maxc = true;
++        }
++    }
++    const char *env_fp32_maxc = std::getenv("NM_AIR_RO_SSBO_ISAM_FP32_MAX_COMP");
++    uint32_t fp32_max_comp_env = 2u;
++    if (env_fp32_maxc && env_fp32_maxc[0]) {
++        const unsigned long v = std::strtoul(env_fp32_maxc, nullptr, 10);
++        if (v >= 1ul && v <= 4ul) {
++            fp32_max_comp_env = static_cast<uint32_t>(v);
++        }
++    }
++    const char *env_fp16_out = std::getenv("NM_AIR_RO_SSBO_ISAM_FP16_OUTSIDE_LOOP");
++    const bool allow_fp16_outside_loop = (!env_fp16_out || !env_fp16_out[0] || env_fp16_out[0] != '0');
++    const char *env_fp32_nosh = std::getenv("NM_AIR_RO_SSBO_ISAM_FP32_NOSHARED");
++    const bool allow_fp32_noshared = (env_fp32_nosh && env_fp32_nosh[0] == '1');
++    const char *env_fp32_loop_nosh = std::getenv("NM_AIR_RO_SSBO_ISAM_FP32_LOOP_NOSHARED");
++    const bool allow_fp32_loop_noshared = (!env_fp32_loop_nosh || !env_fp32_loop_nosh[0] || env_fp32_loop_nosh[0] != '0');
++    const char *env_fp32_small_v4 = std::getenv("NM_AIR_RO_SSBO_ISAM_FP32_SMALL_VEC4");
++    const bool allow_fp32_small_vec4 = (env_fp32_small_v4 && env_fp32_small_v4[0] == '1');
++    const char *env_vec4_max = std::getenv("NM_AIR_RO_SSBO_ISAM_FP32_VEC4_MAX_LOADS");
++    uint32_t fp32_vec4_max_loads = 3u;
++    if (env_vec4_max && env_vec4_max[0]) {
++        fp32_vec4_max_loads = static_cast<uint32_t>(std::strtoul(env_vec4_max, nullptr, 10));
++    }
++    const char *env_wg_inv = std::getenv("NM_AIR_RO_SSBO_ISAM_WG_INVARIANT");
++    const bool allow_wg_inv_isam = (env_wg_inv && env_wg_inv[0] == '1');
++
+     bool has_any_write = false;
+     bool has_device_barrier = false;
+-    bool has_unknown_write = false;
++    bool has_global_or_unknown_store = false;
++    bool shader_uses_wg_xy = false;
++    bool uses_shared_mem = (nir->info.shared_size > 0);
++    uint32_t fp32_vec4_ro_loads = 0u;
+     uint64_t written_ssbo_slots = 0ULL;
+ 
+-    nir_foreach_function_impl (impl, nir) {
+-        nir_foreach_block (block, impl) {
+-            nir_foreach_instr (instr, block) {
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+-                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                 switch (intr->intrinsic) {
++                    case nir_intrinsic_load_ssbo:
++                        if (intr->def.bit_size == 32u && intr->def.num_components == 4u) {
++                            ++fp32_vec4_ro_loads;
++                        }
++                        break;
++                    case nir_intrinsic_load_workgroup_id:
++                    case nir_intrinsic_load_global_invocation_id:
++                        shader_uses_wg_xy = true;
++                        break;
+                     case nir_intrinsic_store_ssbo: {
+                         has_any_write = true;
+                         uint32_t slot = 0u;
+                         if (extract_const_ssbo_slot(intr->src[1], slot)) {
+                             written_ssbo_slots |= (1ULL << slot);
+                         } else {
+-                            has_unknown_write = true;
++                            has_global_or_unknown_store = true;
+                         }
+                         break;
+                     }
+@@ -2473,7 +2581,7 @@
+                         if (extract_const_ssbo_slot(intr->src[0], slot)) {
+                             written_ssbo_slots |= (1ULL << slot);
+                         } else {
+-                            has_unknown_write = true;
++                            has_global_or_unknown_store = true;
+                         }
+                         break;
+                     }
+@@ -2483,7 +2591,7 @@
+                         if (try_extract_va_table_slot(intr->src[1].ssa, va_slot)) {
+                             written_ssbo_slots |= (1ULL << va_slot);
+                         } else {
+-                            has_unknown_write = true;
++                            has_global_or_unknown_store = true;
+                         }
+                         break;
+                     }
+@@ -2491,12 +2599,18 @@
+                     case nir_intrinsic_global_atomic:
+                     case nir_intrinsic_global_atomic_swap:
+                         has_any_write = true;
+-                        has_unknown_write = true;
++                        has_global_or_unknown_store = true;
++                        break;
++                    case nir_intrinsic_load_shared:
++                    case nir_intrinsic_store_shared:
++                    case nir_intrinsic_shared_atomic:
++                    case nir_intrinsic_shared_atomic_swap:
++                        uses_shared_mem = true;
+                         break;
+                     case nir_intrinsic_image_store:
++                    case nir_intrinsic_bindless_image_store:
+                     case nir_intrinsic_image_atomic:
+                     case nir_intrinsic_image_atomic_swap:
+-                    case nir_intrinsic_bindless_image_store:
+                     case nir_intrinsic_bindless_image_atomic:
+                     case nir_intrinsic_bindless_image_atomic_swap:
+                         has_any_write = true;
+@@ -2514,32 +2628,60 @@
+             }
+         }
+     }
+-    if (has_any_write && (!s_optin_per_slot || has_device_barrier || has_unknown_write)) {
++
++    if (has_any_write &&
++        (!allow_disjoint_ro_isam || has_device_barrier || has_global_or_unknown_store)) {
+         return;
+     }
+-    nir_foreach_function_impl (impl, nir) {
+-        nir_foreach_block (block, impl) {
+-            nir_foreach_instr (instr, block) {
++
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                 if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                 const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+-                // Respect explicit LSU-routed SSBO loads (ssbo_mode=3 for TP-saturated Fragment shaders
+-                // tagged ACCESS_COHERENT without ACCESS_CAN_REORDER so Mesa ir3 emits hardware-bounds-checked
+-                // LSU `ldib.b.untyped.1d.*` instead of TP `isam.v`).
+-                if (acc & ACCESS_COHERENT) continue;
+-                if (has_any_write) {
+-                    if (!(acc & ACCESS_NON_WRITEABLE)) continue;
+-                    uint32_t slot = 0u;
+-                    if (!extract_const_ssbo_slot(intr->src[0], slot) ||
+-                        (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
+-                        continue;
+-                    }
+-                }
+-                if (!(acc & ACCESS_CAN_REORDER) || !(acc & ACCESS_NON_WRITEABLE)) {
+-                    nir_intrinsic_set_access(
+-                        intr,
+-                        static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
++                // Respect the compiler's explicit LSU route and volatile accesses.
++                if (acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) continue;
++                if (!(acc & ACCESS_CAN_REORDER) && ((acc & ACCESS_NON_WRITEABLE) || allow_unwritten_ro_isam)) {
++                    if (has_any_write || !(acc & ACCESS_NON_WRITEABLE)) {
++                        uint32_t slot = 0u;
++                        if (!extract_const_ssbo_slot(intr->src[0], slot) ||
++                            (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
++                            continue;
++                        }
++                        uint32_t eff_max_comp = 1u;
++                        if (has_env_maxc) {
++                            eff_max_comp = max_isam_comp_env;
++                        } else if (intr->def.bit_size <= 16u) {
++                            eff_max_comp = (allow_fp16_outside_loop || block_is_inside_any_loop(block)) ? 4u : 1u;
++                        } else if (intr->def.bit_size == 32u) {
++                            if (allow_fp32_noshared && !uses_shared_mem &&
++                                fp32_vec4_ro_loads <= fp32_vec4_max_loads) {
++                                eff_max_comp = 4u;
++                            } else if (post_unroll && allow_fp32_loop_noshared && !uses_shared_mem &&
++                                       ((block_is_inside_any_loop(block) && fp32_vec4_ro_loads <= 8u) ||
++                                        (allow_fp32_small_vec4 && fp32_vec4_ro_loads <= 2u))) {
++                                eff_max_comp = 4u;
++                            } else if (allow_wg_inv_isam &&
++                                       nir->info.stage == MESA_SHADER_COMPUTE &&
++                                       shader_uses_wg_xy &&
++                                       !block_is_inside_any_loop(block)) {
++                                std::unordered_set<uint64_t> wg_vis;
++                                eff_max_comp = def_depends_on_workgroup_xy(intr->src[1].ssa, 1u, wg_vis, 0)
++                                    ? (uses_shared_mem ? 1u : fp32_max_comp_env)
++                                    : 4u;
++                            } else {
++                                eff_max_comp = uses_shared_mem ? 1u : fp32_max_comp_env;
++                            }
++                        } else {
++                            eff_max_comp = fp32_max_comp_env;
++                        }
++                        if (intr->def.num_components > eff_max_comp) {
++                            continue;
++                        }
++                    }
++                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+                 }
+             }
+         }
+@@ -3764,6 +3906,277 @@
+     if (!cf_list_has_only_simple_alu_or_const(nir_cf_node_as_block(prev_if))) return false;
+     out_bottom_tested = false;
+     return true;
++}
++
++bool opt_flatten_ro_ine_guard_in_loops(nir_shader *nir) {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NM_AIR_FLATTEN_RO_INE_IF");
++        return !e || !e[0] || e[0] != '0';
++    }();
++    static const bool s_debug = []() {
++        const char *e = std::getenv("NM_AIR_DEBUG_FLATTEN");
++        return e && e[0] == '1';
++    }();
++    if (!s_enable || nir->info.stage != MESA_SHADER_COMPUTE) return false;
++
++    bool has_device_barrier = false;
++    bool has_unknown_write = false;
++    uint64_t written_ssbo_slots = 0ULL;
++
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                switch (intr->intrinsic) {
++                    case nir_intrinsic_store_ssbo: {
++                        uint32_t slot = 0u;
++                        if (extract_const_ssbo_slot(intr->src[1], slot)) {
++                            written_ssbo_slots |= (1ULL << slot);
++                        } else {
++                            has_unknown_write = true;
++                        }
++                        break;
++                    }
++                    case nir_intrinsic_ssbo_atomic:
++                    case nir_intrinsic_ssbo_atomic_swap: {
++                        uint32_t slot = 0u;
++                        if (extract_const_ssbo_slot(intr->src[0], slot)) {
++                            written_ssbo_slots |= (1ULL << slot);
++                        } else {
++                            has_unknown_write = true;
++                        }
++                        break;
++                    }
++                    case nir_intrinsic_store_global: {
++                        uint32_t va_slot = 0u;
++                        if (try_extract_va_table_slot(intr->src[1].ssa, va_slot)) {
++                            written_ssbo_slots |= (1ULL << va_slot);
++                        } else {
++                            has_unknown_write = true;
++                        }
++                        break;
++                    }
++                    case nir_intrinsic_store_global_ir3:
++                    case nir_intrinsic_global_atomic:
++                    case nir_intrinsic_global_atomic_swap:
++                        has_unknown_write = true;
++                        break;
++                    case nir_intrinsic_barrier: {
++                        const uint32_t modes = static_cast<uint32_t>(nir_intrinsic_memory_modes(intr));
++                        if (modes & (nir_var_mem_ssbo | nir_var_mem_global)) {
++                            has_device_barrier = true;
++                        }
++                        break;
++                    }
++                    default:
++                        break;
++                }
++            }
++        }
++    }
++    (void)has_device_barrier;
++    if (has_unknown_write) return false;
++
++    std::function<bool(struct exec_list *)> cf_list_has_device_barrier = [&](struct exec_list *lst) -> bool {
++        foreach_list_typed(nir_cf_node, node, node, lst) {
++            if (node->type == nir_cf_node_block) {
++                nir_block *blk = nir_cf_node_as_block(node);
++                nir_foreach_instr(ins, blk) {
++                    if (ins->type != nir_instr_type_intrinsic) continue;
++                    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
++                    if (intr->intrinsic == nir_intrinsic_barrier) {
++                        const uint32_t modes = static_cast<uint32_t>(nir_intrinsic_memory_modes(intr));
++                        if (modes & (nir_var_mem_ssbo | nir_var_mem_global)) {
++                            return true;
++                        }
++                    }
++                }
++            } else if (node->type == nir_cf_node_if) {
++                nir_if *nif = nir_cf_node_as_if(node);
++                if (cf_list_has_device_barrier(&nif->then_list) ||
++                    cf_list_has_device_barrier(&nif->else_list)) {
++                    return true;
++                }
++            } else if (node->type == nir_cf_node_loop) {
++                nir_loop *nested = nir_cf_node_as_loop(node);
++                if (cf_list_has_device_barrier(&nested->body)) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    };
++
++    auto is_ine_guard_for_body = [](nir_def *cond_ssa, bool body_is_then) -> bool {
++        bool negated = false;
++        nir_def *cur = cond_ssa;
++        for (int depth = 0; depth < 4 && cur; ++depth) {
++            nir_instr *ci = nir_def_instr(cur);
++            if (!ci || ci->type != nir_instr_type_alu) return false;
++            nir_alu_instr *calu = nir_instr_as_alu(ci);
++            if (calu->op == nir_op_inot && calu->src[0].swizzle[0] == 0) {
++                negated = !negated;
++                cur = calu->src[0].src.ssa;
++                continue;
++            }
++            if (calu->op == nir_op_ine) {
++                return (body_is_then != negated);
++            }
++            if (calu->op == nir_op_ieq) {
++                return (body_is_then == negated);
++            }
++            return false;
++        }
++        return false;
++    };
++
++    bool any_progress = false;
++    unsigned flattened_count = 0u;
++    nir_foreach_function_impl(impl, nir) {
++        std::vector<nir_loop *> loops;
++        collect_loops_in_cf_list(&impl->body, loops, true);
++        if (loops.empty()) continue;
++
++        bool impl_changed = false;
++        nir_builder b = nir_builder_create(impl);
++
++        for (nir_loop *loop : loops) {
++            if (cf_list_has_device_barrier(&loop->body)) continue;
++            std::vector<nir_if *> candidate_ifs;
++            foreach_list_typed(nir_cf_node, node, node, &loop->body) {
++                if (node->type == nir_cf_node_if) {
++                    candidate_ifs.push_back(nir_cf_node_as_if(node));
++                }
++            }
++            for (nir_if *nif : candidate_ifs) {
++                if (exec_list_length(&nif->then_list) != 1 ||
++                    exec_list_length(&nif->else_list) != 1) {
++                    continue;
++                }
++                nir_cf_node *tn = exec_node_data(nir_cf_node, exec_list_get_head(&nif->then_list), node);
++                nir_cf_node *en = exec_node_data(nir_cf_node, exec_list_get_head(&nif->else_list), node);
++                if (!tn || tn->type != nir_cf_node_block ||
++                    !en || en->type != nir_cf_node_block) {
++                    continue;
++                }
++                nir_block *tb = nir_cf_node_as_block(tn);
++                nir_block *eb = nir_cf_node_as_block(en);
++                const bool t_empty = exec_list_is_empty(&tb->instr_list);
++                const bool e_empty = exec_list_is_empty(&eb->instr_list);
++                if (t_empty == e_empty) continue;
++
++                const bool body_is_then = e_empty;
++                nir_block *body_blk = body_is_then ? tb : eb;
++                nir_block *empty_blk = body_is_then ? eb : tb;
++
++                if (!is_ine_guard_for_body(nif->condition.ssa, body_is_then)) continue;
++
++                bool body_ok = true;
++                unsigned ssbo_loads = 0u;
++                unsigned nonconst_instrs = 0u;
++                nir_foreach_instr(ins, body_blk) {
++                    if (ins->type == nir_instr_type_jump ||
++                        ins->type == nir_instr_type_call ||
++                        ins->type == nir_instr_type_tex ||
++                        ins->type == nir_instr_type_phi) {
++                        body_ok = false;
++                        break;
++                    }
++                    if (ins->type == nir_instr_type_intrinsic) {
++                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
++                        if (intr->intrinsic == nir_intrinsic_load_ssbo) {
++                            uint32_t slot = 0u;
++                            if (!extract_const_ssbo_slot(intr->src[0], slot) ||
++                                (written_ssbo_slots & (1ULL << slot)) != 0ULL) {
++                                body_ok = false;
++                                break;
++                            }
++                            ++ssbo_loads;
++                        } else if (intr->intrinsic == nir_intrinsic_load_global) {
++                            uint32_t va_slot = 0u;
++                            if (!try_extract_va_table_slot(intr->src[0].ssa, va_slot) ||
++                                va_slot >= 64u ||
++                                (written_ssbo_slots & (1ULL << va_slot)) != 0ULL) {
++                                body_ok = false;
++                                break;
++                            }
++                            ++ssbo_loads;
++                        } else if (intr->intrinsic != nir_intrinsic_load_ubo &&
++                                   intr->intrinsic != nir_intrinsic_load_ubo_vec4) {
++                            body_ok = false;
++                            break;
++                        }
++                    }
++                    if (ins->type != nir_instr_type_load_const &&
++                        ins->type != nir_instr_type_undef) {
++                        ++nonconst_instrs;
++                    }
++                }
++                if (!body_ok || ssbo_loads == 0u || ssbo_loads > 2u ||
++                    nonconst_instrs < 1u || nonconst_instrs > 32u) {
++                    continue;
++                }
++
++                nir_cf_node *next_cf = nir_cf_node_next(&nif->cf_node);
++                if (!next_cf || next_cf->type != nir_cf_node_block) continue;
++                nir_block *after_if_blk = nir_cf_node_as_block(next_cf);
++
++                bool phis_ok = true;
++                nir_foreach_phi(phi, after_if_blk) {
++                    if (exec_list_length(&phi->srcs) != 2) {
++                        phis_ok = false;
++                        break;
++                    }
++                    bool has_body_pred = false, has_empty_pred = false;
++                    nir_foreach_phi_src(ps, phi) {
++                        if (ps->pred == body_blk) has_body_pred = true;
++                        else if (ps->pred == empty_blk) has_empty_pred = true;
++                    }
++                    if (!has_body_pred || !has_empty_pred) {
++                        phis_ok = false;
++                        break;
++                    }
++                }
++                if (!phis_ok) continue;
++
++                nir_def *cond_ssa = nif->condition.ssa;
++                nir_foreach_instr_safe(ins, body_blk) {
++                    nir_instr_move(nir_before_cf_node(&nif->cf_node), ins);
++                }
++
++                nir_foreach_phi_safe(phi, after_if_blk) {
++                    nir_def *val_body = nullptr;
++                    nir_def *val_empty = nullptr;
++                    nir_foreach_phi_src(ps, phi) {
++                        if (ps->pred == body_blk) val_body = ps->src.ssa;
++                        else if (ps->pred == empty_blk) val_empty = ps->src.ssa;
++                    }
++                    nir_def *then_val = body_is_then ? val_body : val_empty;
++                    nir_def *else_val = body_is_then ? val_empty : val_body;
++                    b.cursor = nir_before_cf_node(&nif->cf_node);
++                    nir_def *sel = nir_bcsel(&b, cond_ssa, then_val, else_val);
++                    nir_def_rewrite_uses(&phi->def, sel);
++                    nir_instr_remove(&phi->instr);
++                }
++
++                nir_cf_node_remove(&nif->cf_node);
++                impl_changed = true;
++                any_progress = true;
++                ++flattened_count;
++            }
++        }
++
++        if (impl_changed) {
++            (void)nir_progress(true, impl, nir_metadata_none);
++        }
++    }
++    if (s_debug && flattened_count > 0u) {
++        std::fprintf(stderr, "[NM_AIR_FLATTEN] shader=%s flattened=%u\n",
++                     (nir->info.name && nir->info.name[0]) ? nir->info.name : "<anon>",
++                     flattened_count);
++    }
++    return any_progress;
+ }
+ 
+ bool opt_partial_unroll_4x(nir_shader *nir) {
+@@ -11215,6 +11628,20 @@
+             lsr_or_unroll_changed = true;
+             opt_loop_strength_reduction(nir);
+         }
++        if (opt_flatten_ro_ine_guard_in_loops(nir)) {
++            lsr_or_unroll_changed = true;
++            for (int iter = 0; iter < 2; ++iter) {
++                bool p = false;
++                p |= nir_opt_copy_prop(nir);
++                p |= nir_opt_constant_folding(nir);
++                p |= nir_opt_algebraic(nir);
++                p |= nir_opt_dce(nir);
++                p |= nir_opt_cse(nir);
++                p |= nir_opt_dead_cf(nir);
++                p |= nir_opt_remove_phis(nir);
++                if (!p) break;
++            }
++        }
+         if (opt_partial_unroll_4x(nir)) {
+             lsr_or_unroll_changed = true;
+             opt_loop_strength_reduction(nir);
+@@ -11246,7 +11673,7 @@
+     }
+ 
+     auto run_post_unroll_frontend_tail = [compiler](nir_shader *s) {
+-        promote_readonly_ssbo_can_reorder(s);
++        promote_readonly_ssbo_can_reorder(s, true);
+         mark_readonly_global_loads(s);
+         peel_global_const_offset(s);
+         rewrite_disjoint_ior_to_iadd(s);
