@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
 MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Intel x86_64; Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,patches/NativeMetal-x185.sha256,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -30,6 +30,10 @@ BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ -x /opt/homebrew/bin/brew ] && ec
 export PATH="$HOME/x1e-native-metal/venv/bin:$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/bin:$HOME/.cargo/bin:$PATH"
 WORK="$HOME/x1e-native-metal"
 SRC="$WORK/src"
+if ! (cd "$SRC" && shasum -a 256 -c "$WORK/NativeMetal-x185.sha256" >/dev/null); then
+  echo "NativeMetal source mismatch. Save local edits and refresh with prepare-sources-on-mac.sh --force." >&2
+  exit 1
+fi
 MESA_SRC="$WORK/mesa"
 MESA_BLD="$WORK/build-mesa-arm64e"
 OBJ="$WORK/build-bundle/obj"
@@ -60,6 +64,7 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup,X1EMipWrite,X1EFreeWakeup}.hpp "$OBJ/"
+(cd "$OBJ" && git apply --whitespace=nowarn "$WORK/NativeMetal-depth-frontend.patch")
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   mkdir -p "$OBJ/photos"
