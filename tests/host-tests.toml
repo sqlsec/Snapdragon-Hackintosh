@@ -124,6 +124,16 @@ paths = [
 command = "python3 -m unittest tools/macos/test_dynamic_island.py -v"
 timeout = 60
 
+[[test]]
+id = "menubar-logo"
+description = "Menu bar Apple glyph replacement (SFNS.ttf U+F8FF) tool tests"
+paths = [
+  "tools/macos/menubar_logo.py",
+  "tools/macos/test_menubar_logo.py",
+]
+command = "python3 -m unittest tools/macos/test_menubar_logo.py -v"
+timeout = 60
+
  [[test]]
  id = "bootargs-len"
  description = "UniXNU boot-args fit 1023-byte XNU BOOT_LINE_LENGTH limit (PR #26 / UX-17)"

@@ -19,6 +19,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 6. [Build the bootloader and kernel](#6-build-the-bootloader-and-kernel)
    - [6.2 On-demand Dynamic Island](#dynamic-island)
    - [6.3 Lower menu bar](#compact-menubar)
+   - [6.4 Replace the menu bar Apple logo](#menubar-logo)
 7. [Deploy and boot](#7-deploy-and-boot)
    - [7.1 Lossless incremental updates and rollback](#incremental-update)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
@@ -388,6 +389,52 @@ sudo reboot
 ```
 
 The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. After a system upgrade, generate fresh output from the new system volume. Options such as `--island-scale` and `--depth` adjust the shape, but only the defaults have been tested.
+
+<a id="menubar-logo"></a>
+
+### 6.4 Optional: replace the menu bar Apple logo
+
+**Measured** on the Yoga Slim 7x (macOS 27.3 26C62). The top-left menu-bar Apple is the `U+F8FF` title of the menu item drawn by the system font, not the `Apple` image in `SystemAppearance.bundle/Contents/Resources/Assets.car`. On 27.3, `+[NSMenuBarImpl appleMenuItem]` is an `NSMenuItem` whose title is `U+F8FF` with `image = nil`; `NSMenuBarItemView` draws it with `.AppleSystemUIFont` (`.SFNS-Regular`, 20 pt) from `/System/Library/Fonts/SFNS.ttf`.
+
+The [script](../../tools/macos/menubar_logo.py) reads only your own `SFNS.ttf`. It checks its SHA-256 against the 26C62 original, replaces only the `U+F8FF` (`uniF8FF`, glyph id 2601) outline in a copy, keeps the advance width and all other 2,953 glyphs unchanged, and writes `build/menubar-logo/SFNS.ttf` with `SHA256SUMS`. The repository contains no Apple font and the output stays local. No trust cache or signature change is needed; `mount -uw /` makes the System volume writable until the next reboot (measured). This changes only the font glyph; the model name in About This Mac comes from the device tree and is not changed by this step.
+
+**On the Mac, while preparing the image** (mount the System volume read-write as in 6.3; the same mount point can be shared):
+
+```bash
+SYS="$PWD/build/menubar-system"
+python3 tools/macos/menubar_logo.py --system "$SYS"
+sudo install -o root -g wheel -m 644 build/menubar-logo/SFNS.ttf "${SYS:?}/System/Library/Fonts/SFNS.ttf" &&
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**On an installed machine (in the Yoga's macOS Terminal).** Build from the running system, back up the original, replace it and reboot:
+
+```bash
+python3 tools/macos/menubar_logo.py --system /
+font=/System/Library/Fonts/SFNS.ttf
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/MenuBarLogo-$os_build-orig" &&
+sudo mkdir -m 700 "$backup" &&
+sudo cp -p "$font" "$backup/SFNS.ttf" &&
+sudo cmp "$font" "$backup/SFNS.ttf" &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 build/menubar-logo/SFNS.ttf "$font" &&
+sudo reboot
+```
+
+**Check and roll back.** After the reboot, the top-left menu-bar logo should be the Arch mark. `shasum -a 256 "$font"` should match the `SFNS.ttf` line in `build/menubar-logo/SHA256SUMS`. Run the script with `--check` to validate the source without writing. To restore the original:
+
+```bash
+font=/System/Library/Fonts/SFNS.ttf
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/MenuBarLogo-$os_build-orig" &&
+sudo test -f "$backup/SFNS.ttf" &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 "$backup/SFNS.ttf" "$font" &&
+sudo reboot
+```
+
+The restored hash should match `original/SFNS.ttf` in `SHA256SUMS`. Regenerate the output from the new System volume after a macOS update.
 
 ## 7. Deploy and boot
 

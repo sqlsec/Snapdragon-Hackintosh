@@ -19,6 +19,7 @@
 6. [建置開機程式與核心](#6-建置開機程式與核心)
    - [6.2 靈動島按需顯示](#dynamic-island)
    - [6.3 壓低選單列](#compact-menubar)
+   - [6.4 替換選單列 Apple 圖示](#menubar-logo)
 7. [部署並開機](#7-部署並開機)
    - [7.1 無損增量更新與回退](#incremental-update)
 8. [進入桌面後的設定](#8-進入桌面後的設定)
@@ -367,6 +368,52 @@ sudo reboot
 ```
 
 恢復後的雜湊應與 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升級系統後請依新系統卷宗重新產生檔案。`--island-scale`、`--depth` 等參數可以微調形狀，但只有預設值經過實測。
+
+<a id="menubar-logo"></a>
+
+### 6.4 選配：替換選單列 Apple 圖示
+
+**26C62 實測**（Yoga Slim 7x，macOS 27.3）。選單列左上角的 Apple 是選單項目的 `U+F8FF` 標題由系統字型繪製，不是 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的 `Apple` 圖片。27.3 下 `+[NSMenuBarImpl appleMenuItem]` 回傳標題為 `U+F8FF`、`image = nil` 的 `NSMenuItem`；`NSMenuBarItemView` 用 `.AppleSystemUIFont`（`.SFNS-Regular`，20 pt）繪製，字型檔為 `/System/Library/Fonts/SFNS.ttf`。
+
+[腳本](../../tools/macos/menubar_logo.py)只讀取你本機的 `SFNS.ttf`。腳本先用 SHA-256 核對 26C62 原檔，再只在副本中替換 `U+F8FF`（`uniF8FF`，glyph id 2601）輪廓，保持 advance 寬度與其餘 2,953 個 glyph 不變，結果寫入 `build/menubar-logo/SFNS.ttf` 與 `SHA256SUMS`。儲存庫不含任何 Apple 字型，產物只留在本地。不需要改信任快取或簽章；實測本專案的開機方式下 `mount -uw /` 可暫時改寫系統卷宗，重新開機後恢復唯讀。此步驟只改字型 glyph；「關於本機」裡的機型名稱來自裝置樹，不受此步驟影響。
+
+**在 Mac 上製作映像（第 4.2 步寫入磁碟前）**。仿照第 6.3 節以讀寫方式掛載 System 卷宗（也可共用同一掛載點）後執行：
+
+```bash
+SYS="$PWD/build/menubar-system"
+python3 tools/macos/menubar_logo.py --system "$SYS"
+sudo install -o root -g wheel -m 644 build/menubar-logo/SFNS.ttf "${SYS:?}/System/Library/Fonts/SFNS.ttf" &&
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**已安裝的機器（在 Yoga 的 macOS 終端機裡）**。從執行中的系統產生產物，備份原字型、替換並重新開機：
+
+```bash
+python3 tools/macos/menubar_logo.py --system /
+font=/System/Library/Fonts/SFNS.ttf
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/MenuBarLogo-$os_build-orig" &&
+sudo mkdir -m 700 "$backup" &&
+sudo cp -p "$font" "$backup/SFNS.ttf" &&
+sudo cmp "$font" "$backup/SFNS.ttf" &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 build/menubar-logo/SFNS.ttf "$font" &&
+sudo reboot
+```
+
+**驗證與回退**。重新開機後左上角選單列圖示應變成 Arch。`shasum -a 256 "$font"` 的結果應與 `build/menubar-logo/SHA256SUMS` 中 `SFNS.ttf` 一行一致。`--check` 可在不寫入的情況下校驗來源字型。要恢復原狀：
+
+```bash
+font=/System/Library/Fonts/SFNS.ttf
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/MenuBarLogo-$os_build-orig" &&
+sudo test -f "$backup/SFNS.ttf" &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 "$backup/SFNS.ttf" "$font" &&
+sudo reboot
+```
+
+恢復後的雜湊應與 `SHA256SUMS` 中 `original/SFNS.ttf` 一行一致。升級系統後請依新系統卷宗重新產生產物。
 
 ## 7. 部署並開機
 
