@@ -151,7 +151,7 @@ int main(void)
         assert(px4k <= 68ull * 1048576ull);
     }
 
-    /* 4K VP9 (8/10-bit) and 4K AV1 (8-bit) decoder buffer sizing assertions */
+    /* 4K VP9 (8/10-bit) and 4K AV1 (8/10-bit) decoder buffer sizing assertions */
     {
         X1EHfiDecBufSizes dvp9_8, dvp9_10, dav1;
         assert(x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_VP9, 3840u, 2176u, 8u, 9u, &dvp9_8));
@@ -168,6 +168,13 @@ int main(void)
         assert(dav1.non_comv_bytes == 0u && dav1.partial_bytes > 0u && dav1.comv_bytes > 0u);
         assert(dav1.persist_bytes == 1865728u && dav1.bitstream_bytes == 7077888u);
         assert(dav1.total_bytes < 864ull * 1048576ull);
+
+        X1EHfiDecBufSizes ten;
+        assert(x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_AV1, 3840u, 2176u, 10u, 11u, &ten));
+        assert(ten.stride == 7680u && ten.raw_bytes == 25067520u);
+        assert(ten.dpb_bytes > dav1.dpb_bytes && ten.dpb_bytes == dvp9_10.dpb_bytes);
+        assert(ten.total_bytes < 864ull * 1048576ull);
+        assert(!x1e_hfi_calc_dec_buf_sizes(X1E_HFI_CODEC_DEC_AV1, 3840u, 2176u, 12u, 11u, &ten));
 
         assert(X1E_HFI_BUF_FW_FLAG_PSC_LAST == 0x20000000u);
         assert(X1E_HFI_PROP_AV1_FILM_GRAIN_PRESENT == 0x03000180u);
