@@ -451,6 +451,430 @@ static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == x1e_mip::afterTier1);""")
 """ + anchor)
 
 
+def guard_wait_and_post_seal_handlers(text):
+    """Match Apple _MTLCommandBuffer waitUntil* / post-seal handler / active-encoder sync.
+
+    1. Never auto-commit an uncommitted command buffer inside -waitUntilScheduled or
+       -waitUntilCompleted (e.g., Weather/VFX Main Thread waiting on UIScene background
+       while com.apple.vfx.runtime-thread is still encoding an open render pass).
+    2. Never fire a late public -addCompletedHandler: asynchronously after completion
+       has already sealed (prevents MPSAutoCache's MPSCommandBufferImageCache from being
+       removed from userDictionary and freed mid-MPSImageGaussianBlur), while keeping
+       __waitUntilCompletedAsync: post-seal delivery intact.
+    3. Synchronize -commit / -commitAndWaitUntilSubmitted / -_executeCommitOnSubmitQueue
+       against active Render, Parallel, Compute, and Blit encoders, and register active
+       render encoders before nm_v2_batch_begin_render_pass_*.
+    """
+    text = replace_once(
+        text,
+        """- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (!block) return;
+    MTLCommandBufferHandler copied = [block copy];
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
+    NMV2_LOCK(self) {
+        if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+        [_completedHandlers addObject:copied];
+        if (_compHandlersSealed && !_compDrainerActive) {
+            _compDrainerActive = YES;
+            launchDrainer = YES;
+            cbQ = _resolvedCallbackQueue;
+        }
+    }
+    if (launchDrainer) {
+        [self _runCompletedDrainerOnQueue:cbQ];
+    }
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
+    [self addScheduledHandler:handler];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
+    [self addCompletedHandler:handler];
+}""",
+        """- (void)_addCompletedHandler:(MTLCommandBufferHandler)block allowPostSeal:(BOOL)allowPostSeal {
+    if (!block) return;
+    MTLCommandBufferHandler copied = [block copy];
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
+    NMV2_LOCK(self) {
+        if (_compHandlersSealed) {
+            if (!allowPostSeal) {
+                return;
+            }
+            if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+            [_completedHandlers addObject:copied];
+            if (!_compDrainerActive) {
+                _compDrainerActive = YES;
+                launchDrainer = YES;
+                cbQ = _resolvedCallbackQueue;
+            }
+        } else {
+            if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+            [_completedHandlers addObject:copied];
+        }
+    }
+    if (launchDrainer) {
+        [self _runCompletedDrainerOnQueue:cbQ];
+    }
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    [self _addCompletedHandler:block allowPostSeal:NO];
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
+    [self addScheduledHandler:handler];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
+    [self _addCompletedHandler:handler allowPostSeal:YES];
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+        """- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)waitUntilCompleted {
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+        """- (void)waitUntilCompleted {
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+    )
+
+    text = replace_once(
+        text,
+        "    BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder\n",
+        """    BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    std::atomic<uint32_t> _activeEncoderTotalAtomic;
+    uint32_t _activeRenderEncCount;
+    uint32_t _activeParallelEncCount;
+    uint32_t _activeComputeEncCount;
+    uint32_t _activeBlitEncCount;
+    BOOL _activeEncoderOwnerValid;
+    pthread_t _activeEncoderOwnerThread;
+""",
+    )
+
+    text = replace_once(
+        text,
+        """@interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+}""",
+        """@interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    BOOL _ended;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """@interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    MTLDispatchType _dispatchType;""",
+        """@interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    BOOL _ended;
+    MTLDispatchType _dispatchType;""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)_executeCommitOnSubmitQueue {
+    // Inline and worker submits hold the same per-queue execution token.""",
+        """- (void)_executeCommitOnSubmitQueue {
+    [self _waitForActiveEncodersBeforeCommit];
+    // Inline and worker submits hold the same per-queue execution token.""",
+    )
+
+    text = replace_once(
+        text,
+        """    _gpuTsState = 2u;
+}
+- (void)commit {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+        """    _gpuTsState = 2u;
+}
+- (void)_beginActiveEncoderKind:(uint32_t)kind {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (kind == 0u) _activeRenderEncCount += 1u;
+    else if (kind == 1u) _activeParallelEncCount += 1u;
+    else if (kind == 2u) _activeComputeEncCount += 1u;
+    else _activeBlitEncCount += 1u;
+    if (_activeParallelEncCount == 0u) {
+        _activeEncoderOwnerThread = pthread_self();
+        _activeEncoderOwnerValid = YES;
+    }
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount +
+                           _activeComputeEncCount + _activeBlitEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveEncoderKind:(uint32_t)kind {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (kind == 0u && _activeRenderEncCount > 0u) _activeRenderEncCount -= 1u;
+    else if (kind == 1u && _activeParallelEncCount > 0u) _activeParallelEncCount -= 1u;
+    else if (kind == 2u && _activeComputeEncCount > 0u) _activeComputeEncCount -= 1u;
+    else if (kind == 3u && _activeBlitEncCount > 0u) _activeBlitEncCount -= 1u;
+    const uint32_t nonParallel = _activeRenderEncCount + _activeComputeEncCount + _activeBlitEncCount;
+    if (nonParallel == 0u) _activeEncoderOwnerValid = NO;
+    const uint32_t total = nonParallel + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_waitForActiveEncodersBeforeCommit {
+    if (__builtin_expect(_activeEncoderTotalAtomic.load(std::memory_order_acquire) == 0u, 1)) return;
+    if (!_waitCond) return;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
+    [_waitCond lock];
+    while (_activeRenderEncCount > 0u || _activeParallelEncCount > 0u ||
+           _activeComputeEncCount > 0u || _activeBlitEncCount > 0u) {
+        if (_activeParallelEncCount == 0u && _activeEncoderOwnerValid &&
+            pthread_equal(_activeEncoderOwnerThread, pthread_self())) {
+            break;
+        }
+        if (![_waitCond waitUntilDate:deadline]) break;
+    }
+    [_waitCond unlock];
+}
+- (void)commit {
+    [self _waitForActiveEncodersBeforeCommit];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (BOOL)commitAndWaitUntilSubmitted {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+        """- (BOOL)commitAndWaitUntilSubmitted {
+    [self _waitForActiveEncodersBeforeCommit];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    return enc;
+}""",
+        """- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_ended = NO;
+    [self _beginActiveEncoderKind:3u];
+    return enc;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_dispatchType = dispatchType;
+    enc->_csBindlessDirty = YES;
+    return enc;
+}""",
+        """- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_ended = NO;
+    enc->_dispatchType = dispatchType;
+    enc->_csBindlessDirty = YES;
+    [self _beginActiveEncoderKind:2u];
+    return enc;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """    penc->_ended = NO;
+    return (id<MTLParallelRenderCommandEncoder>)penc;""",
+        """    penc->_ended = NO;
+    [self _beginActiveEncoderKind:1u];
+    return (id<MTLParallelRenderCommandEncoder>)penc;""",
+    )
+
+    text = replace_once(
+        text,
+        """    const int32_t rc = hasVisDesc
+        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+              &visDesc)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    if (rc != NM_V2_OK) {
+        nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        nm_v2_diag_logf("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        NMV2_LOCK(self) {
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex failed");
+        }
+        return nil;
+    }""",
+        """    [self _beginActiveEncoderKind:0u];
+    const int32_t rc = hasVisDesc
+        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+              &visDesc)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    if (rc != NM_V2_OK) {
+        [self _endActiveEncoderKind:0u];
+        nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        nm_v2_diag_logf("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        NMV2_LOCK(self) {
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex failed");
+        }
+        return nil;
+    }""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)endEncoding {}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {""",
+        """- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:3u];
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {""",
+    )
+
+    text = replace_once(
+        text,
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+@end
+
+@implementation NMV2ComputeCommandEncoder""",
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)dealloc {
+    if (!_ended) {
+        [self endEncoding];
+    }
+}
+@end
+
+@implementation NMV2ComputeCommandEncoder""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)endEncoding {
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _boundTransientBuffers[i] = nil;
+    }
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {""",
+        """- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _boundTransientBuffers[i] = nil;
+    }
+    if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:2u];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {""",
+    )
+
+    text = replace_once(
+        text,
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+@end
+
+@implementation NMV2RenderCommandEncoder""",
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)dealloc {
+    if (!_ended) {
+        [self endEncoding];
+    }
+}
+@end
+
+@implementation NMV2RenderCommandEncoder""",
+    )
+
+    text = replace_once(
+        text,
+        """    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }
+    const uint32_t pendingCopyCount = _singleSampleResolveCount;""",
+        """    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }
+    struct RenderTailGuard {
+        NMV2CommandBuffer *cb;
+        ~RenderTailGuard() { if (cb) [cb _endActiveEncoderKind:0u]; }
+    } renderTailGuard{_cmdBuf};
+    const uint32_t pendingCopyCount = _singleSampleResolveCount;""",
+    )
+
+    text = replace_once(
+        text,
+        """    if (!cb || !desc) return;
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];""",
+        """    if (!cb || !desc) {
+        if (cb) [cb _endActiveEncoderKind:1u];
+        return;
+    }
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
+    } guard{cb};
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];""",
+    )
+    return text
+
+
 def prepare(source, output):
     if source.resolve() == output.resolve():
         raise ValueError("请使用独立输出目录")
@@ -460,6 +884,7 @@ def prepare(source, output):
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
     text = wait_for_cg_surface_writes(text)
+    text = guard_wait_and_post_seal_handlers(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
