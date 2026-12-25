@@ -464,6 +464,8 @@ For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), o
 
 For a display alone, install the two display helpers above and select `macos-dp`. For USB4 storage or ThunderboltIP, prepare the 26C60 kernel and trust cache in section 6.1. On Linux, substitute your **read-only** Windows mount for `/mnt/windows-ro` and use the following KC build command in place of the one in 6.1. The firmware stays in the local `build/` directory.
 
+During display sleep or system sleep, the external display stops output and resumes with the existing layout after wake. Plugging in an external display while the displays are off keeps the trained link and starts output once the display powers back on.
+
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
 X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh

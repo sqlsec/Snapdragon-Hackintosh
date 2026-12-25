@@ -441,6 +441,8 @@ sudo tools/deploy-esp.sh
 
 只接螢幕時，先依上表安裝兩個顯示輔助程式，再選 `macos-dp`。使用 USB4 外接盒或 ThunderboltIP 網路橋接時，先依 6.1 節準備 26C60 核心與信任快取。在 Linux 下將 `/mnt/windows-ro` 換成自己的 Windows **唯讀**掛載點，將 6.1 節的 KC 建置指令換成下方指令。擷取的韌體存放在本機 `build/` 目錄。
 
+顯示器睡眠或系統睡眠時，外接螢幕會同步停止輸出，喚醒後恢復原有佈局；息屏期間熱插外接螢幕會保留已訓練的連結，等顯示恢復後再輸出畫面。
+
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
 X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
