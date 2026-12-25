@@ -1,0 +1,571 @@
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -80,6 +80,15 @@
+  * NW_WIFI_SCAN_FREQUENCIES_MAX: the caller scans every channel instead. */
+ #define NW_WIFI_SCAN_FREQUENCIES_MAX 64
+ int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
++/* As nw_wifi_scan_frequencies with up to NW_WIFI_SCAN_NAMES_MAX names: every name is carried in the probe requests (an
++ * access point that hides its SSID answers only a probe that names it).  names[k] is 32 bytes, lengths[k] is 1..32;
++ * *serial receives the scan's serial (optional).  Returns 0 when accepted (including merged/queued behind a running scan)
++ * or -errno. */
++#define NW_WIFI_SCAN_NAMES_MAX 9
++int nw_wifi_scan_frequencies_names(const uint8_t (*names)[32], const uint8_t *lengths, size_t name_count,
++                                   const uint32_t *mhz, size_t count, uint32_t *serial);
++/* The last radio scan serial whose scan ended (all earlier serials ended with it), 0 before the first completion. */
++uint32_t nw_wifi_scan_done_serial(void);
+ int nw_wifi_bss_count(void);
+ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the
+                                                                           * network was last heard, sleep included; 0 for the joined one */
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -44,12 +44,17 @@
+   return (u64)((s64)stamp + lead);
+ }
+ struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
+-                   u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
++                   u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count;
++                   u8 scan_names[NW_WIFI_SCAN_NAMES_MAX][32];
++                   u8 scan_name_lengths[NW_WIFI_SCAN_NAMES_MAX];
++                   u8 scan_name_count;
++                   u32 scan_serial; };
+ static struct ui_request ui;
+ static struct ui_request queued_scan;
+ static struct { bool pending, enabled; unsigned revision; } radio;
+ static u64 scan_deadline;
+ static bool scan_waiting, active_scan_unscoped;
++static u32 scan_serial_next, scan_serial_active, scan_serial_done;
+ static u64 join_deadline;
+ static bool join_waiting;
+ #define NW_TX_RING_SLOTS 2048u
+@@ -310,11 +315,79 @@
+   sta_high_throughput_until_ms = 0;
+   sta_bulk_throughput_until_ms = 0;
+ }
++static void note_scan_done_locked(u32 serial) {
++  if (serial && (int32_t)(serial - scan_serial_done) > 0)
++    __atomic_store_n(&scan_serial_done, serial, __ATOMIC_RELEASE);
++}
++static void end_scan_request_locked(struct ui_request *request) {
++  if (request->operation == NW_CONTROL_SCAN_REQUEST && request->scan_serial)
++    note_scan_done_locked(request->scan_serial);
++  memzero_explicit(request, sizeof(*request));
++}
++static void clear_queued_scan_locked(void) {
++  if (queued_scan.operation == NW_CONTROL_SCAN_REQUEST && queued_scan.scan_serial) {
++    note_scan_done_locked(queued_scan.scan_serial);
++    scan_ack_pending = true;
++  }
++  memzero_explicit(&queued_scan, sizeof(queued_scan));
++}
++/* A join, a leave or a power change takes the radio: the running scan's serial must end as well, so the front end owes
++ * and posts its SCAN_DONE rather than waiting for a scan the radio will never report. */
++static void cancel_active_scan_locked(void) {
++  if (scan_serial_active) {
++    note_scan_done_locked(scan_serial_active);
++    scan_serial_active = 0;
++    scan_ack_pending = true;
++  }
++  if (scan_waiting) {
++    scan_waiting = false;
++    scan_ack_pending = true;
++  }
++  active_scan_unscoped = false;
++}
++static void scan_request_fill_locked(struct ui_request *dst, const u8 (*names)[32], const u8 *lengths, size_t name_count,
++                                     const u32 *mhz, size_t count, u32 serial, bool merge) {
++  if (!merge) memzero_explicit(dst, sizeof(*dst));
++  dst->operation = NW_CONTROL_SCAN_REQUEST;
++  dst->scan_serial = serial;
++  for (size_t i = 0; i < name_count && i < NW_WIFI_SCAN_NAMES_MAX; ++i) {
++    if (!lengths[i] || lengths[i] > 32 || !names) continue;
++    bool have = false;
++    for (u8 k = 0; k < dst->scan_name_count && !have; ++k)
++      have = dst->scan_name_lengths[k] == lengths[i] && !memcmp(dst->scan_names[k], names[i], lengths[i]);
++    if (have) continue;
++    if (dst->scan_name_count == NW_WIFI_SCAN_NAMES_MAX) break;
++    const u8 k = dst->scan_name_count++;
++    dst->scan_name_lengths[k] = lengths[i];
++    memset(dst->scan_names[k], 0, sizeof dst->scan_names[k]);
++    memcpy(dst->scan_names[k], names[i], lengths[i]);
++  }
++  /* count 0 asks for every supported channel; otherwise keep the requested frequencies (a pending request's list is replaced
++   * by a targeted request, and two scoped requests are merged; an overflow widens to every channel instead of truncating). */
++  if (count == 0) {
++    dst->scan_frequency_count = 0;
++  } else if (dst->scan_frequency_count == 0) {
++    const u8 n = count > NW_WIFI_SCAN_FREQUENCIES_MAX ? NW_WIFI_SCAN_FREQUENCIES_MAX : (u8)count;
++    dst->scan_frequency_count = n;
++    for (u8 i = 0; i < n; ++i) dst->scan_frequencies[i] = mhz[i];
++  } else {
++    bool overflow = false;
++    for (size_t i = 0; i < count && !overflow; ++i) {
++      bool have = false;
++      for (u8 k = 0; k < dst->scan_frequency_count && !have; ++k) have = dst->scan_frequencies[k] == mhz[i];
++      if (have) continue;
++      if (dst->scan_frequency_count == NW_WIFI_SCAN_FREQUENCIES_MAX) overflow = true;
++      else dst->scan_frequencies[dst->scan_frequency_count++] = mhz[i];
++    }
++    if (overflow) dst->scan_frequency_count = 0;
++  }
++}
+ static void promote_queued_scan_locked(void) {
+   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
+-      !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
++      !radio.enabled || radio.pending || (status.state >= NW_STA_AUTH && status.state < NW_STA_UP)) return;
+   ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
+-  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
++  active_scan_unscoped = !ui.scan_frequency_count && !ui.scan_name_count;
++  scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
+ }
+ static void event(unsigned operation, int result, const struct nw_control_view *view) {
+   if (stopping) return;
+@@ -324,6 +397,8 @@
+     if (dev) { scan_snapshot(dev); channels_snapshot(dev); }
+     lx_shared_spin_lock(&boundary_lock);
+     scan_waiting = false; active_scan_unscoped = false;
++    note_scan_done_locked(scan_serial_active);
++    scan_serial_active = 0;
+     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
+     promote_queued_scan_locked();
+     sync_p2p_coex_locked();
+@@ -386,8 +461,8 @@
+     bool notify = status.state == NW_STA_UP;
+     bool failed_join = join_waiting; join_waiting = false;
+     if ((notify || failed_join || status.state >= NW_STA_AUTH) && !ui.operation) {
+-      memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+-      memzero_explicit(&queued_scan, sizeof(queued_scan));
++      end_scan_request_locked(&ui); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
++      clear_queued_scan_locked();
+     }
+     clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
+     sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+@@ -401,6 +476,8 @@
+   case NW_CONTROL_REPORT_RESULT:
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SCAN_REQUEST) {
+       scan_waiting = false; active_scan_unscoped = false;
++      note_scan_done_locked(scan_serial_active);
++      scan_serial_active = 0;
+       if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
+       promote_queued_scan_locked();
+       sync_p2p_coex_locked();
+@@ -426,6 +503,7 @@
+   bss_count = rx_drops = 0; scan_ack_pending = false;
+   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
+   scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
++  scan_serial_next = scan_serial_active = scan_serial_done = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   memset(&p2p_vdevs, 0, sizeof(p2p_vdevs));
+   memset(&p2p_coex, 0, sizeof(p2p_coex)); p2p_coex.radio_enabled = true;
+@@ -462,44 +540,72 @@
+   nw_cfg80211_observe(&callbacks);
+   return 0;
+ }
+-int nw_wifi_scan(const u8 *ssid, size_t length) { return nw_wifi_scan_frequencies(ssid, length, NULL, 0); }
+-int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {
+-  if (length > 32 || (length && !ssid) || count > NW_WIFI_SCAN_FREQUENCIES_MAX || (count && !mhz)) return -EINVAL;
++uint32_t nw_wifi_scan_done_serial(void) {
++  return __atomic_load_n(&scan_serial_done, __ATOMIC_ACQUIRE);
++}
++int nw_wifi_scan_frequencies_names(const u8 (*names)[32], const u8 *lengths, size_t name_count,
++                                   const u32 *mhz, size_t count, u32 *serial_out) {
++  if (serial_out) *serial_out = 0;
++  if (name_count > NW_WIFI_SCAN_NAMES_MAX || (name_count && (!names || !lengths)) ||
++      count > NW_WIFI_SCAN_FREQUENCIES_MAX || (count && !mhz)) return -EINVAL;
++  for (size_t i = 0; i < name_count; i++) if (!lengths[i] || lengths[i] > 32) return -EINVAL;
+   for (size_t i = 0; i < count; i++) if (mhz[i] < 2400 || mhz[i] > 7125) return -EINVAL;
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
++  u32 serial = scan_serial_next + 1u;
++  if (!serial) serial = 1u;
+   if (scan_waiting) {
+-    /* Never drop a targeted UI scan behind an unassociated all-band scan. */
+-    if (count && status.state < NW_STA_AUTH) {
+-      if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
+-        ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
+-        ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
+-        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 12000;
+-      } else if (active_scan_unscoped) {
+-        memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
+-        queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
+-        queued_scan.scan_frequency_count = count; for (size_t i = 0; i < count; i++) queued_scan.scan_frequencies[i] = mhz[i];
+-      }
++    /* Never drop a named/targeted scan behind a running scan: pool it into an unsent request, or queue it behind the one
++     * in flight (allowed while associated too, so a hidden-network probe works on a settled link). */
++    if (ui.operation == NW_CONTROL_SCAN_REQUEST) {
++      scan_serial_next = serial;
++      scan_request_fill_locked(&ui, names, lengths, name_count, mhz, count, serial, true);
++      active_scan_unscoped = !ui.scan_frequency_count && !ui.scan_name_count;
++      scan_deadline = lx_now_ms() + 12000;
++      if (serial_out) *serial_out = serial;
++    } else {
++      const bool merge = queued_scan.operation == NW_CONTROL_SCAN_REQUEST;
++      if (!merge) memzero_explicit(&queued_scan, sizeof(queued_scan));
++      scan_serial_next = serial;
++      scan_request_fill_locked(&queued_scan, names, lengths, name_count, mhz, count, serial, merge);
++      if (serial_out) *serial_out = serial;
+     }
+-    lx_shared_spin_unlock(&boundary_lock); return 0;
++    lx_shared_spin_unlock(&boundary_lock);
++    return 0;
+   }
+   if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {
+-    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
+-    ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
+-    ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
++    scan_serial_next = serial;
++    scan_request_fill_locked(&ui, names, lengths, name_count, mhz, count, serial, false);
+     memzero_explicit(&queued_scan, sizeof(queued_scan));
+-    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 12000;
++    scan_waiting = true;
++    active_scan_unscoped = !ui.scan_frequency_count && !ui.scan_name_count;
++    scan_deadline = lx_now_ms() + 12000;
+     sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SCAN);
+-  } else scan_ack_pending = true;
+-  lx_shared_spin_unlock(&boundary_lock); return 0;
++    if (serial_out) *serial_out = serial;
++  } else {
++    /* A join/disconnect/power request owns the UI slot: keep its ordering, acknowledge no scan serial (caller answers from
++     * the held list). */
++    scan_ack_pending = true;
++  }
++  lx_shared_spin_unlock(&boundary_lock);
++  return 0;
+ }
++int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size_t count) {
++  if (length > 32 || (length && !ssid)) return -EINVAL;
++  if (!length) return nw_wifi_scan_frequencies_names(NULL, NULL, 0, mhz, count, NULL);
++  u8 names[1][32] = {}; memcpy(names[0], ssid, length);
++  u8 lengths[1] = {(u8)length};
++  return nw_wifi_scan_frequencies_names((const u8 (*)[32])names, lengths, 1, mhz, count, NULL);
++}
++int nw_wifi_scan(const u8 *ssid, size_t length) { return nw_wifi_scan_frequencies(ssid, length, NULL, 0); }
+ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
+   if (!ssid || !length || length > 32 || password_length > 64 ||
+       (password && password_length < 8) || (!password && password_length)) return -EINVAL;
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+-  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+-  active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
++  if (ui.operation == NW_CONTROL_SCAN_REQUEST) end_scan_request_locked(&ui);
++  clear_queued_scan_locked();
++  cancel_active_scan_locked();
+   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
+   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
+@@ -519,9 +625,12 @@
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+ }
+ void nw_wifi_disconnect(void) {
+-  lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+-  join_waiting = false; active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
+-  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
++  lx_shared_spin_lock(&boundary_lock);
++  if (ui.operation == NW_CONTROL_SCAN_REQUEST) end_scan_request_locked(&ui);
++  else memzero_explicit(&ui, sizeof(ui));
++  ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
++  join_waiting = false; clear_queued_scan_locked();
++  cancel_active_scan_locked();
+   clear_connection(radio.enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++;
+   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+   lx_shared_spin_unlock(&boundary_lock);
+@@ -533,11 +642,12 @@
+   return pending;
+ }
+ void nw_wifi_power(int enabled) {
+-  lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui));
+-  memzero_explicit(&queued_scan, sizeof(queued_scan)); active_scan_unscoped = false;
++  lx_shared_spin_lock(&boundary_lock);
++  if (ui.operation == NW_CONTROL_SCAN_REQUEST) end_scan_request_locked(&ui);
++  else memzero_explicit(&ui, sizeof(ui));
++  clear_queued_scan_locked(); cancel_active_scan_locked();
+   radio.pending = true; radio.enabled = !!enabled; radio.revision++;
+   join_waiting = false;
+-  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++;
+   sync_p2p_coex_locked();
+   if (!enabled) request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SLEEP);
+@@ -799,8 +909,10 @@
+   note_wake();
+   if (join_waiting && lx_now_ms() >= join_deadline) {
+     join_waiting = false; timed_out = true;
+-    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+-    memzero_explicit(&queued_scan, sizeof(queued_scan));
++    if (ui.operation == NW_CONTROL_SCAN_REQUEST) end_scan_request_locked(&ui);
++    else memzero_explicit(&ui, sizeof(ui));
++    ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
++    clear_queued_scan_locked();
+     clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
+   }
+   sync_p2p_coex_locked();
+@@ -840,7 +952,9 @@
+   lx_shared_spin_lock(&boundary_lock);
+   if (scan_waiting && lx_now_ms() >= scan_deadline) {
+     scan_waiting = false; scan_ack_pending = true;
+-    if (ui.operation == NW_CONTROL_SCAN_REQUEST) memzero_explicit(&ui, sizeof(ui));
++    if (ui.operation == NW_CONTROL_SCAN_REQUEST) end_scan_request_locked(&ui);
++    note_scan_done_locked(scan_serial_active);
++    scan_serial_active = 0;
+     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
+     if (!hw_scanning) { active_scan_unscoped = false; promote_queued_scan_locked(); }
+   }
+@@ -849,7 +963,7 @@
+   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+   if (pending.operation) {
+-    u8 bytes[512]; struct nw_control_builder b;
++    u8 bytes[1024]; struct nw_control_builder b;
+     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
+       result = nw_cfg80211_begin_attempt();
+@@ -865,7 +979,18 @@
+       result = nw_cfg80211_begin_attempt();
+       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+     } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) {
+-      if (pending.ssid_length) result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
++      if (pending.scan_name_count == 1) {
++        result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.scan_names[0], pending.scan_name_lengths[0]);
++      } else if (pending.scan_name_count > 1) {
++        /* Several names travel as the 33-byte records wpa_supplicant's SCAN accepts and cfg80211's scan request takes
++         * (zero-length wildcard entries are not included here). */
++        u8 ssids[NW_WIFI_SCAN_NAMES_MAX * 33] = {};
++        for (unsigned i = 0; i < pending.scan_name_count; i++) {
++          ssids[i * 33] = pending.scan_name_lengths[i];
++          memcpy(ssids + i * 33 + 1, pending.scan_names[i], pending.scan_name_lengths[i]);
++        }
++        result = nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, pending.scan_name_count * 33u);
++      }
+       if (!result && pending.scan_frequency_count) {
+         /* The channels the UI asked for: a scan of every band takes about 16 s on WCN7850, longer than the UI waits for it. */
+         u8 frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX * 4];
+@@ -879,6 +1004,7 @@
+     if (clear_ui || pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+       lx_shared_spin_lock(&boundary_lock);
+       if (pending.operation == NW_CONTROL_DISCONNECT_REQUEST) teardown_active = false;
++      if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) scan_serial_active = pending.scan_serial;
+       if (clear_ui && !memcmp(&ui, &pending, sizeof(ui))) {
+         memzero_explicit(&ui, sizeof(ui));
+         if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
+@@ -913,7 +1039,7 @@
+ }
+ void nw_mainline_shutdown(void) {
+   lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
+-  memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
++  end_scan_request_locked(&ui); clear_queued_scan_locked();
+   clear_connection(NW_STA_OFF); epoch++;
+   sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;
+   lx_shared_spin_unlock(&boundary_lock);
+--- a/userspace/nw_supplicant_frontend.c
++++ b/userspace/nw_supplicant_frontend.c
+@@ -1,7 +1,11 @@
+ /* Settings selects networks; upstream wpa_supplicant owns the connection SME. */
+ #include "utils/includes.h"
+ #include "utils/common.h"
++#include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include "config.h"
+ #include "wpa_supplicant_i.h"
+ #ifdef CONFIG_SAE
+@@ -39,6 +43,144 @@
+   if (os_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer)) return -1;
+   return command(supplicant, buffer, 0);
+ }
++
++/* Networks this driver has been asked to join (airportd/wifid, and the board's join.txt).  A hidden access point answers
++ * only a probe request carrying its SSID, so a wildcard scan cannot find it.  Keep a bounded, root-only list of joined
++ * SSIDs (never passwords) and add the names to scan requests, exactly as the Linux/OPP named-scan path does.  This
++ * also covers a previously visible network that is later set to hidden: its first join records the SSID here, and the
++ * next wildcard scan probes the name.  The file is private to root (0700 dir, 0600 file) and no SSID is logged. */
++#define X1E_KNOWN_DIR "/private/var/db/x1e-wifi"
++#define X1E_KNOWN_PATH X1E_KNOWN_DIR "/saved-ssids"
++#define X1E_KNOWN_TMP X1E_KNOWN_DIR "/saved-ssids.tmp"
++#define X1E_KNOWN_MAX 16
++struct x1e_known_name {
++  u8 length;
++  u8 ssid[32];
++};
++static const u8 x1e_known_magic[8] = {'X', '1', 'E', 'K', 'N', 'O', 'W', '1'};
++static struct x1e_known_name x1e_known[X1E_KNOWN_MAX];
++static unsigned x1e_known_count;
++static int x1e_known_loaded;
++
++static int x1e_read_full(int fd, u8 *buffer, size_t length)
++{
++  size_t done = 0;
++  while (done < length) {
++    const ssize_t n = read(fd, buffer + done, length - done);
++    if (n <= 0) return -1;
++    done += (size_t)n;
++  }
++  return 0;
++}
++
++static void x1e_known_load(void)
++{
++  if (x1e_known_loaded) return;
++  x1e_known_loaded = 1;
++  const int fd = open(X1E_KNOWN_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++  if (fd < 0) return;
++  u8 header[9];
++  struct x1e_known_name tmp[X1E_KNOWN_MAX];
++  memset(tmp, 0, sizeof tmp);
++  unsigned n = 0;
++  if (x1e_read_full(fd, header, sizeof header) || memcmp(header, x1e_known_magic, 8) ||
++      header[8] > X1E_KNOWN_MAX) {
++    close(fd);
++    return;
++  }
++  n = header[8];
++  for (unsigned i = 0; i < n; ++i) {
++    u8 length = 0;
++    if (x1e_read_full(fd, &length, 1) || !length || length > 32 ||
++        x1e_read_full(fd, tmp[i].ssid, length)) {
++      close(fd);
++      return;
++    }
++    tmp[i].length = length;
++  }
++  close(fd);
++  if (n) memcpy(x1e_known, tmp, n * sizeof x1e_known[0]);
++  x1e_known_count = n;
++}
++
++static void x1e_known_save(void)
++{
++  if (mkdir(X1E_KNOWN_DIR, 0700) && errno != EEXIST) return;
++  u8 buffer[9 + X1E_KNOWN_MAX * 33];
++  size_t used = 0;
++  memcpy(buffer, x1e_known_magic, sizeof x1e_known_magic);
++  used += sizeof x1e_known_magic;
++  buffer[used++] = (u8)x1e_known_count;
++  for (unsigned i = 0; i < x1e_known_count; ++i) {
++    if (!x1e_known[i].length || x1e_known[i].length > 32) continue;
++    buffer[used++] = x1e_known[i].length;
++    memcpy(buffer + used, x1e_known[i].ssid, x1e_known[i].length);
++    used += x1e_known[i].length;
++  }
++  const int fd = open(X1E_KNOWN_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++  if (fd < 0) return;
++  size_t done = 0;
++  while (done < used) {
++    const ssize_t n = write(fd, buffer + done, used - done);
++    if (n <= 0) {
++      close(fd);
++      unlink(X1E_KNOWN_TMP);
++      return;
++    }
++    done += (size_t)n;
++  }
++  fsync(fd);
++  close(fd);
++  if (rename(X1E_KNOWN_TMP, X1E_KNOWN_PATH)) unlink(X1E_KNOWN_TMP);
++}
++
++static void x1e_known_add(const u8 *ssid, size_t length)
++{
++  if (!ssid || !length || length > 32) return;
++  x1e_known_load();
++  unsigned at = 0;
++  bool found = false;
++  for (unsigned i = 0; i < x1e_known_count; ++i) {
++    if (x1e_known[i].length == length && memcmp(x1e_known[i].ssid, ssid, length) == 0) {
++      at = i;
++      found = true;
++      break;
++    }
++  }
++  if (found && at == 0) return;
++  if (found) {
++    for (unsigned k = at; k > 0; --k) x1e_known[k] = x1e_known[k - 1];
++  } else {
++    const unsigned last = x1e_known_count < X1E_KNOWN_MAX ? x1e_known_count++ : X1E_KNOWN_MAX - 1;
++    for (unsigned k = last; k > 0; --k) x1e_known[k] = x1e_known[k - 1];
++  }
++  memset(x1e_known[0].ssid, 0, sizeof x1e_known[0].ssid);
++  x1e_known[0].length = (u8)length;
++  memcpy(x1e_known[0].ssid, ssid, length);
++  x1e_known_save();
++}
++
++static void x1e_scan_add_name(u8 names[NW_WIFI_SCAN_NAMES_MAX][32], u8 lengths[NW_WIFI_SCAN_NAMES_MAX],
++                              unsigned *count, const u8 *ssid, size_t length)
++{
++  if (!count || !ssid || !length || length > 32 || *count >= NW_WIFI_SCAN_NAMES_MAX) return;
++  for (unsigned i = 0; i < *count; ++i) {
++    if (lengths[i] == length && memcmp(names[i], ssid, length) == 0) return;
++  }
++  const unsigned at = (*count)++;
++  lengths[at] = (u8)length;
++  memset(names[at], 0, 32);
++  memcpy(names[at], ssid, length);
++}
++
++static void x1e_scan_add_known(u8 names[NW_WIFI_SCAN_NAMES_MAX][32], u8 lengths[NW_WIFI_SCAN_NAMES_MAX],
++                               unsigned *count)
++{
++  x1e_known_load();
++  for (unsigned i = 0; i < x1e_known_count && *count < NW_WIFI_SCAN_NAMES_MAX; ++i)
++    x1e_scan_add_name(names, lengths, count, x1e_known[i].ssid, x1e_known[i].length);
++}
++
+ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
+ {
+   size_t ssid_length, password_length;
+@@ -49,6 +191,7 @@
+   if (!ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
+       (password_length && password_length < 8) ||
+       (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
++  x1e_known_add(ssid, ssid_length);
+   int hex_pmk = 0;
+   if (password_length == 64) {
+     u8 psk[32];
+@@ -145,11 +288,42 @@
+               fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+     break;
+   case NW_CONTROL_SCAN_REQUEST: {
+-    size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+-    if (ssid && length && length <= 32) {
+-      char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
+-      os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
+-    } else result = fixed_command(supplicant, "SCAN");
++    u8 names[NW_WIFI_SCAN_NAMES_MAX][32];
++    u8 lengths[NW_WIFI_SCAN_NAMES_MAX];
++    unsigned count = 0;
++    memset(names, 0, sizeof names);
++    memset(lengths, 0, sizeof lengths);
++    size_t ssid_bytes; const u8 *ssids = nw_control_get(event, NW_CONTROL_ATTR_SCAN_SSIDS, &ssid_bytes);
++    if (ssids && ssid_bytes && ssid_bytes % 33 == 0 && ssid_bytes / 33 <= NW_WIFI_SCAN_NAMES_MAX) {
++      /* Several named probes in one manual scan: wpa_supplicant accepts repeated "ssid <hex>" tokens and
++       * driver_sheng forwards the whole list to cfg80211/ath12k (hidden networks answer only their own name). */
++      for (size_t i = 0; i < ssid_bytes / 33; ++i) {
++        const u8 len = ssids[i * 33];
++        if (!len || len > 32) continue;
++        x1e_scan_add_name(names, lengths, &count, ssids + i * 33 + 1, len);
++      }
++    } else {
++      size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
++      if (ssid && length && length <= 32)
++        x1e_scan_add_name(names, lengths, &count, ssid, length);
++    }
++    /* A wildcard/background scan still probes the networks this daemon has joined, so a saved network that was later
++     * set to hidden (or a saved hidden network) is found without airportd having to name it in this request. */
++    x1e_scan_add_known(names, lengths, &count);
++    if (!count) {
++      result = fixed_command(supplicant, "SCAN");
++    } else {
++      char text[1200];
++      int used = os_snprintf(text, sizeof(text), "SCAN");
++      for (unsigned i = 0; used > 0 && i < count; ++i) {
++        char hex[65];
++        wpa_snprintf_hex(hex, sizeof(hex), names[i], lengths[i]);
++        const int written = os_snprintf(text + used, sizeof(text) - (size_t)used, " ssid %s", hex);
++        if (written < 0 || (size_t)written >= sizeof(text) - (size_t)used) { used = -1; break; }
++        used += written;
++      }
++      result = used > 4 ? command(supplicant, text, 0) : fixed_command(supplicant, "SCAN");
++    }
+     /* The channels the UI asked for (at most NW_WIFI_SCAN_FREQUENCIES_MAX, as the kernel limits them): a scan of every band takes
+      * about 16 s on WCN7850, longer than the UI waits for it. "SCAN freq=" maps the list through the driver's channel table, which
+      * this driver does not report, so the list goes to the manual scan the command just queued (it starts from the event loop,

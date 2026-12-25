@@ -151,6 +151,7 @@ static int gX1EDp0Auto = 0;
 static int gX1EExtend = 0;
 static int gX1EExternalIrq = 0;
 static int gX1EExternalRates = 0;
+static int gX1EExternalSingleVig = x1e_typec_dp::kExternalScaleAuto;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
@@ -401,6 +402,9 @@ public:
     IOReturn surface_layer_unmap(IOMFB::AP::DisplayedData *, unsigned int) override;
     IOReturn set_display_device(unsigned int) override;
     IOReturn set_digital_out_mode(unsigned int, unsigned int) override;
+    IOReturn get_block(task *, unsigned int, unsigned int, unsigned long long const *, unsigned int,
+                       unsigned char *, unsigned long) const override;
+    IOReturn get_block_size(task *, unsigned int, unsigned int *) override;
     IOReturn get_dot_pitch(unsigned int *) override;
     IOReturn get_gamma_table(IOMFBGammaTable *) override;
     IOReturn set_gamma_table(IOMFBGammaTable *) override;
@@ -447,12 +451,18 @@ private:
     // without jumping to an unsupported higher rate stored in old WindowServer preferences.
     uint32_t fRefreshHz;
     uint32_t fHostMaxHz;
-    static constexpr unsigned kMaxTimings = 6;
+    static constexpr unsigned kMaxTimings = 8;
     uint32_t fTimingCount;
     uint32_t fTimingHz[kMaxTimings];
     // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
     static constexpr uint32_t kWidthMM = 302, kHeightMM = 189;
     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
+    // IOMobileFramebufferGetDigitalOutMode's block: the color and timing element a display runs in.
+    // WindowServer asks for it as the display wakes; without an answer it falls back to the preferred timing.
+    static constexpr unsigned kModeBlock = 0x41u;
+    struct ModeBlock { uint32_t zero, colorID, timingID, rest[8]; };
+    static_assert(sizeof(ModeBlock) == 44, "IOMobileFramebufferGetDigitalOutMode block size");
+    uint32_t fTimingID = kTimingID;
 
     bool clean_queue_gated();
     void program_hardware_gated();
@@ -4431,16 +4441,16 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
                  __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0);
     } else {
         snprintf(out, sizeof(out),
-            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x])",
+            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,pm=%u,pr=%u,rdo=%08x,bat=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,pm=%u,pr=%u,rdo=%08x,bat=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,pm=%u,pr=%u,rdo=%08x,bat=%u,sv=%04x/%04x,mid=%08x])",
             __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0,
             tp->enableSent ? 1 : 0, tp->rxTotal, tp->lastOpcode, tp->acksSent,
             tp->ports[0].valid ? 1 : 0, tp->ports[0].orientation, tp->ports[0].mux, tp->ports[0].pinAssign, tp->ports[0].hpd ? 1 : 0, tp->ports[0].svid, tp->ports[0].extByte,
             tp->ports[1].valid ? 1 : 0, tp->ports[1].orientation, tp->ports[1].mux, tp->ports[1].pinAssign, tp->ports[1].hpd ? 1 : 0, tp->ports[1].svid, tp->ports[1].extByte,
             tp->ports[2].valid ? 1 : 0, tp->ports[2].orientation, tp->ports[2].mux, tp->ports[2].pinAssign, tp->ports[2].hpd ? 1 : 0, tp->ports[2].svid, tp->ports[2].extByte,
             tp->ucsi.step, tp->ucsi.version ? 1 : 0, tp->ucsi.version, tp->ucsi.cci, tp->ucsi.rxLen, tp->ucsi.notifies, tp->ucsi.numConn, tp->ucsi.capAttr,
-            tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
-            tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
-            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
+            tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].powerMode, tp->ucsi.conn[0].provider ? 1 : 0, tp->ucsi.conn[0].rdo, tp->ucsi.conn[0].battery, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
+            tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].powerMode, tp->ucsi.conn[1].provider ? 1 : 0, tp->ucsi.conn[1].rdo, tp->ucsi.conn[1].battery, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
+            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].powerMode, tp->ucsi.conn[2].provider ? 1 : 0, tp->ucsi.conn[2].rdo, tp->ucsi.conn[2].battery, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
     }
 #if X1E_USB4_HANDOFF
     if (gX1EBattLock && gX1EDpConnectors.reserved) {
@@ -4563,6 +4573,29 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eDp0CtrlSysctl, "I",
             "X1E DP0 (10=GCC,11=GPIO10,12=DISPCC,1=diag,2=PS8830,20=PS8830-RO,3=AUX/EDID,4/5/6=train HBR2/HBR/RBR,7=TPG,8=stop,13=start,14=stop,15=dump,16=preferred,17=120 Hz,18=144 Hz,19=release port)");
 
+#ifdef X1E_DP_DEBUG
+static char gX1EDp0DpcdOut[192] = "none";
+
+static int x1eDp0DpcdSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int err = SYSCTL_OUT(req, gX1EDp0DpcdOut, strlen(gX1EDp0DpcdOut) + 1u);
+    if (err || !req->newptr) return err;
+    if (req->newlen == 0 || req->newlen > 95u) return EINVAL;
+    char cmd[96];
+    err = SYSCTL_IN(req, cmd, req->newlen);
+    if (err) return err;
+    cmd[req->newlen] = '\0';
+    char out[160];
+    (void)x1e_typec_dp::dp0DebugCmdExec(cmd, out, sizeof(out));
+    strlcpy(gX1EDp0DpcdOut, out, sizeof(gX1EDp0DpcdOut));
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_dpcd, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDp0DpcdSysctl, "A",
+            "X1E DP0 experimental raw debug: write 'r <dpcd> [len]' | 'w <dpcd> <b..>' | 'R <off>' | 'W <off> <val>', read back result");
+#endif
+
 static int x1eDp0EdidSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4632,6 +4665,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
+static int x1eDpScaleSingleVigSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gX1EExternalSingleVig, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > x1e_typec_dp::kExternalScaleAuto) return EINVAL;
+        __atomic_store_n(&gX1EExternalSingleVig, value, __ATOMIC_RELEASE);
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigSysctl, "I",
+            "External single VIG (0=off, 1=up to 2560 source pixels, 2=2880-4096 to 1440p, 3=auto on next flip)");
+static int x1eDpScaleSingleVigActiveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kSingleVigActive) != 0u;
+    return sysctl_handle_int(oidp, &value, 0, req);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_scale_single_vig_active, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpScaleSingleVigActiveSysctl, "I", "Single VIG programmed on the last external flip");
 static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
@@ -5075,6 +5128,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp0_status);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
+#ifdef X1E_DP_DEBUG
+    sysctl_register_oid(&sysctl__debug_x1e_dp0_dpcd);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_dp0_dpudump);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_mirror_opt);
     int dpAuto = 0;
@@ -5087,6 +5143,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_scale_single_vig_active);
     sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
@@ -9955,7 +10013,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         IOSleep(40);
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         dpuMirrorDetach(fDpuMdp, st->activeOptions, hw);
-        if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, false);
+        dpuExternalDither(fDpuMdp, false);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         st->pipeActive = st->streamReady = st->desktopPrepared = false;
         st->activeOptions = 0u;
@@ -10002,7 +10060,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
             fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
             if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
-            if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, st->bpp == 18u);
+            dpuExternalDither(fDpuMdp, st->bpp == 18u);
             dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw);
             __asm__ volatile("dsb sy" ::: "memory");
             if (!(opts & kMirOptBorderOnly)) {
@@ -10029,7 +10087,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             const uint32_t flush = fDpuMdp[(control + kCtlFlush) / 4u];
             const uint32_t fsr = fDpuCb ? fDpuCb[0x58u / 4u] : 0u;
             char dh[96] = {};
-            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw);
+            const bool linkHealthy = dp0HealthString(dh, sizeof(dh), st->linkLanes, hw, st->bridge);
             const bool pixels = !(opts & kMirOptMisr) ||
                 ((fDpuMdp[(intfBase + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u) != 0);
             const uint32_t expected = static_cast<uint32_t>((uint64_t(st->mode.pclkKhz) * 1000u +
@@ -10838,7 +10896,9 @@ bool XnuDisplay::createDisplayAttributes()
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
     OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(fTimingCount), *timingColors = OSArray::withCapacity(1);
-    OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
+    // The panel uses IOAV Default RGB (16). An external display says ITU-R BT.709 (1):
+    // with 16 macOS 27.3 can draw a non-main display into two-plane surfaces the DPU cannot flip.
+    OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, fPanel ? 1u : 16u, false, nullptr, nullptr, nullptr, nullptr);
     const uint32_t hTotal = width + 160, vTotal = height + 23;
     // Keep serial & IOMFBUUID tied to the physical render framebuffer size (2944x1840) so WindowServer digitizer
     // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
@@ -10860,13 +10920,13 @@ bool XnuDisplay::createDisplayAttributes()
             const auto *mode = fPanel && fExternalTimings.count ? &fExternalTimings.modes[i] : nullptr;
             uint8_t timingData[80] = {};
             at<uint32_t>(timingData, 4) = mode ? mode->htotal : hTotal;
-            at<uint32_t>(timingData, 8) = width;
+            at<uint32_t>(timingData, 8) = mode ? mode->hdisplay : width;
             at<uint32_t>(timingData, 12) = mode ? mode->hsyncEnd - mode->hsyncStart : 32u;
             at<uint32_t>(timingData, 16) = mode ? mode->htotal - mode->hsyncEnd : 80u;
             at<uint32_t>(timingData, 20) = mode ? mode->hsyncStart - mode->hdisplay : 48u;
             at<uint32_t>(timingData, 28) = !mode || !mode->hNeg;
             at<uint32_t>(timingData, 36) = mode ? mode->vtotal : fPanel ? 1645u : vTotal;
-            at<uint32_t>(timingData, 40) = height;
+            at<uint32_t>(timingData, 40) = mode ? mode->vdisplay : height;
             at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
             at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
             at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
@@ -11073,6 +11133,27 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
     setProperty("DisplayWidth", static_cast<uint64_t>(dispW), 32);
     setProperty("DisplayHeight", static_cast<uint64_t>(dispH), 32);
     setProperty("DPTimingModeId", timingID, 32);
+    __atomic_store_n(&fTimingID, timingID, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
+
+// IOMobileFramebufferGetDigitalOutMode (block 0x41): report the color and timing element currently in effect.
+// WindowServer asks for this as a display wakes; no answer makes it fall back to the preferred timing.
+IOReturn XnuDisplay::get_block_size(task *, unsigned int block, unsigned int *bytes)
+{
+    if (block != kModeBlock) return kIOReturnUnsupported;
+    if (!bytes) return kIOReturnBadArgument;
+    *bytes = sizeof(ModeBlock);
+    return kIOReturnSuccess;
+}
+
+IOReturn XnuDisplay::get_block(task *, unsigned int block, unsigned int offset, unsigned long long const *,
+                               unsigned int, unsigned char *out, unsigned long bytes) const
+{
+    if (block != kModeBlock) return kIOReturnUnsupported;
+    if (offset || !out || bytes != sizeof(ModeBlock)) return kIOReturnBadArgument;
+    const ModeBlock mode = {0u, kColorID, __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE), {}};
+    memcpy(out, &mode, sizeof(mode));
     return kIOReturnSuccess;
 }
 

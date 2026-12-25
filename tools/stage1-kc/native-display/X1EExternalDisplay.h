@@ -178,7 +178,8 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained &&
+               externalLinkRateAllowed(link->linkMbps, link->linkLanes) &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
@@ -220,7 +221,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
             dp0PrepDpuSourceLocked(link, clock, sizeof(clock), link->activeOptions) || !connected()) return false;
         dp0WriteStateCtrl(hardware, kDpStateSendVideo);
         IOLockLock(fDpuCtlLock);
-        if (link->linkMbps == 8100u) dpuExternalDither(fDpuMdp, link->bpp == 18u);
+        dpuExternalDither(fDpuMdp, link->bpp == 18u);
         dpuRetiming(fDpuMdp, link->mode, hardware);
         __asm__ volatile("dsb sy" ::: "memory");
         IOLockUnlock(fDpuCtlLock);
@@ -234,7 +235,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         const uint32_t frames = fDpuMdp[counter] - startFrame;
         uint64_t elapsed = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
-        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware);
+        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware, link->bridge);
         const uint32_t underrun = fDpuMdp[kMdpIntrStatus / 4u] & hardware.underrun;
         const uint32_t flush = fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] & (kCtlFlushIntf | kCtlFlushPeriph);
         const bool pixels = fDpuMdp[(fDpuIntfOff + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u;
@@ -292,31 +293,38 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
         return false;
     const uint32_t outW = static_cast<uint32_t>(fVideo.v_width);
     const uint32_t outH = static_cast<uint32_t>(fVideo.v_height);
-    if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
+    const bool independent = (options & kIndependentFetch) != 0u;
+    const int setting = __atomic_load_n(&gX1EExternalSingleVig, __ATOMIC_ACQUIRE);
+    const bool singleVig = externalUseSingleVig(setting, width, height, outW, outH);
+    const bool wasSingleVig = (options & kSingleVigActive) != 0u;
+    uint32_t flush = mirrorPipeFlush(options);
+    if (!independent || width != fExternalWidth || height != fExternalHeight || singleVig != wasSingleVig) {
         if (__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) &&
             !dpuFastSourceFits(width, height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))) return false;
         x1e_display_geometry::Geometry geo{};
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height, outW, outH, &geo)) {
+        if (!dpuExternalGeometry(fDpuMdp, options, width, height, outW, outH, &geo, singleVig)) {
             setProperty("X1EExternalGeometry", "rejected");
             return false;
         }
+        if (singleVig != wasSingleVig) flush |= dpuExternalStageVideo(fDpuMdp, singleVig);
         fExternalWidth = width;
         fExternalHeight = height;
-        dpuExternalCursorLayer(fDpuMdp, options, false);
+        flush |= dpuExternalStageCursor(fDpuMdp, options, false);
         char geoBuf[160];
         snprintf(geoBuf, sizeof(geoBuf),
                  "src=%ux%u dst=%ux%u+%u+%u out=%ux%u %s%s%s",
                  width, height, geo.dst.w, geo.dst.h, geo.dst.x, geo.dst.y, outW, outH,
                  geo.scaled ? "scaled" : "1:1",
                  geo.letterbox ? " letterbox" : "",
-                 (options & kMirOptDualFetch) ? " dual" : " single");
+                 singleVig ? " single-vig" : ((options & kMirOptDualFetch) ? " dual" : " single"));
         setProperty("X1EExternalGeometry", geoBuf);
     }
     programVig01LinearLocked(iova, stride, fmt, unpack);
     __asm__ volatile("dsb sy" ::: "memory");
     const uint32_t control = mirrorCtl(options);
-    fDpuMdp[(control + kCtlFlush) / 4u] = mirrorPipeFlush(options);
+    fDpuMdp[(control + kCtlFlush) / 4u] = flush;
     __asm__ volatile("dsb sy" ::: "memory");
-    __atomic_store_n(&gX1EDp0Mirror, options | kIndependentFetch, __ATOMIC_RELEASE);
+    const uint32_t active = singleVig ? (options | kSingleVigActive) : (options & ~kSingleVigActive);
+    __atomic_store_n(&gX1EDp0Mirror, active | kIndependentFetch, __ATOMIC_RELEASE);
     return true;
 }

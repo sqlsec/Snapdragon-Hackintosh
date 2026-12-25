@@ -20,7 +20,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 #undef sysctlbyname
 #undef main
 
-enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
+enum Scenario { replug, disconnect, pulse, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
                 savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB };
 static struct {
@@ -54,6 +54,14 @@ static unsigned simulatedSleep(unsigned seconds)
             ++sim.changes;
             sim.port |= 512;
         }
+    }
+    if (sim.scenario == pulse && sim.tick == 5) {
+        sim.port &= 256;                 /* dock drops HPD while its HDMI output changes mode */
+        sim.changes += 2;
+    }
+    if (sim.scenario == pulse && sim.tick == 6) {
+        sim.port |= 1;                   /* same orientation returns inside the 1.5 s settle window */
+        sim.changes += 2;
     }
     if (sim.scenario == moveCable && (sim.tick == 5 || sim.tick == 10)) {
         sim.port = (sim.port & 256) | (sim.tick == 5 ? 4 : 5);
@@ -191,10 +199,12 @@ int main(void)
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 2 && sim.mode == 17);
     simulate(disconnect);
     assert(sim.starts == 1 && sim.releases == 1 && sim.port == 0);
+    simulate(pulse);
+    assert(sim.starts == 1 && sim.releases == 0 && sim.activations == 1 && sim.port == 257);
     simulate(failTraining);
-    assert(sim.attempts == 2 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
+    assert(sim.attempts == 3 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
-    assert(sim.starts == 3 && sim.probes == 12 && sim.releases == 3 && !sim.activations);
+    assert(sim.starts == 3 && sim.probes == 15 && sim.releases == 3 && !sim.activations);
     simulate(changeDuringTraining);
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1);
     simulate(manual);

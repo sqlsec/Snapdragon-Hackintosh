@@ -55,6 +55,8 @@ int x1e_a80211_ioctl(unsigned long cmd, void *req);
 int x1e_a80211_kernel(unsigned long cmd, void *req, void *buffer, uint32_t capacity);
 bool x1e_a80211_board_join_allowed(void);
 void x1e_a80211_board_join_started(bool keyed);
+int x1e_a80211_probe_name(const uint8_t *ssid, size_t length);
+void x1e_a80211_remember_network(const uint8_t *ssid, size_t length);
 void x1e_a80211_scan_done(void);
 void x1e_a80211_connect_done(int result);
 void x1e_a80211_link_lost(int reason);
@@ -728,14 +730,11 @@ void evScanDone()
         nw_bss_info b;
         if (nw_wifi_bss_get(i, &b))
             continue;
-        char ssid[33];
-        unsigned l = b.ssid_len > 32 ? 32 : b.ssid_len;
-        for (unsigned k = 0; k < l; k++)
-            ssid[k] = (b.ssid[k] >= 0x20 && b.ssid[k] < 0x7f) ? char(b.ssid[k]) : '?';
-        ssid[l] = 0;
-        xlog("  %02x:%02x:%02x:%02x:%02x:%02x %4u MHz %4d dBm caps=%#06x \"%s\"\n",
+        // Network names are personal data (and a hidden network's name is exactly what this path protects): log only
+        // its length. BSSID/frequency/RSSI/caps remain useful for diagnosing scan and probe behaviour.
+        xlog("  %02x:%02x:%02x:%02x:%02x:%02x %4u MHz %4d dBm caps=%#06x ssid_len=%u\n",
               b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5],
-              b.freq_mhz, b.signal_dbm, b.caps, ssid);
+              b.freq_mhz, b.signal_dbm, b.caps, b.ssid_len);
     }
     x1e_a80211_scan_done();
 }
@@ -1432,6 +1431,8 @@ void worker(void *, wait_result_t)
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
     joinLoad();
+    if (gJoinSsidLen)
+        x1e_a80211_remember_network(reinterpret_cast<const uint8_t *>(gJoinSsid), gJoinSsidLen);
     uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
     unsigned scans = 0, joinRounds = 0;
     bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
@@ -1533,15 +1534,17 @@ void worker(void *, wait_result_t)
                     nw_bss_info b;
                     found = !nw_wifi_bss_get(i, &b) && b.ssid_len == gJoinSsidLen && !memcmp(b.ssid, gJoinSsid, gJoinSsidLen);
                 }
-                joinRounds++;
                 if (found) {
+                    joinRounds++;
                     x1e_a80211_board_join_started(gJoinPskLen != 0);
                     int j = nw_wifi_connect(reinterpret_cast<const uint8_t *>(gJoinSsid), gJoinSsidLen, nullptr,
                                             gJoinPskLen ? gJoinPsk : nullptr, gJoinPskLen);
                     xlog("join round %u: network seen, join requested -> %d\n", joinRounds, j);
                 } else {
-                    int s = nw_wifi_scan(nullptr, 0);
-                    xlog("join round %u: network not among %d held, scan requested -> %d\n", joinRounds,
+                    int s = x1e_a80211_probe_name(reinterpret_cast<const uint8_t *>(gJoinSsid), gJoinSsidLen);
+                    if (s != EBUSY)
+                        joinRounds++;
+                    xlog("join round %u: network not among %d held, named probe -> %d\n", joinRounds,
                          nw_wifi_bss_count(), s);
                 }
             }

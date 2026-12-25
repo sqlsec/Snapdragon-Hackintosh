@@ -38,6 +38,7 @@ extern "C" {
 #include "nw_abi.h"
 }
 #include "WifiScan.h"
+#include "WifiNameScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
 #include "WifiScanCacheNotify.h"
@@ -45,6 +46,9 @@ extern "C" {
 #include "X1EWifiAwdl.h"
 
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
+static_assert(X1E_WIFI_SCAN_NAMES_MAX == NW_WIFI_SCAN_NAMES_MAX, "the names a named scan carries");
+static_assert(X1E_WIFI_CHAN_DISABLED == NW_CHAN_DISABLED && X1E_WIFI_CHAN_NO_IR == NW_CHAN_NO_IR &&
+              X1E_WIFI_CHAN_RADAR == NW_CHAN_RADAR && X1E_WIFI_CHAN_NO_20MHZ == NW_CHAN_NO_20MHZ, "channel flags");
 
 // X1EWifi.cpp
 extern "C" void x1e_wifi_wake(void);
@@ -155,6 +159,23 @@ thread_call_t gCachedScan;
 thread_call_t gScanCacheEv;
 IOSimpleLock *gScanCacheLock;
 x1e_wifi_scan_cache_notify_state gScanCacheNotify;
+// Serial numbers of live scan requests handed to Ath12kWifi: a SCAN_DONE event is owed for every accepted Apple80211 scan
+// when the radio's scan carrying that serial (or a later one that merged its names and channels) ends.
+constexpr unsigned kScanSerialSlots = 16;
+uint32_t gScanSerials[kScanSerialSlots];
+unsigned gScanSerialCount;
+unsigned gCachedPending;   // held-list answers whose delayed SCAN_DONE has not been posted (under gScanSerialLock)
+IOSimpleLock *gScanSerialLock;
+uint32_t gBoardProbeSerial;   // the board join's in-flight named probe; zero when none is outstanding
+// Networks this boot has joined (or that join.txt names).  A named scan request already brings its own SSIDs; a
+// wildcard request does not, so for those we add the remembered names that the held list does not advertise.  This is
+// what finds a previously visible network after its access point is made hidden, and a saved hidden network on a
+// background/auto-join scan.  Only joined names are kept (not neighbours seen in scans); no key or password is here.
+constexpr unsigned kKnownNetworksMax = X1E_WIFI_KNOWN_MAX;
+constexpr uint64_t kKnownProbeRetryMs = X1E_WIFI_KNOWN_PROBE_RETRY_MS;
+x1e_wifi_known_network gKnownNetworks[kKnownNetworksMax];
+unsigned gKnownNetworkCount;
+IOSimpleLock *gKnownLock;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
 
@@ -163,6 +184,171 @@ uint64_t continuous_ms()
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
     return ns / 1000000;
+}
+
+// Remember a network that the system joined (or that the board's join.txt names).  Newest first; a duplicate is moved
+// to the front and its probe timestamp is cleared so an immediately following hidden scan probes it at once.  The
+// caller must be in a thread context that may take an IOSimpleLock.
+void known_remember(const uint8_t *ssid, size_t length)
+{
+    if (!ssid || !length || length > X1E_WIFI_SSID_MAX || !gKnownLock)
+        return;
+    IOSimpleLockLock(gKnownLock);
+    unsigned at = gKnownNetworkCount;
+    for (unsigned i = 0; i < gKnownNetworkCount; ++i) {
+        if (gKnownNetworks[i].length == length && memcmp(gKnownNetworks[i].ssid, ssid, length) == 0) {
+            at = i;
+            break;
+        }
+    }
+    if (at < gKnownNetworkCount) {
+        for (unsigned k = at; k > 0; --k)
+            gKnownNetworks[k] = gKnownNetworks[k - 1];
+    } else {
+        const unsigned last = gKnownNetworkCount < kKnownNetworksMax ? gKnownNetworkCount++ : kKnownNetworksMax - 1;
+        for (unsigned k = last; k > 0; --k)
+            gKnownNetworks[k] = gKnownNetworks[k - 1];
+    }
+    memset(gKnownNetworks[0].ssid, 0, sizeof gKnownNetworks[0].ssid);
+    gKnownNetworks[0].length = static_cast<uint8_t>(length);
+    memcpy(gKnownNetworks[0].ssid, ssid, length);
+    gKnownNetworks[0].last_probe_ms = 0;
+    IOSimpleLockUnlock(gKnownLock);
+}
+
+// Append remembered names that are due for a directed probe.  They are only collected for a scan request that carried
+// no names: an explicit named request must stay exactly what airportd asked for (a hidden-network join).  Names still
+// visible in the held list are removed by the caller before any probe.
+void known_collect_missing(x1e_wifi_scan_names *out, uint64_t now)
+{
+    if (!out || out->count || !gKnownLock)
+        return;
+    IOSimpleLockLock(gKnownLock);
+    x1e_wifi_scan_known_collect(out, gKnownNetworks, gKnownNetworkCount, now, kKnownProbeRetryMs);
+    IOSimpleLockUnlock(gKnownLock);
+}
+
+// The named probe was queued: apply the retry interval only to the names that went out.
+void known_mark_probed(const x1e_wifi_scan_names *used, uint64_t now)
+{
+    if (!used || !used->count || !gKnownLock)
+        return;
+    IOSimpleLockLock(gKnownLock);
+    for (unsigned i = 0; i < used->count; ++i) {
+        for (unsigned k = 0; k < gKnownNetworkCount; ++k) {
+            if (gKnownNetworks[k].length == used->length[i] &&
+                memcmp(gKnownNetworks[k].ssid, used->ssid[i], used->length[i]) == 0) {
+                gKnownNetworks[k].last_probe_ms = now;
+                break;
+            }
+        }
+    }
+    IOSimpleLockUnlock(gKnownLock);
+}
+
+void log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void cached_scan_done(thread_call_param_t, thread_call_param_t);
+
+// ---- live scan serials (front end): every live request that reached the radio gets one SCAN_DONE when its scan ends.
+void scan_serial_push(uint32_t serial)
+{
+    if (!serial)
+        return;
+    if (gScanSerialLock)
+        IOSimpleLockLock(gScanSerialLock);
+    if (gScanSerialCount == kScanSerialSlots) {
+        for (unsigned i = 1; i < kScanSerialSlots; ++i)
+            gScanSerials[i - 1] = gScanSerials[i];
+        --gScanSerialCount;
+    }
+    gScanSerials[gScanSerialCount++] = serial;
+    __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+    if (gScanSerialLock)
+        IOSimpleLockUnlock(gScanSerialLock);
+}
+
+unsigned scan_serial_pop_done(uint32_t done)
+{
+    unsigned due = 0;
+    if (gScanSerialLock)
+        IOSimpleLockLock(gScanSerialLock);
+    // Serial numbers increase with every accepted radio request; a later serial covering merged names ends earlier asks too.
+    for (unsigned i = 0; i < gScanSerialCount;) {
+        if (int32_t(gScanSerials[i] - done) <= 0) {
+            for (unsigned k = i + 1; k < gScanSerialCount; ++k)
+                gScanSerials[k - 1] = gScanSerials[k];
+            --gScanSerialCount;
+            ++due;
+        } else {
+            ++i;
+        }
+    }
+    if (!gScanSerialCount && !gCachedPending)
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    if (gScanSerialLock)
+        IOSimpleLockUnlock(gScanSerialLock);
+    return due;
+}
+
+void scan_serial_clear()
+{
+    // A held-list answer waiting for its delayed SCAN_DONE (or a live serial) must not outlive a radio power-off.
+    if (gCachedScan)
+        thread_call_cancel(gCachedScan);
+    if (gScanSerialLock)
+        IOSimpleLockLock(gScanSerialLock);
+    gScanSerialCount = 0;
+    gCachedPending = 0;
+    gBoardProbeSerial = 0;
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    if (gScanSerialLock)
+        IOSimpleLockUnlock(gScanSerialLock);
+}
+
+// The active 5 GHz channels then the active 2.4 GHz channels the station may probe on; no duplicates.  Empty means the
+// channel snapshot is not ready yet and the caller falls back to the request's own channel list (or every channel).
+uint32_t probe_channels(nw_wifi_channel *hw_chans, uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES])
+{
+    if (!hw_chans)
+        return 0;
+    const int count = nw_wifi_channels_get(hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+    uint32_t n = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const bool five = pass == 0;
+        for (int i = 0; i < count && n < SHENG_WIFI_SCAN_FREQUENCIES; ++i) {
+            const nw_wifi_channel &ch = hw_chans[i];
+            if (!x1e_wifi_scan_channel_probe_ok(ch.freq_mhz, ch.flags, five))
+                continue;
+            bool seen = false;
+            for (uint32_t k = 0; k < n; ++k)
+                seen = seen || mhz[k] == ch.freq_mhz;
+            if (!seen)
+                mhz[n++] = ch.freq_mhz;
+        }
+    }
+    return n;
+}
+
+void answer_scan_from_cache(bool throttledByAwdl, uint32_t awdlCoex)
+{
+    if (!gCachedScan)
+        gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+    if (!gCachedScan)
+        return;
+    static unsigned answered;
+    if (++answered <= 8 || answered % 64 == 0)
+        log("a80211: scan %u answered from the held networks (awdl=%#x)\n", answered, awdlCoex);
+    if (gScanSerialLock)
+        IOSimpleLockLock(gScanSerialLock);
+    ++gCachedPending;
+    __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+    if (gScanSerialLock)
+        IOSimpleLockUnlock(gScanSerialLock);
+    gScanCursor = 0;
+    gResultsShown = 24;
+    uint64_t at;
+    clock_interval_to_deadline(throttledByAwdl ? 500u : 2000u, kMillisecondScale, &at);
+    thread_call_enter_delayed(gCachedScan, at);
 }
 
 // 4.33c: the kernel log ring is read from Windows only (macOS needs root for it), and it had wrapped past the failing join.
@@ -389,9 +575,22 @@ void cancel_scan_cache_updated()
 
 void cached_scan_done(thread_call_param_t, thread_call_param_t)
 {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    unsigned due = 0;
+    if (gScanSerialLock)
+        IOSimpleLockLock(gScanSerialLock);
+    // Coalesced held-list asks all reached their delayed answer point here; keep one SCAN_DONE per ask.
+    due = gCachedPending;
+    gCachedPending = 0;
+    // A live named/live scan may still be running: its serial owns gScanning until nw_wifi_scan_done_serial ends it.
+    if (!gScanSerialCount)
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    if (gScanSerialLock)
+        IOSimpleLockUnlock(gScanSerialLock);
+    if (!due)
+        return;   // canceled by power-off or another path; do not post a stale SCAN_DONE
     gScanCursor = 0;
-    post_event(kEvScanDone, nullptr, 0);
+    for (unsigned i = 0; i < due; ++i)
+        post_event(kEvScanDone, nullptr, 0);
     schedule_scan_cache_updated();
 }
 
@@ -770,14 +969,19 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         if (current.state >= NW_STA_AUTH)
             return EBUSY;   // a leave is draining
     }
-    uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES];
-    const uint8_t *ssid = nullptr;
+    uint32_t scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES];
+    x1e_wifi_scan_names names;
+    x1e_wifi_scan_names_clear(&names);
     if (type == kScanReq) {
         const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
         if (copy_in(rq, raw, copied))
             return EFAULT;
+        uint32_t ssidLength = 0;
         memcpy(&ssidLength, raw + 16, 4);
-        ssid = raw + 20;
+        if (ssidLength > X1E_WIFI_SSID_MAX || (ssidLength && rq.req_len < 20u + ssidLength))
+            return EINVAL;
+        if (ssidLength && ssidLength <= X1E_WIFI_SSID_MAX)
+            x1e_wifi_scan_names_add(&names, raw + 20, ssidLength);
         memcpy(&scanType, raw + 0x34, 4);
         frequencies = extract_scan_frequencies(raw, rq.req_len < copied ? rq.req_len : copied, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,
                                                SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
@@ -787,20 +991,21 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
                       "parsed names fit behind the request");
         if (copy_in(rq, raw, copied))
             return EFAULT;
-        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(raw + 0x900);
+        sheng_wifi_scan_multiple *multi = reinterpret_cast<sheng_wifi_scan_multiple *>(raw + 0x900);
         const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
-        if (sheng_wifi_scan_multiple_parse(raw, held, names))
+        if (sheng_wifi_scan_multiple_parse(raw, held, multi))
             return EINVAL;
         frequencies = extract_scan_frequencies(raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
-        scanType = names->scan_type;
-        sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+        scanType = multi->scan_type;
+        // Every named entry is kept (a zero-length entry is only the wildcard).  A hidden network never answers a
+        // wildcard scan, so all names the held list does not advertise go to the radio's directed probe.
+        x1e_wifi_scan_names_from_multiple(multi, &names);
     }
     {
         static unsigned said;
-        if (said++ < 16 || ssidLength)
-            log("a80211: scan request %d: type %u, ssid \"%.*s\", %u channels, %d networks held\n", type, scanType,
-                ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0, ssid ? reinterpret_cast<const char *>(ssid) : "",
-                frequencies, nw_wifi_bss_count());
+        if (said++ < 16 || names.count)
+            log("a80211: scan request %d: type %u, %u name(s), %u channels, %d networks held\n", type, scanType,
+                names.count, frequencies, nw_wifi_bss_count());
     }
     // A cached scan must return the held results immediately even when the cache is
     // empty; falling through to an all-channel on-air scan stalls early-boot auto-join.
@@ -816,7 +1021,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     else if (!gLinkUpMs) gLinkUpMs = now;
     const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
     const uint32_t awdlCoex = (link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u;
-    const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && ssidLength == 0 && awdlCoex != 0u);
+    const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && names.count == 0 && awdlCoex != 0u);
     uint64_t unassocThrottleMs = 0;
     if (unassocBgScan) {
         if (awdlCoex & kX1EAwdlCoexDataActive)
@@ -829,19 +1034,78 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     const uint64_t lastUnassocMs = __atomic_load_n(&gLastUnassocAirScanMs, __ATOMIC_RELAXED);
     const bool throttledByAwdl =
         unassocBgScan && lastUnassocMs != 0 && now >= lastUnassocMs && (now - lastUnassocMs) < unassocThrottleMs;
+    static unsigned airScans;
+    // Names that a held visible access point does not advertise (a hidden/empty entry does not count): these need an
+    // active probe carrying the name.  A settled link or no link may probe; a join in progress/early link keeps the
+    // channel and the held list answers instead (WifiScanPolicy.h).
+    x1e_wifi_scan_names missing = names;
+    if (missing.count) {
+        for (int i = 0, n = nw_wifi_bss_count(); i < n && missing.count; ++i) {
+            nw_bss_info b;
+            if (!nw_wifi_bss_get(i, &b))
+                x1e_wifi_scan_names_drop_visible(&missing, b.ssid, b.ssid_len);
+        }
+    }
+    const bool settledLink = link == ShengWifiLinkUp && gLinkUpMs != 0 && now >= gLinkUpMs &&
+                             now - gLinkUpMs >= SHENG_WIFI_LINK_SETTLE_MS;
+    const bool mayProbe = link == ShengWifiLinkNone || settledLink;
+    // A wildcard request (airportd's background/auto-join scan, or the first scan after a previously visible network
+    // becomes hidden) names nothing.  Seed it with the networks this boot joined; the held-list pass below keeps only
+    // names the list does not advertise.  Explicitly named requests stay exactly what airportd asked for.
+    if (!names.count && mayProbe && !missing.count) {
+        known_collect_missing(&missing, now);
+        // While a link is up, a held visible entry is current: do not probe it again.  With no link, a held entry may
+        // be the stale pre-hide copy of a network that has just been made hidden, so keep the remembered name and let
+        // the directed probe refresh the BSS entry.
+        if (link == ShengWifiLinkUp) {
+            for (int i = 0, n = nw_wifi_bss_count(); i < n && missing.count; ++i) {
+                nw_bss_info b;
+                if (!nw_wifi_bss_get(i, &b))
+                    x1e_wifi_scan_names_drop_visible(&missing, b.ssid, b.ssid_len);
+            }
+        }
+    }
+    if (missing.count && mayProbe) {
+        uint32_t probeMhz[SHENG_WIFI_SCAN_FREQUENCIES];
+        uint32_t probeCount = probe_channels(hw_chans, probeMhz);
+        if (!probeCount && frequencies) {
+            /* Snapshot not ready yet: use the request's 2.4/5 GHz channels only, never 6 GHz or an out-of-band entry. */
+            probeCount = x1e_wifi_scan_probe_request_frequencies(mhz, frequencies, probeMhz,
+                                                                 SHENG_WIFI_SCAN_FREQUENCIES);
+            if (!probeCount) {
+                log("a80211: named probe has no 2.4/5 GHz channel, answering from held list\n");
+                answer_scan_from_cache(throttledByAwdl, awdlCoex);
+                return 0;
+            }
+        }
+        uint32_t serial = 0;
+        const int result = nw_wifi_scan_frequencies_names(
+            reinterpret_cast<const uint8_t (*)[32]>(missing.ssid), missing.length, missing.count,
+            probeCount ? probeMhz : nullptr, probeCount, &serial);
+        if (!result && serial) {
+            const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+            static unsigned probes;
+            if (++probes <= 8 || probes % 64 == 0)
+                log("a80211: probe %u: %u name(s), %u channels, serial %u%s\n", probes, missing.count, probeCount, serial,
+                    merged ? " (merged)" : "");
+            scan_serial_push(serial);
+            known_mark_probed(&missing, now);
+            gScanCursor = 0;
+            gResultsShown = link == ShengWifiLinkNone && airScans++ < 3 ? 0 : 24;
+            if (!merged) {
+                sheng_wifi_air_mark(&gAir, probeCount ? probeMhz : nullptr, probeCount, now);
+                if (link == ShengWifiLinkNone)
+                    __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+            }
+            x1e_wifi_wake();
+            return 0;
+        }
+        log("a80211: named probe not queued (%d), answering from held list\n", result);
+        answer_scan_from_cache(throttledByAwdl, awdlCoex);
+        return 0;
+    }
     if (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan)
-            gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-        static unsigned answered;
-        if (++answered <= 8 || answered % 64 == 0)
-            log("a80211: scan %u answered from the held networks (awdl=%#x)\n", answered, awdlCoex);
-        gScanning = 1;
-        gScanCursor = 0;
-        gResultsShown = 24;
-        uint64_t at;
-        clock_interval_to_deadline(throttledByAwdl ? 500u : 2000u, kMillisecondScale, &at);
-        if (gCachedScan)
-            thread_call_enter_delayed(gCachedScan, at);
+        answer_scan_from_cache(throttledByAwdl, awdlCoex);
         return 0;
     }
     if (unassocBgScan && (awdlCoex & kX1EAwdlCoexActivePeer) != 0u) {
@@ -862,16 +1126,24 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         }
     }
     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-    gScanning = 1;
     gScanCursor = 0;
-    static unsigned airScans;
     gResultsShown = link == ShengWifiLinkNone && airScans++ < 3 ? 0 : 24;   // the ring buffer is small
-    const int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr,
-                                                ssid && ssidLength <= 32 ? ssidLength : 0, frequencies ? mhz : nullptr, frequencies);
+    uint32_t serial = 0;
+    const int result = nw_wifi_scan_frequencies_names(
+        names.count ? reinterpret_cast<const uint8_t (*)[32]>(names.ssid) : nullptr, names.length, names.count,
+        frequencies ? mhz : nullptr, frequencies, &serial);
     if (result) {
         __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
         return ENETDOWN;
     }
+    if (!serial) {
+        // The lower layer kept an older control request and could not queue this scan: answer from the held list so
+        // airportd still gets its scan-done event.
+        log("a80211: scan request not queued, answering from held list\n");
+        answer_scan_from_cache(false, awdlCoex);
+        return 0;
+    }
+    scan_serial_push(serial);
     if (!merged) {
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         if (link == ShengWifiLinkNone)
@@ -889,9 +1161,8 @@ int associate(apple80211req &rq)
     int error = copy_association(rq, a, auth_lower, auth_upper);
     if (error)
         return error;
-    log("a80211: join request: layout %u, ssid \"%.*s\", auth %#x/%#x, key length %u, cipher %u, flags %#x\n", rq.req_len,
-        static_cast<int>(a.ssid_length <= 32 ? a.ssid_length : 32), reinterpret_cast<const char *>(a.ssid),
-        auth_lower, auth_upper, a.key_length, a.key_cipher, a.key_flags);
+    log("a80211: join request: layout %u, ssid length %u, auth %#x/%#x, key length %u, cipher %u, flags %#x\n", rq.req_len,
+        a.ssid_length, auth_lower, auth_upper, a.key_length, a.key_cipher, a.key_flags);
     if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64)
         return EINVAL;
     // Open networks, WPA/WPA3 passphrases (cipher 10, 8..64 bytes) and a 32-byte PMK (cipher 6).
@@ -901,6 +1172,7 @@ int associate(apple80211req &rq)
     const bool hasKey = a.key_length != 0;
     if (!gPower)
         return ENETDOWN;
+    known_remember(a.ssid, a.ssid_length);
     gUserActed = true;   // from here the menu owns the radio
     nw_wifi_status current;
     nw_wifi_status_get(&current);
@@ -988,6 +1260,7 @@ int apple80211(bool set, apple80211req &rq)
                 nw_wifi_disconnect();
                 post_link_down(false, 0);
                 cancel_scan_cache_updated();
+                scan_serial_clear();
                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
             } else {
                 gLinkSuppressed = false;
@@ -1142,8 +1415,8 @@ int apple80211(bool set, apple80211req &rq)
         fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
         if (gResultsShown < 24) {
             ++gResultsShown;
-            log("a80211: scan result %u: %u MHz %d dBm \"%.*s\"\n", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len,
-                reinterpret_cast<const char *>(b.ssid));
+            log("a80211: scan result %u: %u MHz %d dBm ssid length %u\n", gScanCursor, b.freq_mhz, b.signal_dbm,
+                b.ssid_len);
         }
         return copy_out(rq, &out.res, sizeof out.res);
     }
@@ -1211,6 +1484,13 @@ extern "C" void x1e_a80211_driver_available(void)
     post_event(kEvDriverAvailable, &ev, sizeof ev);
 }
 
+// The board's join.txt is also a saved network; recording it here lets a later wildcard scan probe its name if it is
+// hidden, without waiting for an airportd named scan.
+extern "C" void x1e_a80211_remember_network(const uint8_t *ssid, size_t length)
+{
+    known_remember(ssid, length);
+}
+
 extern "C" void x1e_a80211_init(void)
 {
     gRing = static_cast<char *>(IOMallocData(kRingBytes));
@@ -1218,6 +1498,12 @@ extern "C" void x1e_a80211_init(void)
     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
     gScanCacheLock = IOSimpleLockAlloc();
     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+    gScanSerialLock = IOSimpleLockAlloc();
+    gKnownLock = IOSimpleLockAlloc();
+    gKnownNetworkCount = 0;
+    gScanSerialCount = 0;
+    gCachedPending = 0;
+    gBoardProbeSerial = 0;
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
     log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
@@ -1252,6 +1538,44 @@ extern "C" int x1e_a80211_kernel(unsigned long cmd, void *req, void *buffer, uin
     return e;
 }
 
+// A directed active scan for one named network, used by the board's own join.txt bring-up (not an airportd scan, so no
+// SCAN_DONE event is owed for it).  The board join calls this when the held list lacks the name; scanning every active
+// 5 GHz and 2.4 GHz channel lets a hidden access point answer with its name.
+extern "C" int x1e_a80211_probe_name(const uint8_t *ssid, size_t length)
+{
+    if (!ssid || !length || length > X1E_WIFI_SSID_MAX)
+        return EINVAL;
+    if (!gPower)
+        return ENETDOWN;
+    // The board join polls every 5 s. Do not queue a second probe while the previous named scan is still in flight:
+    // its answer will fill the held list and the next round joins it.
+    if (gBoardProbeSerial && int32_t(nw_wifi_scan_done_serial() - gBoardProbeSerial) < 0)
+        return EBUSY;
+    gBoardProbeSerial = 0;
+    uint8_t names[1][X1E_WIFI_SSID_MAX] = {};
+    uint8_t lengths[1] = {static_cast<uint8_t>(length)};
+    memcpy(names[0], ssid, length);
+    uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES];
+    uint32_t count = 0;
+    const size_t bytes = sizeof(nw_wifi_channel) * NW_WIFI_CHANNELS_MAX;
+    nw_wifi_channel *chans = static_cast<nw_wifi_channel *>(IOMallocData(bytes));
+    if (chans) {
+        count = probe_channels(chans, mhz);
+        IOFreeData(chans, bytes);
+    }
+    uint32_t serial = 0;
+    const int result = nw_wifi_scan_frequencies_names(reinterpret_cast<const uint8_t (*)[32]>(names), lengths, 1,
+                                                      count ? mhz : nullptr, count, &serial);
+    if (!result) {
+        if (serial)
+            gBoardProbeSerial = serial;
+        sheng_wifi_air_mark(&gAir, count ? mhz : nullptr, count, continuous_ms());
+        log("a80211: board named probe queued (%u channel(s), serial %u)\n", count, serial);
+        x1e_wifi_wake();
+    }
+    return result;
+}
+
 // Whether the worker may (still) join join.txt's network on its own.
 extern "C" bool x1e_a80211_board_join_allowed(void)
 {
@@ -1267,9 +1591,14 @@ extern "C" void x1e_a80211_board_join_started(bool keyed)
 
 extern "C" void x1e_a80211_scan_done(void)
 {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-    gScanCursor = 0;
-    post_event(kEvScanDone, nullptr, 0);
+    const uint32_t done = nw_wifi_scan_done_serial();
+    const unsigned due = scan_serial_pop_done(done);
+    if (due) {
+        gScanCursor = 0;
+        log("a80211: scan serial %u ended: %u scan-done event(s)\n", done, due);
+        for (unsigned i = 0; i < due; ++i)
+            post_event(kEvScanDone, nullptr, 0);
+    }
     schedule_scan_cache_updated();
 }
 
@@ -1291,6 +1620,7 @@ extern "C" void x1e_a80211_connect_done(int result)
     if (pending)
         post_association_result();
     if (result == NW_RES_OK) {
+        known_remember(snapshot.ssid, snapshot.ssid_len);
         post_event(kEvSsidChanged, nullptr, 0);
         post_event(kEvBssidChanged, nullptr, 0);
         link_signal(snapshot.signal_dbm);

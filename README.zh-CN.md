@@ -68,7 +68,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | YogaStatus 状态栏（可选） | ✅ | 从 OPP `userland/menubar` 移植的 profile 驱动 `YogaStatus.app`（BSD-2-Clause-Patent）：显示 CPU 三簇、内存、网络、电池、GPU 频率/温度、90 Hz 刷新率与亮度；省略无硬件 boot-switch/旋转控制；真机快照已验证，登录项已暂存 |
 | [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
 | 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关已实测，不宣称硬件 4K HEVC 已修复 |
-| 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。 |
+| 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。2-lane HBR2 USB-C 扩展坞（DP→HDMI 桥片）自动识别，按显示器 EDID 选 60 Hz 时序扩展（如 2560×1440 60 Hz）。 |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
 | 雷电 / USB4 | 🔧 | 26C60/26C62 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
 | 睡眠与唤醒 | ⏳ | 待验证 |

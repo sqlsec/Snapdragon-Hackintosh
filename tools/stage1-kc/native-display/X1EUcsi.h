@@ -8,6 +8,10 @@ struct UcsiConnSnap {
     bool connected;
     uint8_t partnerFlags;
     uint8_t partnerType;
+    uint8_t powerMode;      /* UCSI GET_CONNECTOR_STATUS PWR_OPMODE (bits 18:16) */
+    bool provider;          /* power direction: 1 = we source VBUS, 0 = we sink */
+    uint32_t rdo;           /* request data object from the partner */
+    uint8_t battery;        /* battery charging status (bits 65:64) */
     uint16_t altSvid[2];
     uint32_t altMid[2];
 };
@@ -140,9 +144,14 @@ struct UcsiSession {
             numConn = msg[4] <= 3u ? msg[4] : 0u;
         } else if ((step == Status || step == Change) && index < numConn && size >= 4) {
             auto &port = conn[index];
+            port.powerMode = msg[2] & 7u;
             port.connected = (msg[2] & 8u) != 0;
+            port.provider = (msg[2] & 0x10u) != 0;
             port.partnerFlags = static_cast<uint8_t>((msg[2] >> 5) | (msg[3] << 3));
             port.partnerType = msg[3] >> 5;
+            port.rdo = size >= 8u ? uint32_t(msg[4]) | (uint32_t(msg[5]) << 8) |
+                                     (uint32_t(msg[6]) << 16) | (uint32_t(msg[7]) << 24) : 0u;
+            port.battery = size >= 9u ? static_cast<uint8_t>(msg[8] & 3u) : 0u;
             if (!port.connected) port = {};
         } else if (step == Modes && index < 2u * numConn && size >= 6) {
             auto &port = conn[index / 2u];

@@ -538,6 +538,17 @@ command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-
 timeout = 60
 
 [[test]]
+id = "wifi-name-scan"
+description = "Hidden-network named scan request parsing, held-list filtering and 5/2.4 GHz probe channels"
+paths = [
+  "tools/stage1-kc/native-wifi/WifiScan.h",
+  "tools/stage1-kc/native-wifi/WifiNameScan.h",
+  "tools/stage1-kc/native-wifi/test_wifi_name_scan.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-wifi tools/stage1-kc/native-wifi/test_wifi_name_scan.cpp -o {tmp}/test_wifi_name_scan && {tmp}/test_wifi_name_scan"
+timeout = 60
+
+[[test]]
 id = "metal-free-wakeup"
 description = "Free-wakeup display link refresh policy"
 paths = [

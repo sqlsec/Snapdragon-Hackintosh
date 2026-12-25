@@ -11,9 +11,13 @@ file's header or in the upstream project, for example:
   against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch;
   mesa-85fda3b-loop-fmad.patch by GuangYiDing, from UniXNU cd5d1f5d)
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
-  Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
-  under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
-  and applies them
+  Ath12kWifi-x1e-overlay.patch and Ath12kWifi-x1e-namescan.patch against 61c3fac),
+  built as a separate component under its own license; tools/stage5-wifi/prepare-ath12k.sh
+  fetches upstream and applies them
+- tools/stage1-kc/native-wifi/WifiNameScan.h: named-scan policy adapted from
+  onepluspad-2pro-macos Sm8750Wifi/WifiNameScan.h and WifiApple80211.h (issue #188,
+  commits 4763145b/5b5d6019, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+  contributors); rewritten for Ath12kWifi's cfg80211/wpa_supplicant transport
 - tools/update.py and tools/test_update.py: transactional ESP/userland updater and
   rollback tool integrated from sqlsec/Snapdragon-Hackintosh PR #55 (MIT, author matyle);
   tools/x1e-update.py keeps the extended YGAP toolkit and delegates incremental commands

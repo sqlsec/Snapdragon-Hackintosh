@@ -18,6 +18,9 @@ static const char usbKey[] = "debug.x1e_dp_usb";
 static const char adspKey[] = "debug.x1e_adsp_pas";
 static const char touchKey[] = "debug.x1e_dp_touch";
 enum { portActive = 1 << 8, portRateFailed = 1 << 9 };
+/* A DP->HDMI dock can pulse HPD for ~1.5 s while its HDMI output changes mode.
+ * Wait two 1 s polls before treating a missing orientation as a real unplug. */
+static const int kDockGoneTicks = 2;
 static volatile sig_atomic_t stopping;
 
 static void stopService(int reason)
@@ -71,6 +74,7 @@ static const struct DpAttempt kAttempts[] = {
     {4, 18}, /* HBR2, desktop 144 Hz */
     {4, 17}, /* HBR2, desktop 120 Hz */
     {4, 16}, /* HBR2, EDID preferred / fallback */
+    {4, 16}, /* HBR2 retry before dropping to HBR (2-lane dock cold start) */
     {5, 16}, /* HBR,  EDID preferred / fallback */
     {6, 16}, /* RBR,  EDID preferred / fallback */
 };
@@ -130,7 +134,7 @@ int main(void)
     signal(SIGTERM, stopService);
     int candidate = 0, connected = 0, failures = 0, delay = 0;
     int candidateChanges = -1, connectedChanges = -1;
-    int pollCount = 0, recoveries = 0;
+    int pollCount = 0, recoveries = 0, lostTicks = 0;
     bool managed = false;
     int bootWait = 0;
     bool waitForADSP = readValue(touchKey) == 2 && readValue("debug.x1e_boot_wdog") == 1;
@@ -149,6 +153,28 @@ int main(void)
         }
         int orientation = policy ? port & 255 : 0;
         int request = orientation ? (policy << 8) | orientation : 0;
+        if (managed && connected && request == 0) {
+            if (++lostTicks < kDockGoneTicks) continue;
+            if (guardedChange(0, policy, changes, false)) {
+                managed = false;
+                connected = 0;
+                candidate = 0;
+                candidateChanges = connectedChanges = changes;
+                pollCount = recoveries = 0;
+            }
+            lostTicks = 0;
+            continue;
+        }
+        if (lostTicks) {
+            if (request == connected) {
+                candidate = request;
+                candidateChanges = connectedChanges = changes;
+                pollCount = recoveries = 0;
+                lostTicks = 0;
+                continue;
+            }
+            lostTicks = 0;
+        }
         if (request != candidate || changes != candidateChanges) {
             candidate = request;
             candidateChanges = changes;

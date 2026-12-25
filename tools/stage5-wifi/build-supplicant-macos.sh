@@ -76,6 +76,9 @@ set -e
 [ "\$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 BIN=/usr/local/libexec/x1e-wpa_supplicant
 PLIST=/Library/LaunchDaemons/org.x1e.wifi.supplicant.plist
+LABEL=org.x1e.wifi.supplicant
+BIN_OLD="\$BIN.prev-install"
+PLIST_OLD="\$PLIST.prev-install"
 mkdir -p /usr/local/libexec /usr/local/etc/x1e-wifi
 sysctl -b debug.x1e_wifi_supplicant > "\$BIN.new"
 echo "$SUP_SHA  \$BIN.new" | shasum -a 256 -c -
@@ -84,15 +87,52 @@ echo "$PLIST_SHA  \$PLIST.new" | shasum -a 256 -c -
 chown root:wheel "\$BIN.new" "\$PLIST.new"
 chmod 755 "\$BIN.new"
 chmod 644 "\$PLIST.new"
+plutil -lint "\$PLIST.new" >/dev/null
 codesign --force --sign - --identifier org.x1e.wifi.supplicant "\$BIN.new" || echo "codesign failed; keeping the linker ad-hoc signature"
 printf '# Networks arrive from the kernel control channel (join.txt in the addon).\nap_scan=1\n' > /usr/local/etc/x1e-wifi/wpa_supplicant.conf
 chmod 600 /usr/local/etc/x1e-wifi/wpa_supplicant.conf
-launchctl bootout system/org.x1e.wifi.supplicant 2>/dev/null || true
+[ ! -f "\$BIN" ] || cp -p "\$BIN" "\$BIN_OLD"
+[ ! -f "\$PLIST" ] || cp -p "\$PLIST" "\$PLIST_OLD"
+service_loaded() { launchctl print "system/\$LABEL" >/dev/null 2>&1; }
+stop_service() {
+  launchctl bootout "system/\$LABEL" 2>/dev/null || true
+  i=0
+  while service_loaded && [ "\$i" -lt 30 ]; do
+    sleep 1
+    i=\$((i + 1))
+  done
+}
+start_service() {
+  if service_loaded; then
+    launchctl enable "system/\$LABEL" 2>/dev/null || true
+    launchctl kickstart -k "system/\$LABEL" 2>/dev/null || true
+    return 0
+  fi
+  launchctl enable "system/\$LABEL" 2>/dev/null || true
+  i=0
+  while [ "\$i" -lt 5 ]; do
+    i=\$((i + 1))
+    if launchctl bootstrap system "\$PLIST"; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+stop_service
 mv -f "\$BIN.new" "\$BIN"
 mv -f "\$PLIST.new" "\$PLIST"
-launchctl bootstrap system "\$PLIST"
+if ! start_service; then
+  echo "ERROR: launchd could not start \$LABEL; restoring previous files" >&2
+  if [ -f "\$BIN_OLD" ]; then cp -p "\$BIN_OLD" "\$BIN"; fi
+  if [ -f "\$PLIST_OLD" ]; then cp -p "\$PLIST_OLD" "\$PLIST"; fi
+  stop_service
+  start_service || true
+  exit 1
+fi
+rm -f "\$BIN_OLD" "\$PLIST_OLD"
 sleep 3
-launchctl print system/org.x1e.wifi.supplicant | grep -E "state|pid|runs|last exit" || true
+launchctl print "system/\$LABEL" | grep -E "state|pid|runs|last exit" || true
 echo "installed; en0 should get an address within ~30 s:"
 sleep 20
 ipconfig getifaddr en0 || { echo "no address yet; asking for DHCP"; ipconfig set en0 DHCP; sleep 10; ipconfig getifaddr en0 || true; }
