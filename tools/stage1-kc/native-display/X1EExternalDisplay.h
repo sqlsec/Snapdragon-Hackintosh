@@ -97,6 +97,7 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     if (!display->fPanel) return kIOReturnBadArgument;
     if (!link) {
         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EExternalDisplayOnline, 0u, __ATOMIC_RELEASE);
         display->setExternalVsync(false);
         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
         display->fDpuPll = false;
@@ -119,9 +120,11 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setProperty("IODisplayEDID", link->edid, link->edidLen);
     display->setProperty("X1EExternalOnline", true);
     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EExternalDisplayOnline, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
-    display->setExternalVsync(true);
-    display->scheduleNextVBL();
+    const bool powered = x1eDisplaysAwake();
+    display->setExternalVsync(powered);
+    if (powered) display->scheduleNextVBL();
     display->hotPlug_notify(1);
     IOLog("X1EExternal: hotplug port=%u %ux%u rate=%u timings=%u sink=%s\n", link->portIndex, mode.hdisplay,
           mode.vdisplay, display->fRefreshHz, display->fTimingCount,
@@ -161,7 +164,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
 {
     using namespace x1e_typec_dp;
     auto *link = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
-    if (!link || !fPanel || !__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) ||
+    if (!link || !fPanel || link->streamSuspended || !__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
@@ -274,7 +277,8 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
 {
     using namespace x1e_typec_dp;
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
+    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) ||
+        (options & kStreamSuspended) || !fPanel->fDpuSmmuReady)
         return false;
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
         if (__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) &&

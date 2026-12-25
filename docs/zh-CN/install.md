@@ -434,12 +434,15 @@ sudo tools/deploy-esp.sh
 | **音频 HAL / 视频硬件加速** | 在 Mac 上分别运行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 和 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **守护替身与 Apple 账户（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 会将 `mobileactivationd`、`ospredictiond` 重定向到 `/usr/local/libexec/x1e-absentd`（立即关闭其 Mach 服务连接）；`/usr/libexec/dasd` 保持启用，以便 DuetActivityScheduler 与 iCloud 照片同步正常工作。在 Mac 或 Yoga 上运行 `tools/stage4-absentd/build.sh`，安装已签名的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若复用的旧系统盘曾在 `launchd` 禁用过 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需执行 `sudo launchctl enable` 重新启用（否则登录 Apple 账户时 `akd` 会在同步 XPC 等待 `mobileactivationd` 上每次卡满 60s × 3 超时转圈） |
 | **共享 Metal 着色器 / PCM 缓存** | 可选：在 macOS 上运行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 预热 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒进程只读复用），并用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 缓存 |
+| **合盖与显示睡眠** | 合盖会通知系统关闭内屏；是否进入睡眠由电源和外接屏状态决定，开盖后恢复显示。该行为不依赖睡眠调试开关 |
 
 <a id="usb4"></a>
 
 ### USB4、雷电和外接显示器
 
 只接屏幕时，先按上表安装两个显示辅助程序，再选 `macos-dp`。使用 USB4 硬盘盒或雷电网桥时，先按 6.1 节准备 26C60 内核和信任缓存。在 Linux 下把 `/mnt/windows-ro` 换成自己的 Windows **只读**挂载点，用下面的 KC 构建命令替换 6.1 节对应命令。提取的固件保存在本机 `build/` 目录。
+
+显示睡眠或系统睡眠时，外接屏会同步停止输出，唤醒后恢复原有布局；息屏期间热插外接屏会保留已训练的链路，等显示恢复后再输出画面。
 
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
@@ -467,6 +470,10 @@ system_profiler SPDisplaysDataType
 **ASM246x 重插后能看到硬盘盒但找不到磁盘**。在 P0 或 P1，若 USB4 路由器为 `174c:2463`，且初次扫描只发现两级 `1b21:2463` PCIe 桥，驱动会每隔 50 毫秒复查一次 `03:00.0`，最多 30 次。只有连接代次和路由仍匹配、连续两次读到同一 NVMe 端点，才配置它。用 `diskutil list external` 和访达核对磁盘及挂载状态。单凭 `spd=40G` 或雷电面板中的硬盘盒无法确认磁盘已就绪。P2 沿用原流程。
 
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
+
+### 电源键与显示睡眠
+
+屏幕亮着时短按电源键，系统会先锁屏再关闭显示；屏幕熄灭时短按电源键会点亮显示并取消正在等待的睡眠。驱动不处理长按，长按仍由硬件直接断电。唤醒后需要先松开电源键，再次短按才会生效。
 
 ## 9. 恢复与排错
 

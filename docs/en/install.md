@@ -457,12 +457,15 @@ For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), o
 | **Audio HAL / video acceleration** | On a Mac, run `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` and `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **Stand-in daemon & Apple Account (`x1e-absentd`)** | `k27-deny-exec` in `config/unixnu.toml` redirects `mobileactivationd` and `ospredictiond` to `/usr/local/libexec/x1e-absentd` so their Mach service connections close immediately; `/usr/libexec/dasd` is left enabled so DuetActivityScheduler and iCloud Photos sync work. Run `tools/stage4-absentd/build.sh` on a Mac or on the Yoga and install the signed binary with `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`; if migrating an older system image where `com.apple.mobileactivationd`, `com.apple.apsd` or `com.apple.fairplayd` were disabled in `launchd`, re-enable them with `sudo launchctl enable` (otherwise `akd` blocks for 60s × 3 waiting on synchronous XPC to `mobileactivationd` during Apple Account sign-in) |
 | **Shared Metal shader / PCM cache** | Optional: run `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` on macOS to pre-seed `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` for sandboxed apps (Chromium/WebKit), and `tools/stage4-native-metal/sync-shared-air-cache.sh` to share compiled IR3 shaders |
+| **Lid close and display sleep** | Closing the lid notifies the system to turn off the internal display; sleep depends on power and external-display state, and opening the lid restores the display. This does not depend on the sleep debug switch |
 
 <a id="usb4"></a>
 
 ### USB4 / Thunderbolt and external displays
 
 For a display alone, install the two display helpers above and select `macos-dp`. For USB4 storage or ThunderboltIP, prepare the 26C60 kernel and trust cache in section 6.1. On Linux, substitute your **read-only** Windows mount for `/mnt/windows-ro` and use the following KC build command in place of the one in 6.1. The firmware stays in the local `build/` directory.
+
+During display sleep or system sleep, the external display stops output and resumes with the existing layout after wake. Plugging in an external display while the displays are off keeps the trained link and starts output once the display powers back on.
 
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
@@ -490,6 +493,10 @@ With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thun
 **ASM246x enclosure appears after a reconnect but its disk is missing.** On P0 and P1, if the USB4 router is `174c:2463` and the first scan finds only two `1b21:2463` PCIe bridges, the driver checks `03:00.0` every 50 ms for up to 30 attempts. It configures the NVMe endpoint only after two matching observations with the same connection generation and route. Check the disk and mounted volumes with `diskutil list external` and Finder. Neither `spd=40G` nor an enclosure in the Thunderbolt panel confirms that the disk is ready. P2 retains its existing behavior.
 
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
+
+### Power key and display sleep
+
+With a display on, a short power-key press locks the session and then turns the displays off. With the displays off, a short press wakes them and cancels a pending sleep. The driver leaves long presses alone so the hardware still forces power off. After wake, release the key before another short press takes effect.
 
 ## 9. Recovery and troubleshooting
 
