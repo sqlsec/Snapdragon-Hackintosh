@@ -434,12 +434,15 @@ sudo tools/deploy-esp.sh
 | **音频 HAL / 视频硬件加速** | 在 Mac 上分别运行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 和 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **守护替身与 Apple 账户（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 会将 `mobileactivationd`、`ospredictiond` 重定向到 `/usr/local/libexec/x1e-absentd`（立即关闭其 Mach 服务连接）；`/usr/libexec/dasd` 保持启用，以便 DuetActivityScheduler 与 iCloud 照片同步正常工作。在 Mac 或 Yoga 上运行 `tools/stage4-absentd/build.sh`，安装已签名的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若复用的旧系统盘曾在 `launchd` 禁用过 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需执行 `sudo launchctl enable` 重新启用（否则登录 Apple 账户时 `akd` 会在同步 XPC 等待 `mobileactivationd` 上每次卡满 60s × 3 超时转圈） |
 | **共享 Metal 着色器 / PCM 缓存** | 可选：在 macOS 上运行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 预热 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒进程只读复用），并用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 缓存 |
+| **合盖与显示睡眠** | 合盖会通知系统关闭内屏；是否进入睡眠由电源和外接屏状态决定，开盖后恢复显示。该行为不依赖睡眠调试开关 |
 
 <a id="usb4"></a>
 
 ### USB4、雷电和外接显示器
 
 只接屏幕时，先按上表安装两个显示辅助程序，再选 `macos-dp`。使用 USB4 硬盘盒或雷电网桥时，先按 6.1 节准备 26C60 内核和信任缓存。在 Linux 下把 `/mnt/windows-ro` 换成自己的 Windows **只读**挂载点，用下面的 KC 构建命令替换 6.1 节对应命令。提取的固件保存在本机 `build/` 目录。
+
+显示睡眠或系统睡眠时，外接屏会同步停止输出，唤醒后恢复原有布局；息屏期间热插外接屏会保留已训练的链路，等显示恢复后再输出画面。
 
 ```bash
 tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"

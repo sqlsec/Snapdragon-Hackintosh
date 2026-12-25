@@ -386,6 +386,7 @@ class XnuDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(XnuDisplay)
 public:
     int dp0MirrorCtl(int cmd);   // 5.43: 13 = mirror on, 14 = off, 15 = read-only pipeline dump
+    int setExternalStreamPower(bool on);
     bool start(IOService *) override;
     void stop(IOService *) override;
     bool start_hardware() override;
@@ -4650,6 +4651,15 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
 // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
+static volatile uint32_t gX1EInternalDisplayOn = 1u;
+static volatile uint32_t gX1EExternalDisplayPowerOn = 0u;
+static inline bool x1eDisplaysAwake()
+{
+    return __atomic_load_n(&gX1EInternalDisplayOn, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gX1EExternalDisplayPowerOn, __ATOMIC_ACQUIRE) != 0u;
+}
+static volatile uint32_t gX1EExternalDisplayOnline = 0u;
+
 static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
 static IOMemoryMap *gX1ELidMap = nullptr;
 static volatile uint32_t *gX1ELidReg = nullptr;
@@ -4696,27 +4706,36 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     if (shared)
         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
 
-    if (x1e_sleep_enabled() && (!shared || __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) == 0u)) {
+    auto sleepingNow = [shared]() {
+        return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
+    };
+    if (!sleepingNow()) {
         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
             if (!gX1ELidPublished) {
-                gX1ELidPublished = true;
-                gX1ELidReportedState = curOpen;
-                gX1ELidCandState = curOpen;
-                gX1ELidCandStreak = 0u;
-                rd->receivePowerNotification(kIOPMEnableClamshell |
-                                             (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
-                IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
+                if (!sleepingNow()) {
+                    gX1ELidPublished = true;
+                    gX1ELidReportedState = curOpen;
+                    gX1ELidCandState = curOpen;
+                    gX1ELidCandStreak = 0u;
+                    rd->receivePowerNotification(kIOPMEnableClamshell |
+                                                 (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
+                    IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
+                }
             } else if (curOpen != gX1ELidReportedState) {
                 if (curOpen == gX1ELidCandState) {
                     if (++gX1ELidCandStreak >= 3u) { // 150 ms debounce (3 * 50 ms)
-                        gX1ELidReportedState = curOpen;
-                        gX1ELidCandStreak = 0u;
-                        if (curOpen) {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
-                            IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
+                        if (sleepingNow()) {
+                            gX1ELidCandStreak = 0u;
                         } else {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
-                            IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
+                            gX1ELidReportedState = curOpen;
+                            gX1ELidCandStreak = 0u;
+                            if (curOpen) {
+                                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+                                IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
+                            } else {
+                                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
+                                IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
+                            }
                         }
                     }
                 } else {
@@ -4802,7 +4821,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
         if (shared)
             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
-        if (x1e_sleep_enabled() && lidOpen) {
+        if (lidOpen) {
             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
                 gX1ELidReportedState = 1;
                 gX1ELidCandState = 1;
@@ -6238,6 +6257,75 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
     return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
 }
 
+// Stop and restart the external DP stream for display sleep while keeping the trained link,
+// EDID, hotplug state and display layout intact. Mainlink stays up; STATE_CTRL goes idle and
+// the DPU interface/pipe are detached so the sink receives no video and blanks.
+int XnuDisplay::setExternalStreamPower(bool on)
+{
+    using namespace x1e_typec_dp;
+    if (!fPanel || !fDpuMdp) return kIOReturnBadArgument;
+    Dp0State *st = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return ENODEV;
+    if (!IOLockTryLock(st->lock)) {
+        IOLog("X1EExternal: stream %s skipped (dp lock busy)\n", on ? "resume" : "suspend");
+        return EBUSY;
+    }
+    int rc = 0;
+    const DpHardware &hw = st->hardware();
+    const bool online = __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) != 0u;
+    if (!online || !st->pipeActive) {
+        // no external stream owned yet
+    } else if (!on) {
+        if (!st->streamSuspended) {
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
+            if (!options) options = st->activeOptions | 0x80000000u;
+            __atomic_store_n(&gX1EDp0Mirror, options | kStreamSuspended, __ATOMIC_RELEASE);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+            dp0WriteStateCtrl(hw, 0x100u);
+            IOSleep(32);
+            dp0WriteStateCtrl(hw, 0u);
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            dpuMirrorDisable(fDpuMdp, hw);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+            IOSleep(40);
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            dpuMirrorDetach(fDpuMdp, st->activeOptions, hw);
+            if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, false);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+            st->streamSuspended = true;
+            snprintf(st->status, sizeof(st->status), "extend suspended port=%u intf=%u", st->portIndex, hw.intf);
+            IOLog("X1EExternal: stream off (suspend) port=%u intf=%u\n", st->portIndex, hw.intf);
+        }
+    } else if (st->streamSuspended) {
+        const uint32_t opts = st->activeOptions;
+        char err[128] = {};
+        rc = dp0PrepDpuSourceLocked(st, err, sizeof(err), opts);
+        if (rc == 0) {
+            MirrorReport rep{};
+            if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, st->bpp == 18u);
+            dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : dpuVbif(), st->mode, opts, rep, hw);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (!(opts & kMirOptBorderOnly)) {
+                __atomic_store_n(&gX1EDp0Mirror, opts | 0x80000000u, __ATOMIC_RELEASE);
+                dpuMirrorCursor(fDpuMdp, opts);
+            }
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+            st->streamReady = true;
+            st->desktopPrepared = false;
+            st->streamSuspended = false;
+            snprintf(st->status, sizeof(st->status), "extend on port=%u intf=%u resumed=1", st->portIndex, hw.intf);
+            IOLog("X1EExternal: stream on (resume) port=%u intf=%u\n", st->portIndex, hw.intf);
+        } else {
+            IOLog("X1EExternal: stream resume failed rc=%d %s\n", rc, err);
+        }
+    }
+    if (st->lock) IOLockUnlock(st->lock);
+    return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 // AppleParavirtDisplay::do_power_state_change_gated: the display is on while both the system and WindowServer (setAPIPowerState)
 // want it on; each change goes to WindowServer as a power state notification, which CoreAnimation waits for before it swaps.
 IOReturn XnuDisplay::do_power_state_change_gated()
@@ -6250,6 +6338,13 @@ IOReturn XnuDisplay::do_power_state_change_gated()
         IOLog("XnuDisplay: do_power_state_change_gated sys=%u api=%u fDisplayOn=%u\n", sysPwr, apiPwr, fDisplayOn);
     }
     bool on = sysPwr && apiPwr;
+    if (fPanel) {
+        __atomic_store_n(&gX1EExternalDisplayPowerOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gX1EInternalDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+        if (X1EPlatformShared *shared = x1ePlatformShared())
+            __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+    }
     if (on == fDisplayOn)
         return kIOReturnSuccess;
     if (!on) {
@@ -6268,18 +6363,20 @@ IOReturn XnuDisplay::do_power_state_change_gated()
     fDisplayOn = on;
     at<uint32_t>(this, kHardwarePowered) = on;
     if (fPanel) {
-        setExternalVsync(on && __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE));
+        const bool online = __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) != 0u;
         if (on) {
+            (void)setExternalStreamPower(true);
+            setExternalVsync(online);
             fPrevVblTs = fVBLDue = fLastVSyncStamp = 0;
             scheduleNextVBL();
-        } else if (fVBL) {
-            fVBL->cancelTimeout();
+        } else {
+            setExternalVsync(false);
+            if (fVBL) fVBL->cancelTimeout();
+            (void)setExternalStreamPower(false);
         }
         powerstate_notify(true, on);
         return kIOReturnSuccess;
     }
-    if (X1EPlatformShared *shared = x1ePlatformShared())
-        __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
     IOLog("XnuDisplay: display %s\n", on ? "on" : "off");
     if (!on) {
         if (gX1EBrightnessRaw > 0u)
@@ -9767,6 +9864,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, false);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         st->pipeActive = st->streamReady = st->desktopPrepared = false;
+        st->streamSuspended = false;
         st->activeOptions = 0u;
         restoreMdpClockLocked(st);
     };
@@ -9793,8 +9891,29 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         // 扩展模式不要求与内屏同比例：首帧到来之前先 1:1 显示内屏的一部分，之后由外屏自己的画面接管。
         const bool supported = extend || (st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
             (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay)));
-        rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
-        if (rc != 0) {
+        // 宿主显示息屏时热插外屏：保留已训练端口，但挂起视频流，待显示电源恢复后再出帧。
+        const bool deferStream = extend && !on && !conflict && supported && !x1eDisplaysAwake();
+        rc = (on || conflict) ? EBUSY : (!supported ? EINVAL :
+             (deferStream ? 0 : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts)));
+        if (deferStream) {
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            __atomic_store_n(&gX1EDp0Mirror, opts | kStreamSuspended, __ATOMIC_RELEASE);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+            dp0WriteStateCtrl(hw, 0x100u);
+            IOSleep(32);
+            dp0WriteStateCtrl(hw, 0u);
+            st->activeOptions = opts;
+            st->pipeActive = true;
+            st->streamSuspended = true;
+            st->streamReady = true;     // 与运行期挂起一致：恢复路径 dp0PrepDpuSourceLocked 需此标记
+            st->desktopPrepared = false;
+            snprintf(st->status, sizeof(st->status), "extend suspended port=%u intf=%u display_off=1",
+                     st->portIndex, hw.intf);
+            IOLog("X1EExternal: stream deferred (display off) port=%u intf=%u\n", st->portIndex, hw.intf);
+            const IOReturn result = fExternalHead->fDpuRefreshGate->runAction(externalLinkGated, st);
+            if (result != kIOReturnSuccess)
+                IOLog("X1EExternal: deferred link notification failed %#x\n", result);
+        } else if (rc != 0) {
             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?
                      "err=pipe_busy" : !supported ? "err=unsupported_mode" : err);
         } else {
@@ -9813,6 +9932,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
             st->activeOptions = opts;
             st->pipeActive = true;
+            st->streamSuspended = false;
             if (!(opts & kMirOptEarlySend) && (st->desktopPrepared || (opts & kMirOptRetrigger))) {
                 dp0WriteStateCtrl(hw, kDpStateSendVideo);
             }

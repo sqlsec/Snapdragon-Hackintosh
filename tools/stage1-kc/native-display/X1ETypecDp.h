@@ -1905,6 +1905,7 @@ static constexpr uint32_t kMirOptCtl1        = 1u << 19;
 static constexpr uint32_t kMirOptDma1        = 1u << 20;
 static constexpr uint32_t kMirOptActive      = 1u << 21;
 static constexpr uint32_t kMirOptDualFetch   = 1u << 22;
+static constexpr uint32_t kStreamSuspended = 1u << 27;
 static constexpr uint32_t kRetiming = 1u << 29;
 static constexpr uint32_t kIndependentFetch = 1u << 30;
 static constexpr uint32_t kDesktopOptions = kMirOptWideBus | kMirOptPeriphFlush | kMirOptMisr |
@@ -2022,7 +2023,7 @@ static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32
  * Called after every internal flip while the mirror is on (CTL lock held). */
 static inline void dpuMirrorSyncFetch(volatile uint32_t *mdp, uint32_t opts = 0u)
 {
-    if (opts & (kIndependentFetch | kRetiming)) return;
+    if (opts & (kIndependentFetch | kRetiming | kStreamSuspended)) return;
     const uint32_t source = (opts & kMirOptDma1) ? kMdpDma1 : kMdpVig3;
     for (uint32_t off : kSsppFetchRegs) {
         const uint32_t value = mdp[(kMdpVig0 + off) / 4u];
@@ -2090,7 +2091,7 @@ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, ui
 
 static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
 {
-    if (opts & (kIndependentFetch | kRetiming)) return;
+    if (opts & (kIndependentFetch | kRetiming | kStreamSuspended)) return;
     if (!(opts & kMirOptCursor) || (opts & (kMirOptDma1 | kMirOptBorderOnly))) return;
     const uint32_t control = mirrorCtl(opts) / 4u;
     const volatile uint32_t *inner = mdp + 0x24000u / 4u;
@@ -2527,6 +2528,7 @@ struct Dp0State {
     bool     linkTrained = false;
     bool     desktopPrepared = false;
     bool     pipeActive = false;
+    bool     streamSuspended = false;
     uint32_t activeOptions = 0u;
     PortRouting route{};
     bool retimerSaved = false;
