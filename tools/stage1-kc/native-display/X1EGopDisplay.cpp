@@ -83,6 +83,7 @@ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/hidsystem/IOHIDSystem.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -95,6 +96,10 @@ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
+#include <sys/ucred.h>
+#include <bsm/audit.h>
 #include <kern/thread_call.h>
 
 extern "C" void proc_selfname(char *, int);
@@ -4651,6 +4656,42 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
 // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
+// PMK8350 PON KPDPWR via the SPMI v7 observer (same registers as x1e_s2idle.c), polled while awake so a
+// power-key press wakes display sleep and aborts the pre-sleep black-screen window too.
+static constexpr uint64_t kX1ESpmiCorePhys = 0x0C400000ULL;
+static constexpr uint64_t kX1ESpmiCnfgPhys = 0x0C42D000ULL;
+static constexpr uint64_t kX1ESpmiObsvPhys = 0x0C440000ULL;
+static constexpr uint32_t kX1ESpmiObsvSize = 0x20u * 1024u;
+static constexpr uint32_t kX1EPonPpid = 0x013u;
+static constexpr uint8_t kX1EPonIntRtSts = 0x10u;
+static constexpr uint8_t kX1EPonKpdpwrBit = 0x80u;
+static IOMemoryMap *gX1ESpmiCoreMap = nullptr;
+static IOMemoryMap *gX1ESpmiCnfgMap = nullptr;
+static IOMemoryMap *gX1ESpmiObsvMap = nullptr;
+static volatile uint32_t *gX1ESpmiCoreReg = nullptr;
+static volatile uint32_t *gX1ESpmiCnfgReg = nullptr;
+static volatile uint32_t *gX1ESpmiObsvReg = nullptr;
+static int gX1EPonApid = -1;
+static bool gX1EPowerKeyInitDone = false;
+static constexpr uint64_t kX1EPowerKeyShortPressMaxMs = 2000ULL;
+static constexpr uint64_t kX1EPowerKeyWakeAssertMs = 8000ULL;
+static int gX1EPowerKeyState = -1;
+static uint32_t gX1EPowerKeyDownStreak = 0u;
+static uint32_t gX1EPowerKeyUpStreak = 0u;
+static uint32_t gX1EPowerKeyRaw = 0u;
+static uint64_t gX1EPowerKeyHits = 0ULL;
+static uint64_t gX1EPowerKeyActivations = 0ULL;
+static uint64_t gX1EPowerKeyShortDeadline = 0ULL;
+static uint64_t gX1EPowerKeyLongIgnored = 0ULL;
+static uint64_t gX1EPowerKeyLockActions = 0ULL;
+static uint64_t gX1EPowerKeyWakeActions = 0ULL;
+static bool gX1EPowerKeyPressActive = false;
+static bool gX1EPowerKeyWakeSuppress = false;
+static bool gX1EPowerKeyWakeSawDown = false;
+static IOPMDriverAssertionID gX1EPowerKeyAssertion = 0;
+static bool gX1EPowerKeyAssertActive = false;
+static uint64_t gX1EPowerKeyAssertDeadline = 0;
+static IOService *gX1EHidSystem = nullptr;
 static volatile uint32_t gX1EInternalDisplayOn = 1u;
 static volatile uint32_t gX1EExternalDisplayPowerOn = 0u;
 static inline bool x1eDisplaysAwake()
@@ -4698,6 +4739,397 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
                   nullptr, 0, x1eLidOpenSysctl, "I",
                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
 
+static bool x1eMapRegisterBlock(uint64_t phys, uint32_t size, IOMemoryMap *&map, volatile uint32_t *&reg)
+{
+    if (reg)
+        return true;
+    if (IODeviceMemory *m = IODeviceMemory::withRange(phys, size)) {
+        map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (map)
+            reg = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    }
+    return reg != nullptr;
+}
+
+static void x1eInitPowerKey()
+{
+    if (gX1EPowerKeyInitDone)
+        return;
+    gX1EPowerKeyInitDone = true;
+    if (!x1eMapRegisterBlock(kX1ESpmiCorePhys, 0x3000u, gX1ESpmiCoreMap, gX1ESpmiCoreReg) ||
+        !x1eMapRegisterBlock(kX1ESpmiCnfgPhys, 0x4000u, gX1ESpmiCnfgMap, gX1ESpmiCnfgReg) ||
+        !x1eMapRegisterBlock(kX1ESpmiObsvPhys, kX1ESpmiObsvSize, gX1ESpmiObsvMap, gX1ESpmiObsvReg)) {
+        IOLog("[x1e-powerkey] SPMI observer map failed\n");
+        return;
+    }
+    const uint32_t ver = gX1ESpmiCoreReg[0];
+    const uint32_t cnt = gX1ESpmiCoreReg[1] & 0x7FFu;
+    if ((ver >> 28) != 7u || cnt == 0u || cnt > 1024u) {
+        IOLog("[x1e-powerkey] unsupported SPMI ver=%#x cnt=%u\n", ver, cnt);
+        return;
+    }
+    int found = -1;
+    uint32_t bestOwner = 8u;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint32_t entry = gX1ESpmiCoreReg[(0x2000u >> 2) + i];
+        if (entry == 0u || ((entry >> 8) & 0xFFFu) != kX1EPonPpid)
+            continue;
+        const uint32_t owner = gX1ESpmiCnfgReg[i] & 7u;
+        if (found < 0 || (owner == 0u && bestOwner != 0u)) {
+            found = static_cast<int>(i);
+            bestOwner = owner;
+        }
+    }
+    gX1EPonApid = found;
+    IOLog("[x1e-powerkey] SPMI v7 cnt=%u PON APID=%d\n", cnt, gX1EPonApid);
+}
+
+static bool x1eSpmiWaitDone(volatile uint32_t *statusReg, int maxSpins)
+{
+    for (int i = 0; i < maxSpins; i++) {
+        const uint32_t st = statusReg[0];
+        if (st & 1u)
+            return (st & 0xEu) == 0u;
+    }
+    return false;
+}
+
+static int x1eSpmiReadObserver(int apid, uint8_t reg, uint8_t *out, unsigned n)
+{
+    if (apid < 0 || !gX1ESpmiObsvReg || n == 0u || n > 8u)
+        return -1;
+    volatile uint32_t *ch = gX1ESpmiObsvReg + (0x20u >> 2) * static_cast<uint32_t>(apid);
+    (void)x1eSpmiWaitDone(&ch[2], 2000);
+    ch[0] = (1u << 27) | (static_cast<uint32_t>(reg) << 4) | (n - 1u);
+    __sync_synchronize();
+    if (!x1eSpmiWaitDone(&ch[2], 50000))
+        return -1;
+    const uint32_t lo = ch[6];
+    const uint32_t hi = (n > 4u) ? ch[7] : 0u;
+    for (unsigned b = 0; b < n; b++)
+        out[b] = static_cast<uint8_t>(((b < 4u) ? lo : hi) >> (8u * (b & 3u)));
+    return 0;
+}
+
+static int x1eReadPowerKeyRaw()
+{
+    if (gX1EPonApid < 0) {
+        x1eInitPowerKey();
+        if (gX1EPonApid < 0)
+            return -1;
+    }
+    uint8_t sts = 0;
+    if (x1eSpmiReadObserver(gX1EPonApid, kX1EPonIntRtSts, &sts, 1u) != 0)
+        return -1;
+    gX1EPowerKeyRaw = sts;
+    return (sts & kX1EPonKpdpwrBit) ? 1 : 0;
+}
+
+static void x1eReportPowerKeyHidActivity()
+{
+    if (!gX1EHidSystem) {
+        if (OSDictionary *match = IOService::serviceMatching("IOHIDSystem")) {
+            gX1EHidSystem = IOService::waitForMatchingService(match, 0);
+            match->release();
+        }
+    }
+    if (!gX1EHidSystem)
+        return;
+    if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
+        if (OSNumber *zero = OSNumber::withNumber(static_cast<uint32_t>(0), 32)) {
+            dict->setObject("IOHIDActivityUserIdle", zero);
+            zero->release();
+            gX1EHidSystem->setProperties(dict);
+        }
+        dict->release();
+    }
+}
+
+extern "C" void x1eIohidPostEvent(IOHIDSystem *self, int what, void *location, AbsoluteTime ts,
+                                  NXEventData *data, OSObject *sender, UInt32 extPID,
+                                  bool processKEQ, UInt32 options)
+    __asm("__ZN11IOHIDSystem9postEventEiP14IOFixedPoint64yP11NXEventDataP8OSObjectjbj");
+
+class IOHIDEvent;
+extern "C" IOHIDEvent *x1eIohidVendorDefinedEvent(uint64_t timeStamp, uint32_t usagePage, uint32_t usage,
+                                                  uint32_t version, uint8_t *data, uint32_t length,
+                                                  uint32_t options)
+    __asm("__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj");
+extern "C" void x1eIohidDispatchEvent(IOHIDSystem *self, IOHIDEvent *event, uint32_t options)
+    __asm("__ZN11IOHIDSystem13dispatchEventEP10IOHIDEventj");
+extern "C" int proc_pidversion(proc_t);
+
+static uint64_t gX1EPowerKeyPostEvents = 0ULL;
+
+static int x1ePostSystemEventWithFlags(uint16_t subtype, uint32_t flags)
+{
+    if (!gX1EHidSystem) {
+        if (OSDictionary *match = IOService::serviceMatching("IOHIDSystem")) {
+            gX1EHidSystem = IOService::waitForMatchingService(match, 0);
+            match->release();
+        }
+    }
+    IOHIDSystem *hid = gX1EHidSystem ? OSDynamicCast(IOHIDSystem, gX1EHidSystem) : nullptr;
+    if (!hid)
+        return -1;
+    NXEventExt nx;
+    memset(&nx, 0, sizeof(nx));
+    nx.payload.type = NX_SYSDEFINED;
+    nx.payload.service_id = hid->getRegistryEntryID();
+    nx.payload.flags = static_cast<int32_t>(flags);
+    nx.payload.data.compound.subType = static_cast<SInt16>(subtype);
+    proc_t process = proc_self();
+    if (process) {
+        kauth_cred_t cred = kauth_cred_proc_ref(process);
+        if (cred) {
+            nx.extension.audit.val[0] = cred->cr_audit.as_aia_p->ai_auid;
+            nx.extension.audit.val[1] = cred->cr_posix.cr_uid;
+            nx.extension.audit.val[2] = cred->cr_posix.cr_groups[0];
+            nx.extension.audit.val[3] = cred->cr_posix.cr_ruid;
+            nx.extension.audit.val[4] = cred->cr_posix.cr_rgid;
+            nx.extension.audit.val[5] = proc_pid(process);
+            nx.extension.audit.val[6] = cred->cr_audit.as_aia_p->ai_asid;
+            nx.extension.audit.val[7] = proc_pidversion(process);
+            nx.extension.flags |= NX_EVENT_EXTENSION_AUDIT_TOKEN;
+            kauth_cred_unref(&cred);
+        }
+        proc_rele(process);
+    }
+    if ((nx.extension.flags & NX_EVENT_EXTENSION_AUDIT_TOKEN) == 0u)
+        return -2;
+    AbsoluteTime ts = 0;
+    clock_get_uptime(&ts);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ts, &ns);
+    nx.payload.time = ns;
+    IOHIDEvent *event = x1eIohidVendorDefinedEvent(ts, 0xff00u, 23u, 0u,
+        reinterpret_cast<uint8_t *>(&nx), static_cast<uint32_t>(sizeof(nx)), 0u);
+    if (!event)
+        return -3;
+    x1eIohidDispatchEvent(hid, event, 0u);
+    reinterpret_cast<OSObject *>(event)->release();
+    gX1EPowerKeyPostEvents++;
+    return 0;
+}
+
+static int x1ePostSystemEventSubtype(uint16_t subtype)
+{
+    if (!gX1EHidSystem) {
+        if (OSDictionary *match = IOService::serviceMatching("IOHIDSystem")) {
+            gX1EHidSystem = IOService::waitForMatchingService(match, 0);
+            match->release();
+        }
+    }
+    IOHIDSystem *hid = gX1EHidSystem ? OSDynamicCast(IOHIDSystem, gX1EHidSystem) : nullptr;
+    if (!hid)
+        return -1;
+    uint64_t loc[2] = {0, 0};
+    NXEventData data;
+    bzero(&data, sizeof(data));
+    data.compound.subType = static_cast<SInt16>(subtype);
+    AbsoluteTime ts = 0;
+    clock_get_uptime(&ts);
+    x1eIohidPostEvent(hid, NX_SYSDEFINED, loc, ts, &data, nullptr, 0, false, 0);
+    gX1EPowerKeyPostEvents++;
+    return 0;
+}
+
+static void x1eTickPowerKeyAssertion()
+{
+    if (!gX1EPowerKeyAssertActive || mach_absolute_time() < gX1EPowerKeyAssertDeadline)
+        return;
+    gX1EPowerKeyAssertActive = false;
+    if (gX1EPowerKeyAssertion != 0) {
+        if (IOPMrootDomain *rd = IOService::getPMRootDomain())
+            rd->setPMAssertionLevel(gX1EPowerKeyAssertion, kIOPMDriverAssertionLevelOff);
+    }
+}
+
+static void x1ePowerKeyArmWakeSuppression()
+{
+    gX1EPowerKeyPressActive = false;
+    gX1EPowerKeyWakeSuppress = true;
+    gX1EPowerKeyWakeSawDown = false;
+    gX1EPowerKeyDownStreak = 0u;
+    gX1EPowerKeyUpStreak = 0u;
+    gX1EPowerKeyState = 0;
+}
+
+static bool x1ePowerKeyAnyDisplayOn()
+{
+    if (__atomic_load_n(&gX1EInternalDisplayOn, __ATOMIC_ACQUIRE) != 0u)
+        return true;
+    return __atomic_load_n(&gX1EExternalDisplayPowerOn, __ATOMIC_ACQUIRE) != 0u &&
+           __atomic_load_n(&gX1EExternalDisplayOnline, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static void x1ePowerKeyWakeDisplay()
+{
+    x1eReportPowerKeyHidActivity();
+    if (!gX1EDisplay)
+        return;
+    IOPMrootDomain *rd = IOService::getPMRootDomain();
+    if (!rd)
+        return;
+    if (gX1EPowerKeyAssertion == 0) {
+        gX1EPowerKeyAssertion = rd->createPMAssertion(
+            kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn, gX1EDisplay,
+            "x1e.power-key");
+    } else {
+        rd->setPMAssertionLevel(gX1EPowerKeyAssertion, kIOPMDriverAssertionLevelOn);
+    }
+    if (gX1EPowerKeyAssertion != 0) {
+        gX1EPowerKeyAssertActive = true;
+        clock_interval_to_deadline(static_cast<uint32_t>(kX1EPowerKeyWakeAssertMs), kMillisecondScale,
+                                   &gX1EPowerKeyAssertDeadline);
+    }
+    rd->requestUserActive(gX1EDisplay, "x1e.power-key");
+}
+
+static void x1ePowerKeyDispatchShortPress()
+{
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        IOLog("[x1e-powerkey] short press ignored while system sleeping\n");
+        return;
+    }
+    if (x1ePowerKeyAnyDisplayOn()) {
+        x1eReportPowerKeyHidActivity();
+        const int lockRc = x1ePostSystemEventSubtype(0x10u);
+        const int sleepRc = x1ePostSystemEventWithFlags(0x1u, NX_CONTROLMASK | NX_SHIFTMASK);
+        gX1EPowerKeyActivations++;
+        gX1EPowerKeyLockActions++;
+        IOLog("[x1e-powerkey] short press -> lock+display-off lock_rc=%d sleep_rc=%d hits=%llu actions=%llu\n",
+              lockRc, sleepRc, static_cast<unsigned long long>(gX1EPowerKeyHits),
+              static_cast<unsigned long long>(gX1EPowerKeyActivations));
+    } else {
+        x1ePowerKeyWakeDisplay();
+        gX1EPowerKeyActivations++;
+        gX1EPowerKeyWakeActions++;
+        IOLog("[x1e-powerkey] short press -> wake+resume hits=%llu actions=%llu assert=%llu\n",
+              static_cast<unsigned long long>(gX1EPowerKeyHits),
+              static_cast<unsigned long long>(gX1EPowerKeyActivations),
+              static_cast<unsigned long long>(gX1EPowerKeyAssertion));
+    }
+}
+
+static void x1ePollPowerKeyAwake()
+{
+    x1eTickPowerKeyAssertion();
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        gX1EPowerKeyDownStreak = 0u;
+        gX1EPowerKeyUpStreak = 0u;
+        gX1EPowerKeyPressActive = false;
+        return;
+    }
+    const int raw = x1eReadPowerKeyRaw();
+    if (raw < 0)
+        return;
+    if (raw == 1) {
+        gX1EPowerKeyUpStreak = 0u;
+        if (gX1EPowerKeyWakeSuppress) {
+            gX1EPowerKeyWakeSawDown = true;
+            gX1EPowerKeyDownStreak = 0u;
+            gX1EPowerKeyState = 1;
+            return;
+        }
+        if (gX1EPowerKeyDownStreak == 0u) {
+            clock_interval_to_deadline(static_cast<uint32_t>(kX1EPowerKeyShortPressMaxMs), kMillisecondScale,
+                                       &gX1EPowerKeyShortDeadline);
+        }
+        if (gX1EPowerKeyDownStreak < 2u)
+            gX1EPowerKeyDownStreak++;
+        if (!gX1EPowerKeyPressActive && gX1EPowerKeyDownStreak >= 2u) {
+            gX1EPowerKeyPressActive = true;
+            gX1EPowerKeyState = 1;
+            gX1EPowerKeyHits++;
+            IOLog("[x1e-powerkey] pressed raw=0x%x hits=%llu\n", gX1EPowerKeyRaw,
+                  static_cast<unsigned long long>(gX1EPowerKeyHits));
+        }
+    } else {
+        if (gX1EPowerKeyWakeSuppress) {
+            if (!gX1EPowerKeyWakeSawDown) {
+                gX1EPowerKeyWakeSuppress = false;
+                gX1EPowerKeyPressActive = false;
+                gX1EPowerKeyState = 0;
+                gX1EPowerKeyDownStreak = 0u;
+                gX1EPowerKeyUpStreak = 0u;
+                IOLog("[x1e-powerkey] wake suppression cleared (key up)\n");
+                return;
+            }
+            if (gX1EPowerKeyUpStreak < 2u)
+                gX1EPowerKeyUpStreak++;
+            if (gX1EPowerKeyUpStreak >= 2u) {
+                gX1EPowerKeyWakeSuppress = false;
+                gX1EPowerKeyWakeSawDown = false;
+                gX1EPowerKeyPressActive = false;
+                gX1EPowerKeyState = 0;
+                gX1EPowerKeyDownStreak = 0u;
+                gX1EPowerKeyUpStreak = 0u;
+                IOLog("[x1e-powerkey] wake suppression cleared after release raw=0x%x\n", gX1EPowerKeyRaw);
+            }
+            return;
+        }
+        gX1EPowerKeyDownStreak = 0u;
+        if (gX1EPowerKeyPressActive) {
+            if (gX1EPowerKeyUpStreak < 2u)
+                gX1EPowerKeyUpStreak++;
+            if (gX1EPowerKeyUpStreak >= 2u) {
+                gX1EPowerKeyPressActive = false;
+                gX1EPowerKeyState = 0;
+                gX1EPowerKeyUpStreak = 0u;
+                if (mach_absolute_time() <= gX1EPowerKeyShortDeadline) {
+                    x1ePowerKeyDispatchShortPress();
+                } else {
+                    gX1EPowerKeyLongIgnored++;
+                    IOLog("[x1e-powerkey] long press ignored hits=%llu long_ignored=%llu\n",
+                          static_cast<unsigned long long>(gX1EPowerKeyHits),
+                          static_cast<unsigned long long>(gX1EPowerKeyLongIgnored));
+                }
+            }
+        } else {
+            gX1EPowerKeyUpStreak = 0u;
+            if (gX1EPowerKeyState != 0)
+                gX1EPowerKeyState = 0;
+        }
+    }
+}
+
+static int x1ePowerKeySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const int raw = x1eReadPowerKeyRaw();
+    X1EPlatformShared *shared = x1ePlatformShared();
+    const uint32_t displayOff = shared ? __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) : 0u;
+    const uint32_t sleeping = shared ? __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) : 0u;
+    char buffer[320] = {};
+    const int count = snprintf(buffer, sizeof(buffer),
+                               "raw=%d state=%d hits=%llu activations=%llu assert=%d pon_apid=%d sts=0x%02x\n"
+                               , raw, gX1EPowerKeyState,
+                               static_cast<unsigned long long>(gX1EPowerKeyHits),
+                               static_cast<unsigned long long>(gX1EPowerKeyActivations),
+                               gX1EPowerKeyAssertActive ? 1 : 0, gX1EPonApid, gX1EPowerKeyRaw);
+    int used = count > 0 ? count : 0;
+    if (used < static_cast<int>(sizeof(buffer))) {
+        const int extra = snprintf(buffer + used, sizeof(buffer) - used,
+                                   "post_events=%llu display_off=%u sleeping=%u long_ignored=%llu lock_actions=%llu wake_actions=%llu any_on=%u\n",
+                                   static_cast<unsigned long long>(gX1EPowerKeyPostEvents), displayOff, sleeping,
+                                   static_cast<unsigned long long>(gX1EPowerKeyLongIgnored),
+                                   static_cast<unsigned long long>(gX1EPowerKeyLockActions),
+                                   static_cast<unsigned long long>(gX1EPowerKeyWakeActions),
+                                   x1ePowerKeyAnyDisplayOn() ? 1u : 0u);
+        if (extra > 0 && used + extra < static_cast<int>(sizeof(buffer)))
+            used += extra;
+    }
+    if (used <= 0)
+        return EIO;
+    return SYSCTL_OUT(req, buffer, static_cast<size_t>(used) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_powerkey, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerKeySysctl, "A",
+                  "X1E PMIC PON power-key diagnostics");
+
 static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 {
     const int curOpen = x1eReadLidOpenRaw();
@@ -4705,6 +5137,8 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     X1EPlatformShared *shared = x1ePlatformShared();
     if (shared)
         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
+
+    x1ePollPowerKeyAwake();
 
     auto sleepingNow = [shared]() {
         return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
@@ -4789,6 +5223,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     }
     case kIOMessageSystemWillPowerOn: {
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
+        x1ePowerKeyArmWakeSuppression();
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
         x1eInvalidateTypecSnapshotsForPower();
@@ -4935,6 +5370,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
     x1eAlsPublishStart();
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
+    sysctl_register_oid(&sysctl__debug_x1e_powerkey);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
     if (!gX1ESleepNotifier)
@@ -5375,6 +5811,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
             if (gX1ELidSysctlRegistered) {
                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
+                sysctl_unregister_oid(&sysctl__debug_x1e_powerkey);
                 gX1ELidSysctlRegistered = false;
             }
             gX1ECursorSysctlsRegistered = false;

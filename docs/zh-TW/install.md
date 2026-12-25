@@ -471,6 +471,10 @@ system_profiler SPDisplaysDataType
 
 若 USB4 啟動失敗，請讓該埠保持空置，將螢幕接至運作正常的連接埠。下次開機可選 `macos-dp` 回到單獨使用 DP 的設定。預設建置為 `X1E_USB4=0`。手動寫入暫存器、強制斷線等硬體實驗需要在 `X1E_USB4=1` 的基礎上另加 `X1E_USB4_LAB=1` 編譯。
 
+### 電源鍵與顯示睡眠
+
+螢幕亮著時短按電源鍵，系統會先鎖定再關閉顯示；螢幕熄滅時短按電源鍵會點亮顯示並取消正在等待的睡眠。驅動程式不處理長按，長按仍由硬體直接斷電。喚醒後需要先放開電源鍵，再次短按才會生效。
+
 ## 9. 還原與疑難排解
 
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
