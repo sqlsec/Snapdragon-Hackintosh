@@ -52,6 +52,7 @@
 #include "X1EYogaEC.h"
 #include "X1EAdspSurvey.h"
 #include "X1EBattery.h"
+#include "X1EPld.h"
 #include "X1EAppleSmc.h"
 #include "X1EQrtrProbe.h"
 #include "X1ESensors.h"
@@ -2811,6 +2812,14 @@ static bool gX1EBattNeedTime = true;
 static bool gX1EBattNeedLimit = true;
 static volatile int32_t gX1EBattWakeReapply = 0;
 
+// X1E PLD shared-memory telemetry (pld-pep@81f30000, reserved no-map):
+// two firmware-produced rings read directly over a non-cacheable mapping.
+static IOMemoryMap *gX1EPldMap = nullptr;
+static volatile uint8_t *gX1EPldBase = nullptr;
+static uint64_t gX1EPldFreshUntil = 0;
+static uint32_t gX1EPldLastHead = 0;
+static bool gX1EPldSeeded = false;
+
 struct X1EBattSetEntry {
     uint32_t sequence;
     uint32_t value;
@@ -2825,6 +2834,62 @@ static void x1eBattScheduleSeconds(uint64_t &deadline, uint32_t seconds)
     clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 }
 
+static uint32_t x1ePldRead32(void *ctx, uint32_t offset)
+{
+    auto *base = static_cast<volatile uint8_t *>(ctx);
+    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + offset);
+    __asm__ volatile("dmb ishld" ::: "memory");
+    return value;
+}
+
+static uint16_t x1ePldRead16(void *ctx, uint32_t offset)
+{
+    auto *base = static_cast<volatile uint8_t *>(ctx);
+    const uint16_t value = *reinterpret_cast<volatile uint16_t *>(base + offset);
+    __asm__ volatile("dmb ishld" ::: "memory");
+    return value;
+}
+
+static bool x1ePldEnsureMapped()
+{
+    if (gX1EPldBase) return true;
+    if (gX1EPldMap) return false;
+    IODeviceMemory *memory = IODeviceMemory::withRange(x1e_pld::kPhys, x1e_pld::kSize);
+    if (!memory) {
+        IOLog("X1EPLD: IODeviceMemory::withRange(0x%llx, 0x%x) failed\n",
+              x1e_pld::kPhys, x1e_pld::kSize);
+        return false;
+    }
+    gX1EPldMap = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+    memory->release();
+    if (!gX1EPldMap) {
+        IOLog("X1EPLD: map(0x%llx) failed\n", x1e_pld::kPhys);
+        return false;
+    }
+    gX1EPldBase = reinterpret_cast<volatile uint8_t *>(gX1EPldMap->getVirtualAddress());
+    IOLog("X1EPLD: mapped 0x%llx/0x%x for power telemetry\n", x1e_pld::kPhys, x1e_pld::kSize);
+    return gX1EPldBase != nullptr;
+}
+
+static bool x1ePldReadRing(const x1e_pld::Ring &ring, x1e_pld::Sample &sample)
+{
+    if (!x1ePldEnsureMapped()) return false;
+    const x1e_pld::Io io{const_cast<void *>(static_cast<const volatile void *>(gX1EPldBase)),
+                         x1ePldRead32, x1ePldRead16};
+    return x1e_pld::readSample(io, ring, sample) == 0 && sample.valid;
+}
+
+// Drop the cached sample but keep the last observed producer head: after wake,
+// source change, or PMIC reconnect, wait for the ring to advance before trusting
+// another reading (stale ring memory would otherwise look valid).
+static void x1ePldInvalidateLocked()
+{
+    gX1EBattSnap.pldValid = false;
+    gX1EBattSnap.pldStamp = 0;
+    memset(gX1EBattSnap.pldPowerMw, 0, sizeof(gX1EBattSnap.pldPowerMw));
+    gX1EPldFreshUntil = 0;
+}
+
 static void x1eBattObserveRateLocked(bool changedSource, uint64_t deadline)
 {
     auto &snap = gX1EBattSnap;
@@ -2836,11 +2901,48 @@ static void x1eBattObserveRateLocked(bool changedSource, uint64_t deadline)
 
 static void x1eBattPublishServicesLocked();
 
+static void x1ePldPollLocked()
+{
+    auto &snap = gX1EBattSnap;
+    x1e_pld::Sample sample;
+    const uint64_t now = mach_absolute_time();
+    if (!x1ePldReadRing(x1e_pld::kRing1000, sample)) {
+        if (snap.pldValid && gX1EPldFreshUntil && now >= gX1EPldFreshUntil) {
+            const bool wasExternal = snap.external;
+            x1ePldInvalidateLocked();
+            if (wasExternal) x1eBattPublishServicesLocked();
+        }
+        return;
+    }
+    if (!gX1EPldSeeded) {
+        gX1EPldSeeded = true;
+        gX1EPldLastHead = sample.head;
+        x1eBattScheduleSeconds(gX1EPldFreshUntil, 3u);
+    } else if (sample.head != gX1EPldLastHead) {
+        gX1EPldLastHead = sample.head;
+        x1eBattScheduleSeconds(gX1EPldFreshUntil, 3u);
+    } else if (!gX1EPldFreshUntil) {
+        return;
+    } else if (now >= gX1EPldFreshUntil) {
+        const bool wasExternal = snap.external;
+        x1ePldInvalidateLocked();
+        if (wasExternal) x1eBattPublishServicesLocked();
+        return;
+    }
+    const bool changed = !snap.pldValid || snap.pldStamp != sample.stamp ||
+        memcmp(snap.pldPowerMw, sample.powerMw, sizeof(sample.powerMw)) != 0;
+    snap.pldValid = true;
+    snap.pldStamp = sample.stamp;
+    memcpy(snap.pldPowerMw, sample.powerMw, sizeof(sample.powerMw));
+    if (changed && snap.external) x1eBattPublishServicesLocked();
+}
+
 static void x1eBattInvalidateSamplesLocked()
 {
     gX1EBattSnap.amperageMa = 0;
     gX1EBattSnap.times = {};
     gX1EBattTime = {};
+    x1ePldInvalidateLocked();
     // Withdraw live readings from existing services before the validity checks
     // block publication. A closed PMIC channel may never send another packet.
     if (gX1ESmartBattery) x1eBattPublishServicesLocked();
@@ -3235,6 +3337,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     } else if (hdr.opcode == x1e_batt::kOpBatStatus && plen == sizeof(x1e_batt::BattStatusPayload)) {
         x1e_batt::BattStatusPayload st;
         memcpy(&st, payload, sizeof(st));
+        const bool sourceChanged = gX1EBattSnap.chgSource != st.charging_source;
         gX1EBattSnap.statusValid = true;
         gX1EBattSnap.statusRxCount++;
         gX1EBattSnap.batState = st.battery_state;
@@ -3243,7 +3346,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         gX1EBattSnap.voltageMv = st.battery_voltage;
         gX1EBattSnap.powerState = st.power_state;
         gX1EBattSnap.chgSource = st.charging_source;
-        gX1EBattSnap.tempDeciK = st.temperature;
+        gX1EBattSnap.tempCentiC = st.temperature;
 
         bool disch = (st.battery_state & 1u) != 0;
         bool chg   = (st.battery_state & 2u) != 0;
@@ -3255,11 +3358,17 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
             if (pct > 100) pct = 100;
             if (pct < 0) pct = 0;
         }
-        const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg;
+        const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg ||
+                                   sourceChanged;
+        const bool endpointChanged = gX1EBattSnap.external != ext || sourceChanged;
         gX1EBattSnap.percent = pct;
         gX1EBattSnap.external = ext;
         gX1EBattSnap.charging = chg;
         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
+        if (endpointChanged) {
+            x1ePldInvalidateLocked();
+            publish = true;
+        }
         uint64_t deadline = 0;
         x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
         x1eBattObserveRateLocked(changedSource, deadline);
@@ -3293,13 +3402,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
 static void x1eBattPublishIoreg()
 {
     if (!gX1EDisplay) return;
-    char buf[1024];
+    char buf[1200];
     snprintf(buf, sizeof(buf),
-        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
+        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d tmp=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
         "tte/ttf=%u/%u raw=%u/%u ema=%d/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
-        "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u)",
+        "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u) pld=%d(stamp=%llu,cpu=%u/%u/%u,gpu=%u,usb=%u/%u,sys=%u)",
         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
-        gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
+        gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.tempCentiC, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount,
         gX1EBattSnap.stableSerial[0] ? gX1EBattSnap.stableSerial : "-",
         gX1EBattSnap.times.tteSec, gX1EBattSnap.times.ttfSec,
@@ -3309,7 +3418,12 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.desiredStop, gX1EBattSnap.desiredResume, gX1EBattSnap.limitAckCount,
         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,
         gX1EBattSnap.chgSource, gX1EBattSnap.batState, gX1EBattSnap.powerState,
-        gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount);
+        gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount,
+        gX1EBattSnap.pldValid ? 1 : 0, (unsigned long long)gX1EBattSnap.pldStamp,
+        gX1EBattSnap.pldPowerMw[x1e_pld::Cpu0], gX1EBattSnap.pldPowerMw[x1e_pld::Cpu1],
+        gX1EBattSnap.pldPowerMw[x1e_pld::Cpu2], gX1EBattSnap.pldPowerMw[x1e_pld::Gpu],
+        gX1EBattSnap.pldPowerMw[x1e_pld::UsbIn], gX1EBattSnap.pldPowerMw[x1e_pld::UsbOut],
+        gX1EBattSnap.pldPowerMw[x1e_pld::System]);
     gX1EDisplay->setProperty("X1EBattery", buf);
 
     char gbuf[384];
@@ -3395,6 +3509,7 @@ static void x1eBattPollStepLocked()
         gX1EBattNeedStatus = true;
         gX1EBattNeedTime = true;
         gX1EBattNeedLimit = true;
+        x1ePldInvalidateLocked();
     }
     if (woke || gX1EBattTime.expire(mach_absolute_time())) {
         if (!gX1EBattTime.statusDeadline) gX1EBattSnap.amperageMa = 0;
@@ -3422,6 +3537,7 @@ static void x1eBattPollStepLocked()
     if (gX1EPmicUp && gX1EPmicChan) {
         gX1EBattPollTicks++;
         const uint64_t now = mach_absolute_time();
+        x1ePldPollLocked();
         if (!gX1EBattNotifSent) {
             x1e_batt::BattNotificationReq req = {
                 { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeNotify, x1e_batt::kOpReqNotif }, 0u, 0u, 0u, 0u
@@ -3642,6 +3758,38 @@ static int x1eBattSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct s
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eBattSysctl, "I",
             "X1E ADSP PMIC-GLINK Battery (write 1 to start/poll, read=percent)");
+
+static int x1ePowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    char out[512];
+    size_t used = 0u;
+    out[0] = '\0';
+    auto appendRing = [&](const char *name, const x1e_pld::Ring &ring) {
+        if (used >= sizeof(out)) return;
+        x1e_pld::Sample s;
+        const bool ok = x1ePldReadRing(ring, s);
+        const int n = ok
+            ? snprintf(out + used, sizeof(out) - used,
+                       "%s%llu,%u,%u,%u,%u,%u,%u,%u", name,
+                       (unsigned long long)s.stamp,
+                       s.powerMw[x1e_pld::Cpu0], s.powerMw[x1e_pld::Cpu1],
+                       s.powerMw[x1e_pld::Cpu2], s.powerMw[x1e_pld::Gpu],
+                       s.powerMw[x1e_pld::UsbIn], s.powerMw[x1e_pld::UsbOut],
+                       s.powerMw[x1e_pld::System])
+            : snprintf(out + used, sizeof(out) - used, "%sNA", name);
+        if (n > 0) {
+            const size_t add = static_cast<size_t>(n);
+            used = add < sizeof(out) - used ? used + add : sizeof(out) - 1u;
+        }
+    };
+    appendRing("ms1000=", x1e_pld::kRing1000);
+    appendRing(" ms100=", x1e_pld::kRing100);
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1ePowerSysctl, "A",
+            "X1E PLD power rings (ms1000/ms100: timestamp,cpu0,cpu1,cpu2,gpu,usb_in,usb_out,sys in mW)");
 
 static int x1eBattLimitSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4900,6 +5048,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
+    sysctl_register_oid(&sysctl__debug_x1e_power);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
     sysctl_register_oid(&sysctl__debug_x1e_batt_pack);
     sysctl_register_oid(&sysctl__debug_x1e_smc);

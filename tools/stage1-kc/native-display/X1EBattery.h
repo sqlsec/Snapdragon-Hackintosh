@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "X1EBatteryPolicy.h"
+#include "X1EPld.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -200,7 +201,7 @@ struct __attribute__((packed)) BattStatusPayload {
     uint32_t battery_voltage;     // mV
     uint32_t power_state;         // BIT(0)=online, BIT(1)=discharging, BIT(2)=charging
     uint32_t charging_source;     // 1=AC, 2=USB, 3=Wireless
-    uint32_t temperature;         // tenths of Kelvin
+    int32_t  temperature;         // signed hundredths of a degree Celsius
 };
 
 struct BattSnapshot {
@@ -217,7 +218,11 @@ struct BattSnapshot {
     uint32_t voltageMv;
     uint32_t powerState;
     uint32_t chgSource;
-    uint32_t tempDeciK;
+    int32_t tempCentiC;
+    // Latest valid X1E PLD 1000 ms ring sample (mW per x1e_pld::Channel).
+    bool pldValid;
+    uint64_t pldStamp;
+    uint32_t pldPowerMw[x1e_pld::kChannels];
     char model[129];
     char serialNumber[129];
     char batteryType[129];
@@ -373,8 +378,9 @@ public:
         if (rawDesMah > 0) {
             setNum(kIOPMPSDesignCapacityKey, rawDesMah);
         }
-        if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
-            setNum("Temperature", (int64_t)s.tempDeciK * 10);
+        int32_t tempCentiC = 0;
+        if (x1e_batt_policy::decodeTempCentiC(s.tempCentiC, &tempCentiC)) {
+            setNum("Temperature", tempCentiC);
         }
         const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
         const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
@@ -394,6 +400,25 @@ public:
         if (batteryData) {
             setDictionary("BatteryData", batteryData);
             batteryData->release();
+        }
+        if (s.statusValid || s.pldValid) {
+            const x1e_batt_policy::PowerTelemetry t = x1e_batt_policy::computePowerTelemetry(
+                s.external, s.pldValid,
+                s.pldValid ? s.pldPowerMw[x1e_pld::UsbIn] : 0u,
+                s.voltageMv, s.amperageMa);
+            OSDictionary *telemetry = OSDictionary::withCapacity(5);
+            if (telemetry) {
+                const bool ok =
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemVoltageIn", t.systemVoltageInMv, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemCurrentIn", t.systemCurrentInMa, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemPowerIn", static_cast<int64_t>(t.systemPowerInMw), 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "BatteryPower", t.batteryPowerMw, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemLoad", static_cast<int64_t>(t.systemLoadMw), 64u);
+                if (ok) setDictionary("PowerTelemetryData", telemetry);
+                telemetry->release();
+            }
+        } else {
+            removePSKey("PowerTelemetryData");
         }
         OSDictionary *chargerData = OSDictionary::withCapacity(4);
         if (chargerData) {

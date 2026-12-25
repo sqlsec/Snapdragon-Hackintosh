@@ -39,6 +39,8 @@ extern NSString *const kYogaSlotClusterMaxFreq;
 extern NSString *const kYogaSlotClusterLimitFreq;
 extern NSString *const kYogaSlotCpuTemp;
 extern NSString *const kYogaSlotCpuSpeedLimit;
+// Hardware thermal state: 0 nominal, 1 throttling, 2 critical.
+extern NSString *const kYogaSlotThermalState;
 extern NSString *const kYogaSlotGpuName;
 extern NSString *const kYogaSlotGpuFreq;
 extern NSString *const kYogaSlotGpuMaxFreq;

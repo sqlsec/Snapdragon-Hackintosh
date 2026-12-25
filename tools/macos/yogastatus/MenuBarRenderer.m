@@ -12,9 +12,12 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetDualColWidth = 64.0;
 
-// What the power item shows: the charger's input while plugged in, else the system's draw.
+// What the power item shows: measured charger input when available, else measured battery charge power
+// (the adapter's rating is not a measurement); on battery, the measured discharge draw.
 static NSString *barPower(YogaPowerSample power) {
-    return power.valid ? YogaWatts(power.online ? power.inputW : power.loadW) : @"--";
+    if (!power.valid) return @"--";
+    return YogaWatts(yoga_bar_power_w(power.online, power.inputMeasured, power.inputW,
+                                      power.batteryW, power.loadW));
 }
 
 static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {

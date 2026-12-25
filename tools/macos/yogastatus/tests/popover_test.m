@@ -36,7 +36,18 @@ static YogaStatusPopoverController *panel(YogaProfile *profile, BOOL expanded) {
     return c;
 }
 
-static void feed(YogaStatusPopoverController *c, double totalGiB, double swapGiB, int pressure) {
+static YogaPowerSample fixturePower(void) {
+    YogaPowerSample p = { .valid = YES, .batteryInstalled = YES, .online = YES, .charging = YES, .percent = 76,
+                           .temperatureC = 32, .temperatureValid = YES, .timeToFullMin = 125,
+                           .adapterDescription = "pd charger", .adapterRatedW = 65, .healthValid = YES,
+                           .healthPct = 100, .cyclesValid = YES, .cycleCount = 1500, .inputMv = 11000,
+                           .inputMa = 5900, .inputMeasured = YES, .inputW = 38.2, .loadW = 15,
+                           .batteryW = 14.1, .fastCharging = YES };
+    return p;
+}
+
+static void feedPower(YogaStatusPopoverController *c, double totalGiB, double swapGiB, int pressure,
+                      YogaPowerSample p, NSProcessInfoThermalState thermal) {
     const uint64_t gib = 1ULL << 30;
     double history[kYogaSparklineCap] = { 10, 20, 15, 30, 25, 23 };
     YogaCpuSample cpu = { .valid = YES, .totalPercent = 23, .userPercent = 15, .systemPercent = 8 };
@@ -45,8 +56,9 @@ static void feed(YogaStatusPopoverController *c, double totalGiB, double swapGiB
                            .appBytes = total / 10 * 7, .wiredBytes = total / 10 * 2, .compressedBytes = total / 10,
                            .usedPercent = 99.9 };
     YogaPanelDetails d = { .available = YogaAvailableClusterFreq | YogaAvailableCpuTemp | YogaAvailableSpeedLimit |
-                                         YogaAvailableGpuFreq,
-                            .clusterCount = 3, .cpuTempValid = YES, .cpuTempC = 45, .speedLimitValid = YES,
+                                         YogaAvailableGpuFreq | YogaAvailableThermalState,
+                            .clusterCount = 3, .cpuTempValid = YES, .cpuTempC = 45, .thermalStateValid = YES,
+                            .thermalState = 1, .speedLimitValid = YES,
                             .speedLimitPct = 100, .loadValid = YES, .load = { 11.5, 1.2, 0.9 }, .swapValid = YES,
                             .swapUsedBytes = (uint64_t)(swapGiB * gib), .pressureValid = YES,
                             .pressureLevel = pressure, .addressInterface = "en10", .address = "192.0.2.10",
@@ -63,13 +75,45 @@ static void feed(YogaStatusPopoverController *c, double totalGiB, double swapGiB
     YogaNetSample net = { .valid = YES, .activeLink = YES, .primaryKind = YogaNetLinkWiFi, .primaryInterface = "en0",
                            .rxBytesPerSec = 1258291, .txBytesPerSec = 30720, .totalRxPackets = 123456789,
                            .totalTxPackets = 98765432, .totalErrors = 12345 };
-    YogaPowerSample p = { .valid = YES, .batteryInstalled = YES, .online = YES, .charging = YES, .percent = 76,
-                           .temperatureC = 32, .temperatureValid = YES, .timeToFullMin = 125,
-                           .adapterDescription = "PD 3.0 USB-C Power Adapter", .healthValid = YES, .healthPct = 100,
-                           .cyclesValid = YES, .cycleCount = 1500, .inputMv = 11000, .inputMa = 5900,
-                           .inputW = 65, .loadW = 15, .batteryW = 50, .fastCharging = YES };
     [c updateWithCpu:cpu cpuSparkline:history cpuCount:6 memory:mem details:d network:net rxSparkline:history
-         txSparkline:history netCount:6 power:p thermalState:NSProcessInfoThermalStateCritical];
+         txSparkline:history netCount:6 power:p thermalState:thermal];
+}
+
+static void feed(YogaStatusPopoverController *c, double totalGiB, double swapGiB, int pressure) {
+    feedPower(c, totalGiB, swapGiB, pressure, fixturePower(), NSProcessInfoThermalStateNominal);
+}
+
+// Kernel thermal state overrides a nominal ProcessInfo state, and the badge distinguishes a measured
+// input power from the adapter's rating.
+static void testThermalAndPower(YogaProfile *profile) {
+    YogaStatusPopoverController *c = panel(profile, NO);
+    feed(c, 16, 0, 1);
+    assert([[c valueForKey:@"thermalState"] isEqualToString:L(@"thermal.serious")]);
+    id pill = [c valueForKey:@"powerBadgePill"];
+    NSString *badge = [pill valueForKey:@"text"];
+    assert([badge isEqualToString:YogaJoin(@[@"pd charger", YogaWatts(38.2)])]);
+
+    YogaPowerSample rated = fixturePower();
+    rated.inputMeasured = NO;
+    rated.inputW = 0;
+    rated.batteryW = 14.1;
+    feedPower(c, 16, 0, 1, rated, NSProcessInfoThermalStateNominal);
+    badge = [pill valueForKey:@"text"];
+    NSString *want = YogaJoin(@[@"pd charger",
+                                [NSString stringWithFormat:L(@"panel.power.ratedBadge"), YogaWatts(65)]]);
+    assert([badge isEqualToString:want]);
+
+    // PLD telemetry reports input power without VBUS voltage/current; the input row shows watts.
+    YogaPowerSample pld = fixturePower();
+    pld.inputMv = 0;
+    pld.inputMa = 0;
+    pld.inputMeasured = YES;
+    pld.inputW = 29.09;
+    feedPower(c, 16, 0, 1, pld, NSProcessInfoThermalStateNominal);
+    NSTextField *inputRow = [c valueForKey:@"powerInputRow"];
+    assert([inputRow.stringValue isEqualToString:YogaWatts(29.09)]);
+    badge = [pill valueForKey:@"text"];
+    assert([badge isEqualToString:YogaJoin(@[@"pd charger", YogaWatts(29.09)])]);
 }
 
 static unsigned truncated(NSView *view) {
@@ -187,6 +231,7 @@ int main(void) {
         assert(profile.networkClasses.count > 0);
         assert([profile source:@"cluster_freq"] != nil);
         assert([profile source:@"gpu_temp"] != nil);
+        assert([profile source:@"thermal_state"] != nil);
 
         YogaPrefStore *prefs = store(NO, YES);
         YogaStatusPopoverController *controller = [[YogaStatusPopoverController alloc]
@@ -230,6 +275,7 @@ int main(void) {
 
         testNothingTruncated(profile);
         testLayout(profile);
+        testThermalAndPower(profile);
     }
     return 0;
 }

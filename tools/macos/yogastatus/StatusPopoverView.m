@@ -115,6 +115,17 @@ static NSString *thermalText(NSProcessInfoThermalState state) {
     return L(@"thermal.nominal");
 }
 
+// Kernel thermal state: 0 nominal, 1 soft cap (>= thermal_limit_c), 2 critical (>= limit + 5).
+static int kernelThermalLevel(int state) {
+    return state >= 2 ? 4 : (state >= 1 ? 2 : 0);
+}
+
+static NSString *kernelThermalText(int state) {
+    if (state >= 2) return L(@"thermal.critical");
+    if (state >= 1) return L(@"thermal.serious");
+    return L(@"thermal.nominal");
+}
+
 // kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical.
 static int pressureLevel(int level) {
     return level >= 4 ? 4 : (level >= 2 ? 2 : 0);
@@ -1601,18 +1612,23 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 - (YogaDetail)detailsNeeded {
     if (_customizeMode) return 0;
     YogaPrefs prefs = _store.prefs;
-    YogaAvailable available = _available;
     YogaDetail d = 0;
     if (prefs.flags[YogaFlagPanelCompute]) {
         d |= YogaDetailMemory;
-        if ((available & YogaAvailableClusterFreq) || _expanded) d |= YogaDetailClusters;
-        if (available & YogaAvailableCpuTemp) d |= YogaDetailCpuTemp;
+        if ((_available & YogaAvailableClusterFreq) || _expanded) d |= YogaDetailClusters;
+        d |= YogaDetailCpuTemp;
         if (_expanded) d |= YogaDetailLoad;
+    }
+    if (prefs.flags[YogaFlagPanelPower]) {
+        d |= YogaDetailThermalState;
+        if (_expanded) {
+            d |= YogaDetailSpeedLimit;
+            d |= YogaDetailCpuTemp;
+        }
     }
     if (_expanded) {
         d |= YogaDetailHardware;
         if (prefs.flags[YogaFlagPanelNetwork]) d |= YogaDetailAddresses;
-        if (prefs.flags[YogaFlagPanelPower] && (available & YogaAvailableSpeedLimit)) d |= YogaDetailSpeedLimit;
     }
     return d;
 }
@@ -1775,8 +1791,16 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     BOOL battery = power.valid ? power.batteryInstalled : _batteryInstalled;
     BOOL reshape = battery != _batteryInstalled;
     _batteryInstalled = battery;
+    int level = thermalLevel(thermalState);
     NSString *state = thermalText(thermalState);
-    _thermalDot.dotColor = levelColor(thermalLevel(thermalState));
+    if (details.thermalStateValid) {
+        int kernelLevel = kernelThermalLevel(details.thermalState);
+        if (kernelLevel > level) {
+            level = kernelLevel;
+            state = kernelThermalText(details.thermalState);
+        }
+    }
+    _thermalDot.dotColor = levelColor(level);
     _thermalState = state;
     _batteryTemp = power.valid && power.temperatureValid ? YogaTemp(power.temperatureC) : nil;
     BOOL relayoutCard = ![_thermalLabel.stringValue isEqualToString:[self thermalSummary]];
@@ -1786,6 +1810,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
                                                      YogaPercent(details.speedLimitPct)]];
     if (details.skinTempValid) [thermal addObject:[NSString stringWithFormat:L(@"panel.power.val.body"),
                                                    YogaTemp(details.skinTempC)]];
+    else if (details.cpuTempValid) [thermal addObject:YogaTemp(details.cpuTempC)];
     reshape |= [_powerDetail setValue:YogaJoin(thermal) ofRow:_powerThermalRow];
 
     if (!power.valid) {
@@ -1838,7 +1863,11 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     } else if (power.online) {
         NSString *tag = power.adapterDescription[0] ? @(power.adapterDescription)
                       : L(power.fastCharging ? @"panel.power.fastTag" : @"panel.power.usbTag");
-        badge = YogaJoin(@[tag, YogaWatts(power.inputW)]);
+        NSString *value = nil;
+        if (power.inputMeasured) value = YogaWatts(power.inputW);
+        else if (power.adapterRatedW > 0.0)
+            value = [NSString stringWithFormat:L(@"panel.power.ratedBadge"), YogaWatts(power.adapterRatedW)];
+        badge = value ? YogaJoin(@[tag, value]) : tag;
     } else {
         badge = [NSString stringWithFormat:L(@"panel.power.drawBadge"), YogaWatts(power.loadW)];
     }
@@ -1856,8 +1885,13 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
     BOOL fromInput = power.online || !power.batteryInstalled;
     [_powerDetail setKey:L(fromInput ? @"panel.power.kv.input" : @"panel.power.kv.cell") ofRow:_powerInputRow];
-    NSString *input = fromInput ? (power.inputMv ? YogaJoin(@[YogaVolts(power.inputMv), YogaAmps((int)power.inputMa)]) : nil)
-                    : (power.voltageMv ? YogaJoin(@[YogaVolts((uint32_t)power.voltageMv), YogaAmps(power.amperageMa)]) : nil);
+    NSString *input = nil;
+    if (fromInput) {
+        if (power.inputMv) input = YogaJoin(@[YogaVolts(power.inputMv), YogaAmps((int)power.inputMa)]);
+        else if (power.inputMeasured) input = YogaWatts(power.inputW);
+    } else if (power.voltageMv) {
+        input = YogaJoin(@[YogaVolts((uint32_t)power.voltageMv), YogaAmps(power.amperageMa)]);
+    }
     reshape |= [_powerDetail setValue:input ofRow:_powerInputRow];
 
     NSMutableArray<NSString *> *watts = [NSMutableArray array];

@@ -20,7 +20,7 @@ IDENTIFIER = 'org.x1e.status'
 AUTHOR = 'yzddmr6 (ErhaiStatus) and Snapdragon-Hackintosh contributors'
 REPOSITORY = 'sqlsec/Snapdragon-Hackintosh'
 MIN_MACOS = '14.0'
-VERSION_DEFAULT = '0.1.0'
+VERSION_DEFAULT = '0.2.2'
 SOURCES = ('Registry', 'Prefs', 'Profile', 'SystemMetrics', 'Controls', 'UpdateChecker',
            'MenuBarRenderer', 'StatusPopoverView', 'main')
 FRAMEWORKS = ('AppKit', 'Foundation', 'CoreFoundation', 'CoreGraphics', 'QuartzCore', 'CoreServices',

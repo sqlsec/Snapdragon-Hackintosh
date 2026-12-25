@@ -245,6 +245,22 @@ static inline const char *yoga_format_watts(double watts, char *buf, size_t cap)
     return buf;
 }
 
+/* AppleSmartBattery Temperature is centi-Celsius. Early YOGA kernels multiplied the
+ * firmware centi-Celsius value by 10 (e.g. 30320); accept that legacy range too. */
+static inline double yoga_battery_temp_c(int64_t raw) {
+    if (raw >= 20000 && raw <= 40000) return ((double)raw - 27315.0) / 100.0;
+    return (double)raw / 100.0;
+}
+
+/* The menu bar's power item: measured charger input, else measured battery charge power; on battery,
+ * the measured discharge draw. The adapter rating is deliberately not an input to this choice. */
+static inline double yoga_bar_power_w(bool online, bool input_measured, double input_w,
+                                       double battery_w, double load_w) {
+    if (!online) return load_w;
+    if (input_measured) return input_w;
+    return battery_w > 0.0 ? battery_w : 0.0;
+}
+
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Host tests (ASan/UBSan) for signed battery rate decoding and EMA time estimates.
 #include "X1EBatteryPolicy.h"
+#include "X1EPld.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 
 using namespace x1e_batt_policy;
@@ -154,6 +156,149 @@ static void testTimeEstimates()
     CHECK(secondsToMinutes(0xFFFFFFFEu) == kMaxMinutes);
 }
 
+static void testTemperature()
+{
+    int32_t centiC = 0;
+    CHECK(decodeTempCentiC(2235, &centiC) && centiC == 2235);    // 22.35 C
+    CHECK(decodeTempCentiC(-500, &centiC) && centiC == -500);    // -5.00 C
+    CHECK(decodeTempCentiC(7685, &centiC) && centiC == 7685);    // 76.85 C
+    CHECK(decodeTempCentiC(0, &centiC) && centiC == 0);          // 0 C
+    CHECK(!decodeTempCentiC(-4001, &centiC));
+    CHECK(!decodeTempCentiC(12001, &centiC));
+}
+
+struct FakePld {
+    uint8_t data[x1e_pld::kSize] = {};
+    bool tearData = false;
+    bool tearHead = false;
+    bool failFirstHead = false;
+    unsigned headReads = 0;
+    unsigned channelReads = 0;
+};
+
+static uint32_t fakeRead32(void *ctx, uint32_t off)
+{
+    FakePld *m = static_cast<FakePld *>(ctx);
+    if (off == x1e_pld::kRing1000.headOffset) {
+        ++m->headReads;
+        if (m->failFirstHead && m->headReads == 1u) return 99u;
+    }
+    uint32_t v = static_cast<uint32_t>(m->data[off]) |
+                 (static_cast<uint32_t>(m->data[off + 1u]) << 8) |
+                 (static_cast<uint32_t>(m->data[off + 2u]) << 16) |
+                 (static_cast<uint32_t>(m->data[off + 3u]) << 24);
+    if (m->tearHead && off == x1e_pld::kRing1000.headOffset)
+        v ^= (m->headReads & 1u);
+    return v;
+}
+
+static uint16_t fakeRead16(void *ctx, uint32_t off)
+{
+    FakePld *m = static_cast<FakePld *>(ctx);
+    uint16_t v = static_cast<uint16_t>(m->data[off]) |
+                 (static_cast<uint16_t>(m->data[off + 1u]) << 8);
+    if (m->tearData && off == x1e_pld::kRing1000.recordsOffset + 3u * x1e_pld::kRecordSize + 8u) {
+        ++m->channelReads;
+        if ((m->channelReads & 1u) == 0u) v = static_cast<uint16_t>(v + 1u);
+    }
+    return v;
+}
+
+static void put32(FakePld &m, uint32_t off, uint32_t v)
+{
+    m.data[off] = static_cast<uint8_t>(v);
+    m.data[off + 1u] = static_cast<uint8_t>(v >> 8);
+    m.data[off + 2u] = static_cast<uint8_t>(v >> 16);
+    m.data[off + 3u] = static_cast<uint8_t>(v >> 24);
+}
+
+static void put16(FakePld &m, uint32_t off, uint16_t v)
+{
+    m.data[off] = static_cast<uint8_t>(v);
+    m.data[off + 1u] = static_cast<uint8_t>(v >> 8);
+}
+
+static void seedRecord(FakePld &m, const x1e_pld::Ring &ring, uint32_t head, uint64_t stamp,
+                       const uint16_t raw[x1e_pld::kChannels])
+{
+    put32(m, ring.headOffset, head);
+    const uint32_t slot = (head - 1u) % ring.capacity;
+    const uint32_t off = ring.recordsOffset + slot * x1e_pld::kRecordSize;
+    put32(m, off, static_cast<uint32_t>(stamp));
+    put32(m, off + 4u, static_cast<uint32_t>(stamp >> 32));
+    for (uint32_t ch = 0; ch < x1e_pld::kChannels; ++ch)
+        put16(m, off + x1e_pld::kChannelOffset[ch], raw[ch]);
+}
+
+static void testPldTelemetry()
+{
+    FakePld m;
+    x1e_pld::Io io{&m, fakeRead32, fakeRead16};
+    const uint16_t raw[x1e_pld::kChannels] = {38, 26, 50, 0, 2909, 0, 1333};
+    seedRecord(m, x1e_pld::kRing1000, 1u, 41447697991ULL, raw);
+    x1e_pld::Sample s;
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == 0);
+    CHECK(s.valid && s.head == 1u && s.stamp == 41447697991ULL);
+    CHECK(s.powerMw[x1e_pld::Cpu0] == 380u && s.powerMw[x1e_pld::Cpu1] == 260u);
+    CHECK(s.powerMw[x1e_pld::Cpu2] == 500u && s.powerMw[x1e_pld::Gpu] == 0u);
+    CHECK(s.powerMw[x1e_pld::UsbIn] == 29090u && s.powerMw[x1e_pld::UsbOut] == 0u);
+    CHECK(s.powerMw[x1e_pld::System] == 13330u);
+
+    // Slot math wraps on both rings; 100 ms ring uses head at 0x130 / records at 0x138.
+    seedRecord(m, x1e_pld::kRing100, 257u, 41434315933ULL, raw);
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing100, s) == 0 && s.head == 257u);
+    CHECK(s.stamp == 41434315933ULL && s.powerMw[x1e_pld::UsbIn] == 29090u);
+
+    // Sentinel or timestamp 0 invalidates the record.
+    const uint16_t bad[x1e_pld::kChannels] = {38, 26, 50, 0, 0xffffu, 0, 1333};
+    seedRecord(m, x1e_pld::kRing1000, 2u, 41447697991ULL, bad);
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == -1);
+    CHECK(!s.valid);
+    seedRecord(m, x1e_pld::kRing1000, 2u, 0u, raw);
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == -1);
+
+    // A torn first head read costs one retry; persistent data/head tearing fails.
+    seedRecord(m, x1e_pld::kRing1000, 4u, 41447697991ULL, raw);
+    m.failFirstHead = true;
+    m.headReads = 0;
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == 0 && s.head == 4u);
+    m.failFirstHead = false;
+    m.tearHead = true;
+    m.headReads = 0;
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == -2);
+    m.tearHead = false;
+    m.tearData = true;
+    m.channelReads = 0;
+    CHECK(x1e_pld::readSample(io, x1e_pld::kRing1000, s) == -2);
+    CHECK(!s.valid);
+}
+
+static void testPowerTelemetry()
+{
+    // PLD 29.09 W input, 4.2 V * 2.0 A = 8.4 W battery charge -> 20.69 W system load.
+    PowerTelemetry t = computePowerTelemetry(true, true, 29090u, 4200u, 2000);
+    CHECK(t.systemVoltageInMv == 0u && t.systemCurrentInMa == 0u);
+    CHECK(t.systemPowerInMw == 29090u && t.batteryPowerMw == 8400 && t.systemLoadMw == 20690u);
+
+    // Offline: PLD validity is ignored, battery discharge powers the system.
+    t = computePowerTelemetry(false, true, 29090u, 3900u, -1500);
+    CHECK(t.systemPowerInMw == 0u && t.batteryPowerMw == -5850 && t.systemLoadMw == 5850u);
+
+    // External but no valid PLD sample: do not invent input power.
+    t = computePowerTelemetry(true, false, 29090u, 4200u, 2000);
+    CHECK(t.systemPowerInMw == 0u && t.systemLoadMw == 0u);
+
+    // Weak input: battery is discharging while external; load = input - negative battery.
+    t = computePowerTelemetry(true, true, 2500u, 3900u, -1000);
+    CHECK(t.systemPowerInMw == 2500u && t.batteryPowerMw == -3900 && t.systemLoadMw == 6400u);
+
+    // Out-of-range PLD input is rejected; zero charge power is valid.
+    t = computePowerTelemetry(true, true, 1000001u, 4200u, 0);
+    CHECK(t.systemPowerInMw == 0u && t.systemLoadMw == 0u);
+    t = computePowerTelemetry(true, true, 0u, 4200u, 0);
+    CHECK(t.systemPowerInMw == 0u && t.systemLoadMw == 0u);
+}
+
 static void testTimeFreshness()
 {
     TimeState state;
@@ -210,6 +355,9 @@ int main()
     testDecodeRate();
     testEstimatorEmaAndJumps();
     testTimeEstimates();
+    testTemperature();
+    testPldTelemetry();
+    testPowerTelemetry();
     testTimeFreshness();
     if (gFailures) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);

@@ -36,6 +36,7 @@
 "panel.power.drawBadge" = "功耗 %@";
 "panel.power.externalSub" = "外部电源供电";
 "panel.power.chargingSub" = "正在充电";
+"panel.power.ratedBadge" = "额定 %@";
 "panel.power.batterySub" = "电池放电中";
 "panel.power.kv.input" = "输入";
 "panel.power.kv.cell" = "电芯采样";

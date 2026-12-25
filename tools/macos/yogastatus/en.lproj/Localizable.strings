@@ -36,6 +36,7 @@
 "panel.power.drawBadge" = "Draw %@";
 "panel.power.externalSub" = "External Power";
 "panel.power.chargingSub" = "Charging";
+"panel.power.ratedBadge" = "%@ rated";
 "panel.power.batterySub" = "Battery Power";
 "panel.power.kv.input" = "Input";
 "panel.power.kv.cell" = "Cell";

@@ -10,6 +10,7 @@ NSString *const kYogaSlotClusterMaxFreq = @"cluster_max_freq";
 NSString *const kYogaSlotClusterLimitFreq = @"cluster_limit_freq";
 NSString *const kYogaSlotCpuTemp = @"cpu_temp";
 NSString *const kYogaSlotCpuSpeedLimit = @"cpu_speed_limit";
+NSString *const kYogaSlotThermalState = @"thermal_state";
 NSString *const kYogaSlotGpuName = @"gpu_name";
 NSString *const kYogaSlotGpuFreq = @"gpu_freq";
 NSString *const kYogaSlotGpuMaxFreq = @"gpu_max_freq";
@@ -328,7 +329,7 @@ static NSArray<NSString *> *profileCandidates(void) {
     NSMutableDictionary<NSString *, YogaService *> *services = [NSMutableDictionary dictionary];
     NSDictionary *hardware = [root[@"hardware"] isKindOfClass:[NSDictionary class]] ? root[@"hardware"] : @{};
     NSArray *slots = @[kYogaSlotClusterFreq, kYogaSlotClusterMaxFreq, kYogaSlotClusterLimitFreq, kYogaSlotCpuTemp,
-                       kYogaSlotCpuSpeedLimit, kYogaSlotGpuName, kYogaSlotGpuFreq, kYogaSlotGpuMaxFreq,
+                       kYogaSlotCpuSpeedLimit, kYogaSlotThermalState, kYogaSlotGpuName, kYogaSlotGpuFreq, kYogaSlotGpuMaxFreq,
                        kYogaSlotGpuLimitFreq, kYogaSlotGpuIrq, kYogaSlotGpuTemp, kYogaSlotSkinTemp,
                        kYogaSlotRefreshRate, kYogaSlotBrightness];
     warnUnknown(hardware, [slots arrayByAddingObjectsFromArray:@[@"cluster_names", @"network_classes",

@@ -382,6 +382,7 @@ id = "battery-policy"
 description = "Signed battery rate decoding and EMA time-to-empty/full policy (issue #43)"
 paths = [
   "tools/stage1-kc/native-display/X1EBatteryPolicy.h",
+  "tools/stage1-kc/native-display/X1EPld.h",
   "tools/stage1-kc/native-display/X1EBattery.h",
   "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
   "tools/stage1-kc/native-display/test_battery_policy.cpp",

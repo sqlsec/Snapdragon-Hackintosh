@@ -55,6 +55,7 @@ typedef NS_OPTIONS(uint32_t, YogaDetail) {
     YogaDetailAddresses = 1u << 4,
     YogaDetailSpeedLimit = 1u << 5,
     YogaDetailHardware = 1u << 6,
+    YogaDetailThermalState = 1u << 7,
 };
 
 // Profile sources found on this machine; a configured source that is not found hides what it feeds.
@@ -63,6 +64,7 @@ typedef NS_OPTIONS(uint32_t, YogaAvailable) {
     YogaAvailableCpuTemp = 1u << 1,
     YogaAvailableSpeedLimit = 1u << 2,
     YogaAvailableGpuFreq = 1u << 3,
+    YogaAvailableThermalState = 1u << 4,
 };
 
 // The panel's details, sampled while it shows them.
@@ -72,6 +74,8 @@ typedef struct {
     YogaClusterInfo clusters[kYogaMaxClusters];
     BOOL cpuTempValid;
     double cpuTempC;
+    BOOL thermalStateValid;
+    int thermalState;     // kernel thermal state: 0 nominal, 1 throttling, 2 critical
     BOOL speedLimitValid;
     double speedLimitPct;
     BOOL loadValid;
@@ -124,18 +128,22 @@ typedef struct {
     unsigned timeToFullMin;   // 0: unknown
     unsigned timeToEmptyMin;
     char adapterDescription[64];
+    // AdapterDetails.Watts: the charger's rating, not a live measurement.
+    double adapterRatedW;
     BOOL healthValid;
     double healthPct;     // full charge capacity over design capacity
     BOOL cyclesValid;
     unsigned cycleCount;
     uint32_t inputMv;
     uint32_t inputMa;
-    // Watts: from the charger (its rating where nothing measures it), drawn by the system and into the battery
-    // (negative while it discharges); 0 when unknown.
+    // Watts: inputW is the measured charger input when inputMeasured; batteryW is the measured cell power
+    // (negative while it discharges); loadW is the measured system load or the battery's discharge draw;
+    // 0 when unknown.
+    BOOL inputMeasured;
     double inputW;
     double loadW;
     double batteryW;
-    // Charging at 18 W or more, or from an adapter the profile names fast.
+    // Charging at 18 W or more (measured), or from an adapter the profile names fast.
     BOOL fastCharging;
 } YogaPowerSample;
 

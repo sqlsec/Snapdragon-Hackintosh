@@ -22,6 +22,8 @@
     cluster_freq: { sysctl: "debug.x1e_cpufreq_c{i}_khz", scale: 0.001 },
     // TSENS hotspot in millidegrees Celsius (debug.x1e_tsens_max_mc) and GPU channel in debug.x1e_tsens.
     cpu_temp: { sysctl: "debug.x1e_tsens_max_mc", scale: 0.001 },
+    // TSENS thermal state: 0 nominal, 1 soft cap (>= thermal_limit_c), 2 critical (>= limit + 5).
+    thermal_state: { sysctl: "debug.x1e_tsens", match: "thr=" },
     gpu_name: { iokit: "NativeAdrenoGpuPublished", key: "model" },
     gpu_freq: { iokit: "NativeAdrenoGpuPublished", key: "X1EGpuFreqMHz" },
     // X1E-78-100 speed bin 2 => effective max OPP 11 = 1250 MHz (X1EGpuTlbBatch.h, X1EAdrenoGmu.h).
@@ -36,7 +38,6 @@
       X1EEthernet: "wifi",
       X1EUsbNet: "usb",
     },
-    fast_charge: "PD",
   },
   // No automatic-rotation control on a laptop; no boot-switch IOKit mailbox on 83ED.
   controls: [],

@@ -84,6 +84,27 @@ static void test_watts(void) {
     assert(strcmp(yoga_format_watts(NAN, buf, sizeof(buf)), "0.0 W") == 0);
 }
 
+static void test_battery_temperature(void) {
+    /* AppleSmartBattery Temperature is centi-Celsius; old YOGA KCs multiplied it by 10. */
+    assert(fabs(yoga_battery_temp_c(2235) - 22.35) < 1e-9);
+    assert(fabs(yoga_battery_temp_c(3045) - 30.45) < 1e-9);
+    assert(fabs(yoga_battery_temp_c(30360) - 30.45) < 1e-9);
+    assert(fabs(yoga_battery_temp_c(-500) - -5.0) < 1e-9);
+    assert(yoga_battery_temp_c(0) == 0.0);
+    assert(fabs(yoga_battery_temp_c(20000) - -73.15) < 1e-9);
+}
+
+static void test_bar_power_choice(void) {
+    /* Measured input wins when present; otherwise the measured battery power is shown, never the
+     * adapter's 65 W rating; on battery the discharge draw is measured. */
+    assert(fabs(yoga_bar_power_w(true, true, 38.2, 14.1, 15.0) - 38.2) < 1e-9);
+    assert(yoga_bar_power_w(true, true, 0.0, 14.1, 0.0) == 0.0);
+    assert(fabs(yoga_bar_power_w(true, false, 0.0, 14.1, 0.0) - 14.1) < 1e-9);
+    assert(yoga_bar_power_w(true, false, 0.0, 0.0, 0.0) == 0.0);
+    assert(yoga_bar_power_w(true, false, 0.0, -2.0, 0.0) == 0.0);
+    assert(fabs(yoga_bar_power_w(false, false, 0.0, -12.5, 12.5) - 12.5) < 1e-9);
+}
+
 static void test_sparkline_ring_and_helpers(void) {
     double ring[kYogaSparklineCap];
     unsigned count = 0;
@@ -281,6 +302,8 @@ int main(void) {
     test_net_rate_computation();
     test_net_rate_formatting();
     test_watts();
+    test_battery_temperature();
+    test_bar_power_choice();
     test_sparkline_ring_and_helpers();
     test_rt_iflist2_heterogeneous_records();
     test_bar_layer_commit_plan();

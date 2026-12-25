@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <math.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <net/if.h>
@@ -88,6 +89,14 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
     return [source read:value at:index] && *value > 0.0;
 }
 
+// TSENS reports -100 C when no channel is valid; reject impossible readings.
+static BOOL readTemperature(YogaSource *source, double *celsius) {
+    double value = 0;
+    if (!source || ![source read:&value] || !isfinite(value) || value < -40.0 || value > 150.0) return NO;
+    *celsius = value;
+    return YES;
+}
+
 @implementation YogaMetricsCollector {
     YogaProfile *_profile;
     host_t _host;
@@ -127,6 +136,7 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
     YogaSource *_clusterMaxFreq;
     YogaSource *_clusterLimitFreq;
     YogaSource *_cpuTemp;
+    YogaSource *_thermalState;
     YogaSource *_speedLimit;
     YogaSource *_gpuFreq;
     YogaSource *_gpuMaxFreq;
@@ -171,6 +181,7 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
     _clusterMaxFreq = [profile source:kYogaSlotClusterMaxFreq];
     _clusterLimitFreq = [profile source:kYogaSlotClusterLimitFreq];
     _cpuTemp = [profile source:kYogaSlotCpuTemp];
+    _thermalState = [profile source:kYogaSlotThermalState];
     _speedLimit = [profile source:kYogaSlotCpuSpeedLimit];
     _gpuFreq = [profile source:kYogaSlotGpuFreq];
     _gpuMaxFreq = [profile source:kYogaSlotGpuMaxFreq];
@@ -516,11 +527,19 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
     YogaPanelDetails out = {0};
     if ([_clusterFreq count]) out.available |= YogaAvailableClusterFreq;
     if ([_cpuTemp count]) out.available |= YogaAvailableCpuTemp;
+    if ([_thermalState count]) out.available |= YogaAvailableThermalState;
     if ([_speedLimit count]) out.available |= YogaAvailableSpeedLimit;
     if ([_gpuMaxFreq count] || [_gpuFreq count]) out.available |= YogaAvailableGpuFreq;
 
     if (what & YogaDetailClusters) [self sampleClustersInto:&out];
-    if (what & YogaDetailCpuTemp) out.cpuTempValid = [_cpuTemp read:&out.cpuTempC];
+    if (what & YogaDetailCpuTemp) out.cpuTempValid = readTemperature(_cpuTemp, &out.cpuTempC);
+    if (what & YogaDetailThermalState) {
+        double v = 0;
+        if ([_thermalState read:&v] && isfinite(v) && v >= 0.0 && v <= 3.0) {
+            out.thermalStateValid = YES;
+            out.thermalState = (int)llround(v);
+        }
+    }
     if (what & YogaDetailSpeedLimit) out.speedLimitValid = readLimit(_speedLimit, &out.speedLimitPct, 0);
 
     if (what & YogaDetailLoad) {
@@ -549,8 +568,8 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
         if (!readLimit(_gpuLimitFreq, &out.gpuLimitMhz, 0)) out.gpuLimitMhz = 0.0;
         double irq = 0;
         out.gpuIrqActive = [_gpuIrq read:&irq] && irq != 0;
-        out.gpuTempValid = [_gpuTemp read:&out.gpuTempC];
-        out.skinTempValid = [_skinTemp read:&out.skinTempC];
+        out.gpuTempValid = readTemperature(_gpuTemp, &out.gpuTempC);
+        out.skinTempValid = readTemperature(_skinTemp, &out.skinTempC);
 
         if (!_displayRead) [self readDisplay];
         out.displayValid = _displayValid;
@@ -591,30 +610,33 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
 
     NSDictionary *tel = YogaRegProperty(batt, @"PowerTelemetryData");
     int64_t vin = 0, iin = 0, pin = 0, pbatt = 0, load = 0;
-    BOOL telemetry = NO;
+    BOOL telemetry = NO, hasPin = NO, hasBatt = NO, hasLoad = NO;
     if ([tel isKindOfClass:[NSDictionary class]]) {
         if (YogaRegInt(tel[@"SystemVoltageIn"], &vin) && vin > 0) out.inputMv = (uint32_t)vin;
         if (YogaRegInt(tel[@"SystemCurrentIn"], &iin) && iin > 0) out.inputMa = (uint32_t)iin;
-        BOOL hasPin = YogaRegInt(tel[@"SystemPowerIn"], &pin);
-        BOOL hasBatt = YogaRegInt(tel[@"BatteryPower"], &pbatt);
-        BOOL hasLoad = YogaRegInt(tel[@"SystemLoad"], &load);
+        hasPin = YogaRegInt(tel[@"SystemPowerIn"], &pin);
+        hasBatt = YogaRegInt(tel[@"BatteryPower"], &pbatt);
+        hasLoad = YogaRegInt(tel[@"SystemLoad"], &load);
         telemetry = hasPin || hasBatt || hasLoad;
     }
     out.valid = hasRawExt || hasExt || telemetry;
 
+    // Cell voltage and current are what the menu bar's power item measures, so read them every tick.
+    int64_t volt = 0, amp = 0;
+    if (regInt(batt, @kIOPMPSVoltageKey, &volt) && volt > 0) out.voltageMv = (int)volt;
+    if (regInt(batt, @"InstantAmperage", &amp) || regInt(batt, @kIOPMPSAmperageKey, &amp)) out.amperageMa = (int)amp;
+
     int64_t adapterWatts = 0;
     if (full) {
-        int64_t cur = 0, max = 100, volt = 0, amp = 0, temp = 0, ttf = 0, tte = 0, fullCap = 0, cycles = 0;
+        int64_t cur = 0, max = 100, temp = 0, ttf = 0, tte = 0, fullCap = 0, cycles = 0;
         if (out.batteryInstalled && regInt(batt, @kIOPMPSCurrentCapacityKey, &cur)) {
             out.percent = (int)(regInt(batt, @kIOPMPSMaxCapacityKey, &max) && max > 0 && max != 100
                                 ? (cur * 100 + max / 2) / max : cur);
             out.percent = MAX(0, MIN(100, out.percent));
             out.valid = YES;
         }
-        if (regInt(batt, @kIOPMPSVoltageKey, &volt) && volt > 0) out.voltageMv = (int)volt;
-        if (regInt(batt, @"InstantAmperage", &amp) || regInt(batt, @kIOPMPSAmperageKey, &amp)) out.amperageMa = (int)amp;
         if (regInt(batt, @"Temperature", &temp)) {
-            out.temperatureC = (double)temp / 100.0;
+            out.temperatureC = yoga_battery_temp_c(temp);
             out.temperatureValid = out.temperatureC > -40.0 && out.temperatureC < 120.0;
         }
         // 65535 is the gauge's "not known".
@@ -641,14 +663,24 @@ static BOOL readLimit(YogaSource *source, double *value, NSUInteger index) {
         NSString *desc = YogaRegString(adapter[@kIOPMPSAdapterDetailsDescriptionKey]);
         if (desc) snprintf(out.adapterDescription, sizeof(out.adapterDescription), "%s", desc.UTF8String);
     }
+    out.adapterRatedW = adapterWatts > 0 ? (double)adapterWatts : 0.0;
 
-    out.batteryW = pbatt ? (double)pbatt / 1000.0 : (double)out.voltageMv * out.amperageMa / 1e6;
-    if (out.online) out.inputW = pin > 0 ? (double)pin / 1000.0 : (double)MAX(adapterWatts, 0);
-    out.loadW = load > 0 ? (double)load / 1000.0 : (!out.online && out.batteryW < 0 ? -out.batteryW : 0.0);
+    out.batteryW = hasBatt ? (double)pbatt / 1000.0
+                           : (double)out.voltageMv * (double)out.amperageMa / 1e6;
+    // PowerTelemetryData with a real VBUS voltage is a measurement even when the
+    // charger reports zero current (full/charge-limit); never fall back to the rating.
+    out.inputMeasured = out.online && hasPin && (pin > 0 || vin > 0);
+    if (out.inputMeasured) out.inputW = pin > 0 ? (double)pin / 1000.0 : 0.0;
+    out.loadW = hasLoad && load > 0 ? (double)load / 1000.0
+              : (!out.online && out.batteryW < 0 ? -out.batteryW : 0.0);
+    // The adapter rating is not a measurement: fast charging follows the measured power, with the
+    // profile's marker only for sources whose measured power comes through a pump path.
+    const double measured = out.inputMeasured ? out.inputW : out.batteryW;
     NSString *marker = _profile.fastChargeMarker;
     out.fastCharging = out.online && out.batteryInstalled &&
-                       (out.inputW >= 18.0 || adapterWatts >= 18 ||
-                        (marker.length > 0 && strcasestr(out.adapterDescription, marker.UTF8String)));
+                       (measured >= 18.0 ||
+                        (marker.length > 0 && measured > 0.5 &&
+                         strcasestr(out.adapterDescription, marker.UTF8String)));
     return out;
 }
 
