@@ -8,6 +8,7 @@
 #                                                  cfg80211 control, tests; against UniXNU/Ath12kWifi 61c3fac)
 #   patches/drivers/Ath12kWifi-x1e-namescan.patch (named scans for hidden Wi-Fi: multi-SSID scan request through
 #                                                  wpa_supplicant to cfg80211/ath12k; applied after the overlay)
+#   patches/drivers/Ath12kWifi-x1e-m3-sleep.patch (queued MHI M3 system sleep without reloading firmware; applied last)
 # The three Ath12kWifi-awdl-*.patch files are applied later by build-ath12k-objs.py, not here.
 #
 # Usage: tools/stage5-wifi/prepare-ath12k.sh [--force]
@@ -19,6 +20,7 @@ REPO="${ATH12K_REPO:-https://github.com/UniXNU/Ath12kWifi.git}"
 BASE=61c3fac122ccfdc54c4adc70eae93c545918928c
 PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-overlay.patch"
 NAMESCAN_PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-namescan.patch"
+M3_PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-m3-sleep.patch"
 
 if [ -e "$SRC" ]; then
   if [ "${1:-}" = --force ]; then
@@ -34,6 +36,7 @@ git clone -q "$REPO" "$SRC"
 git -C "$SRC" checkout -q "$BASE"
 git -C "$SRC" apply --whitespace=nowarn "$PATCH"
 git -C "$SRC" apply --whitespace=nowarn "$NAMESCAN_PATCH"
+git -C "$SRC" apply --whitespace=nowarn "$M3_PATCH"
 chmod +x "$SRC/tools/test-awdl-proto.py" "$SRC/tools/test-p2p-awdl.py" 2>/dev/null || true
 echo "$BASE" > "$SRC/.ref-revision"
 

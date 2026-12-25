@@ -557,3 +557,15 @@ paths = [
 ]
 command = "clang++ -std=c++17 -Wall -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage4-native-metal tools/stage4-native-metal/test_free_wakeup.cpp -o {tmp}/test_free_wakeup && {tmp}/test_free_wakeup"
 timeout = 60
+
+[[test]]
+id = "sleep-board-power"
+description = "Deep-sleep board power policy: GCC GDSC tiers, DWC3 sleep gate, PCIe ASPM, eDP D3/retrain"
+paths = [
+  "tools/stage1-kc/native-display/X1EBoardPower.h",
+  "tools/stage1-kc/native-display/X1EEdpLink.h",
+  "tools/stage1-kc/native-display/test_sleep_board_power.cpp",
+  "tools/stage1-kc/native-nvme/x1e_nvme_pm_policy.h",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_sleep_board_power.cpp -o {tmp}/test_sleep_board_power && {tmp}/test_sleep_board_power"
+timeout = 120

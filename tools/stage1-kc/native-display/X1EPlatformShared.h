@@ -52,6 +52,17 @@ struct X1EPlatformShared {
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
     IOLock *rpmhLock;
+
+    // M1: 全栈电源树静默位图与 Wi-Fi MHI M3 睡眠遥测（仅在尾部追加，保持既有偏移兼容）
+    volatile uint32_t sleepQuiesceMask;
+    volatile uint32_t sleepPhase;
+    volatile uint32_t wifiM3State;
+    volatile uint32_t wifiM3Count;
+    volatile uint32_t wifiM3FailCount;
+
+    // Campaign B: USB DWC3 睡眠门控回调（尾部追加，保持既有偏移兼容）
+    void (*volatile usbPreSleepFn)(void);
+    void (*volatile usbPostWakeFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
