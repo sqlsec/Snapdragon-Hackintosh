@@ -434,6 +434,7 @@ sudo tools/deploy-esp.sh
 | **音訊 HAL / 影片硬體加速** | 在 Mac 上分別執行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 與 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）；`/usr/libexec/dasd` 維持啟用，讓 DuetActivityScheduler 與 iCloud 照片同步正常運作。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
 | **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
+| **合蓋與顯示睡眠** | 合蓋會通知系統關閉內建螢幕；是否進入睡眠由電源與外接螢幕狀態決定，開蓋後恢復顯示。此行為不依賴睡眠除錯開關 |
 
 <a id="usb4"></a>
 
