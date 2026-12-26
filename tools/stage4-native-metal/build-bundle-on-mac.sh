@@ -10,6 +10,8 @@ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Inte
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/patches'
+scp -q "$ROOT/tools/stage4-native-metal/patches/NativeMetal-x1e-ycbcr-msl.patch" "$MAC_HOST":~/x1e-native-metal/patches/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -68,6 +70,8 @@ if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")
   PHOTOS_LDFLAGS=(-framework CoreGraphics -framework CoreVideo)
 fi
+# Clean-room inline-MSL bi-planar YCbCr->RGB converter for WindowServer (zero precompiled shader blobs).
+(cd "$OBJ" && git apply --check "$WORK/patches/NativeMetal-x1e-ycbcr-msl.patch" && git apply "$WORK/patches/NativeMetal-x1e-ycbcr-msl.patch")
 compile_pids=()
 AIR_FLAGS=(
   "${COMMON_FLAGS[@]}"
