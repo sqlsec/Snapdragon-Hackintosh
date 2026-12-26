@@ -933,6 +933,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = air_compiler_pool(text)
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
+    text = promote_non_iosurface_xr10_550(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2024,6 +2025,309 @@ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     }
     return alive ? YES : NO;
 #else""",
+    )
+    return text
+
+
+def promote_non_iosurface_xr10_550(text):
+    """Promote owned & MTLHeap MTLPixelFormatRGB10A8_2P_XR10 (550) textures to RGBA16Float with dual-SDS.
+
+    Apple Silicon's private 2-plane RGB10A8_2P_XR10 (550) format carries 8-bit alpha (A8) and
+    extended-range [-0.753, +1.251] RGB. Mapping non-IOSurface 550 offscreen textures to
+    NM_FMT_BGR10A2_UNORM crushes alpha to 2 bits (4 discrete levels) and clips extended-range
+    values to [0, 1], causing visible banding on WindowServer Liquid Glass UI and wallpapers in SDR.
+    Keep 'b3a8' swapchain IOSurfaces on zero-copy 10-bit BGR10A2 while backing owned/heap 550
+    textures with RGBA16Float and pre-compiling an FP16 SDS variant so one 550 PSO renders to
+    both targets with matching SP_PS_MRT_REG and RB_MRT_BUF_INFO. Kill switch: X1E_DISABLE_OWN550_FP16=1.
+    """
+    text = replace_once(
+        text,
+        "static inline BOOL nm_v2_get_format_block_info(",
+        """static inline BOOL nm_v2_should_promote_own550(uint64_t mtlFmt) {
+    if (mtlFmt != 550ULL) return NO;
+    static const BOOL sDisabled = []() {
+        const char *env = getenv("X1E_DISABLE_OWN550_FP16");
+        return (env != nullptr && env[0] == '1') ? YES : NO;
+    }();
+    return !sDisabled;
+}
+
+static inline BOOL nm_v2_get_format_block_info(""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+        return nil;
+    }""",
+        """- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+        return nil;
+    }
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        NMV2Texture *tex = (NMV2Texture *)[self newTextureWithDescriptor:fp16Desc];
+        if (tex && tex->_desc) {
+            MTLTextureDescriptor *restored = [tex->_desc copy];
+            restored.pixelFormat = desc.pixelFormat;
+            tex->_desc = restored;
+        }
+        return tex;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0 || desc.height == 0) {
+        return MTLSizeAndAlign{ 0, 256u };
+    }""",
+        """- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0 || desc.height == 0) {
+        return MTLSizeAndAlign{ 0, 256u };
+    }
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        return [self heapTextureSizeAndAlignWithDescriptor:fp16Desc];
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 explicitOffset:(NSUInteger)explicitOff
+                              hasExplicitOffset:(BOOL)hasExplicit {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;""",
+        """- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 explicitOffset:(NSUInteger)explicitOff
+                              hasExplicitOffset:(BOOL)hasExplicit {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        NMV2Texture *tex = (NMV2Texture *)[self _newHeapTextureWithDescriptor:fp16Desc
+                                                               explicitOffset:explicitOff
+                                                            hasExplicitOffset:hasExplicit];
+        if (tex && tex->_desc) {
+            MTLTextureDescriptor *restored = [tex->_desc copy];
+            restored.pixelFormat = desc.pixelFormat;
+            tex->_desc = restored;
+        }
+        return tex;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);""",
+        """- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    if (_nmPixelFormat == NM_FMT_RGBA16_FLOAT &&
+        _desc && (uint64_t)_desc.pixelFormat == 550ULL &&
+        ((uint64_t)pixelFormat == 550ULL || (uint64_t)pixelFormat == 551ULL)) {
+        NMV2Texture *view = (NMV2Texture *)[self newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                   textureType:textureType
+                                                                        levels:levelRange
+                                                                        slices:sliceRange
+                                                                       swizzle:swizzle];
+        if (view && view->_desc) {
+            MTLTextureDescriptor *vdesc = [view->_desc copy];
+            vdesc.pixelFormat = pixelFormat;
+            view->_desc = vdesc;
+        }
+        return view;
+    }
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);""",
+    )
+    text = replace_once(
+        text,
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _openGLModeEnabled;
+    uint64_t _sdsVa;
+    uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+    uint32_t _sdsDwords;""",
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _openGLModeEnabled;
+    uint64_t _sdsVa;
+    uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+    uint32_t _sdsDwords;
+    uint8_t _fmt550MrtMask;              // colorAttachments bitmask with MTLPixelFormat 550
+    NMV2StateSegmentSlab *_sdsSlabFp16;  // pre-compiled FP16 SDS variant for promoted owned/heap 550
+    uint64_t _sdsVaFp16;
+    uint64_t _sdsEpochFp16;
+    uint32_t _sdsDwordsFp16;""",
+    )
+    text = replace_once(
+        text,
+        """                pso->_sdsSlab = sdsSlab;
+                pso->_sdsVa = sdsVa;
+                pso->_sdsDwords = sdsWritten;
+                pso->_sdsEpoch = sdsSlab->_epoch;
+            }
+        }
+    }
+    return nm_v2_publish_pipeline(st, cacheKey, pso);""",
+        """                pso->_sdsSlab = sdsSlab;
+                pso->_sdsVa = sdsVa;
+                pso->_sdsDwords = sdsWritten;
+                pso->_sdsEpoch = sdsSlab->_epoch;
+            }
+        }
+    }
+    uint8_t fmt550MrtMask = 0u;
+    for (NSUInteger fi = 0; fi < 8; ++fi) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[fi];
+        if (ca && (uint64_t)ca.pixelFormat == 550ULL) fmt550MrtMask |= (uint8_t)(1u << fi);
+    }
+    pso->_fmt550MrtMask = fmt550MrtMask;
+    if (!sDisableSds && fmt550MrtMask != 0u && pso->_hasMrtExt) {
+        NmV2RenderPipelineDesc descFp16 = pso->_descTemplate;
+        NmV2RenderPipelineMrtExt mrtFp16 = pso->_mrtExt;
+        for (int fi = 0; fi < 8; ++fi) {
+            if ((fmt550MrtMask & (1u << fi)) != 0u) {
+                mrtFp16.mrts[fi].pixel_format = NM_FMT_RGBA16_FLOAT;
+                if (fi == 0) descFp16.mrt0_format = NM_FMT_RGBA16_FLOAT;
+            }
+        }
+        uint32_t sdsWordsFp16[512];
+        uint32_t sdsWrittenFp16 = 0u;
+        if (nm_v2_compile_pso_draw_state(
+                st->_dev, &descFp16,
+                &mrtFp16,
+                pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                pso->_hasExt2 ? &pso->_ext2 : nullptr,
+                sdsWordsFp16, (uint32_t)(sizeof(sdsWordsFp16) / sizeof(sdsWordsFp16[0])),
+                &sdsWrittenFp16) == NM_V2_OK &&
+            sdsWrittenFp16 > 0u) {
+            NMV2StateSegmentSlab *sdsSlabFp16 = nil;
+            uint64_t sdsVaFp16 = 0ULL;
+            if ([st _uploadPsoDrawStateWords:sdsWordsFp16 count:sdsWrittenFp16
+                                     outSlab:&sdsSlabFp16 outVa:&sdsVaFp16] &&
+                sdsSlabFp16 && sdsVaFp16 != 0ULL) {
+                pso->_sdsSlabFp16 = sdsSlabFp16;
+                pso->_sdsVaFp16 = sdsVaFp16;
+                pso->_sdsDwordsFp16 = sdsWrittenFp16;
+                pso->_sdsEpochFp16 = sdsSlabFp16->_epoch;
+            }
+        }
+    }
+    return nm_v2_publish_pipeline(st, cacheKey, pso);""",
+    )
+    text = replace_once(
+        text,
+        """    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};""",
+        """    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};
+    NmV2RenderPipelineMrtExt mrtExtOverride{};""",
+    )
+    text = replace_once(
+        text,
+        """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                bnd.sds_va = _pipeline->_sdsVa;
+                bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+            }
+        }""",
+        """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+        BOOL mrtFmtMismatch = NO;
+        if (_pipeline->_hasMrtExt) {
+            for (int mi = 0; mi < 8; ++mi) {
+                NMV2Texture *attTex = _colorAttachments[mi];
+                if (attTex && attTex->_nmPixelFormat != 0u &&
+                    _pipeline->_mrtExt.mrts[mi].pixel_format != NM_FMT_NONE &&
+                    attTex->_nmPixelFormat != _pipeline->_mrtExt.mrts[mi].pixel_format) {
+                    mrtFmtMismatch = YES;
+                    break;
+                }
+            }
+        }
+        BOOL useFp16Sds = NO;
+        if (mrtFmtMismatch) {
+            mrtExtOverride = _pipeline->_mrtExt;
+            BOOL matchesFp16Variant = (_pipeline->_fmt550MrtMask != 0u);
+            for (int mi = 0; mi < 8; ++mi) {
+                NMV2Texture *attTex = _colorAttachments[mi];
+                if (attTex && attTex->_nmPixelFormat != 0u &&
+                    mrtExtOverride.mrts[mi].pixel_format != NM_FMT_NONE) {
+                    mrtExtOverride.mrts[mi].pixel_format = attTex->_nmPixelFormat;
+                    if (mi == 0) pipeDesc.mrt0_format = attTex->_nmPixelFormat;
+                }
+                const uint16_t expFp16 = ((_pipeline->_fmt550MrtMask & (1u << mi)) != 0u)
+                    ? (uint16_t)NM_FMT_RGBA16_FLOAT
+                    : _pipeline->_mrtExt.mrts[mi].pixel_format;
+                if (mrtExtOverride.mrts[mi].pixel_format != expFp16) {
+                    matchesFp16Variant = NO;
+                }
+            }
+            bnd.mrt_ext = &mrtExtOverride;
+            useFp16Sds = matchesFp16Variant;
+        }
+        if (!mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                bnd.sds_va = _pipeline->_sdsVa;
+                bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+            }
+        } else if (useFp16Sds && _pipeline->_sdsSlabFp16 && _pipeline->_sdsVaFp16 != 0ULL && _pipeline->_sdsDwordsFp16 > 0u) {
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpochFp16 == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlabFp16);
+                bnd.sds_va = _pipeline->_sdsVaFp16;
+                bnd.sds_dwords = _pipeline->_sdsDwordsFp16;
+                bnd.sds_bo_id = _pipeline->_sdsSlabFp16->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlabFp16->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlabFp16->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlabFp16->_res.token_flags;
+            }
+        }""",
     )
     return text
 
