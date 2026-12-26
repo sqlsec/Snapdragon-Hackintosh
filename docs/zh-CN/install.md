@@ -468,6 +468,21 @@ system_profiler SPDisplaysDataType
 
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
 
+### 可选：内置 OLED 原生 HDR / XDR EDR（`x1e-hdr=1`）
+
+默认启动项保持 SDR 行为（`x1e-hdr=0`）。如需在内置三星 OLED（`ATNA45DC02-0`，峰值 993 nit）上启用逐像素原生 HDR / EDR：
+
+1. 在 `config/unixnu.toml` 中新建独立测试启动项，添加 `x1e-hdr=1` 并移除 `x1e-fb-bgra=1`（保留 `x1e-dpu-10bit=1`；`x1e-hdr=1` 会自动启用 `x1e-dpu-fp16-hw=1`，除非显式覆盖；用 `python3 tools/check-bootargs-len.py` 确认启动参数不超过 1023 字节）。
+2. **使用参数化（`para`）TRC 的 ColorSync ICC 描述文件**（例如原生出厂描述文件或系统内置 Display P3）。避免使用 1024 点采样表（`curv`）ICC 描述文件，否则 ColorSync 会在 WindowServer 扫描输出前把超过 `1.0` 的 HDR 高光像素硬截断到 `1.0`。
+3. 检查零拷贝硬件 FP16 扫描输出、`VIG_0/1 SSPP_FP16_CSC` 逐像素 EDR 留白缩放，以及全程常驻硬件 PQ 亮度控制（`5..993 nit` 经 VSync 原子翻页的双缓冲 `DSPP_0/1 GC` milliNit PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51` / `0x0354 = 993`，运行中零 `0x00 <-> 0x51` 切模式闪烁）：
+
+```bash
+ioreg -l -w 0 | grep -E '"X1E(Dpu10Bit|EdrScale|PqHdr|EdpSdp)"'
+sysctl debug.x1e_dpu_fp16_hw debug.x1e_edr_gamma debug.x1e_edp_pq_nits
+```
+
+随时可在启动菜单选回不含 `x1e-hdr=1` 的默认启动项退回 SDR。
+
 ## 9. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。

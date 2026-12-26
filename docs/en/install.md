@@ -491,6 +491,21 @@ With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thun
 
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
 
+### Opt-in built-in OLED HDR / XDR EDR (`x1e-hdr=1`)
+
+Default boot entries stay in SDR (`x1e-hdr=0`). To opt in to native per-pixel HDR/EDR on the built-in Samsung OLED (`ATNA45DC02-0`, 993-nit peak):
+
+1. Use a separate boot entry in `config/unixnu.toml` that adds `x1e-hdr=1` and omits `x1e-fb-bgra=1` (keep `x1e-dpu-10bit=1`; `x1e-hdr=1` automatically enables `x1e-dpu-fp16-hw=1` unless explicitly overridden, and check `python3 tools/check-bootargs-len.py` stays within 1023 bytes).
+2. **Use a parametric (`para`) TRC ColorSync ICC profile** (such as the factory native profile or standard Display P3). Avoid 1024-entry sampled LUT (`curv`) ICC profiles: ColorSync clamps extended-range `> 1.0` HDR pixels to `1.0` through sampled LUT TRCs before WindowServer scans them out.
+3. Verify live hardware FP16 scanout, per-pixel `VIG_0/1 SSPP_FP16_CSC` headroom scaling, and always-on hardware PQ luminance control (`5..993 nits` via VSync-atomic dual-bank `DSPP_0/1 GC` milliNit PQ LUT + CTA-861-G HDR InfoFrame SDP + DPCD `0x0344 = 0x51` / `0x0354 = 993`, with zero runtime `0x00 <-> 0x51` mode-switch flashes):
+
+```bash
+ioreg -l -w 0 | grep -E '"X1E(Dpu10Bit|EdrScale|PqHdr|EdpSdp)"'
+sysctl debug.x1e_dpu_fp16_hw debug.x1e_edr_gamma debug.x1e_edp_pq_nits
+```
+
+To fall back to SDR at any time, select the default entry without `x1e-hdr=1`.
+
 ## 9. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.

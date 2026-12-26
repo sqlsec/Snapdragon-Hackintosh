@@ -32,6 +32,8 @@
 #include "DroidVMVirtioGpu.h"
 #include "X1EDpuTiming.h"
 #include "X1EEdpAux.h"
+#include "X1EEdpSdp.h"
+#include "X1EDpuPqLut.h"
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
 #include "X1ETypecPanSnapshot.h"
 #endif
@@ -44,6 +46,7 @@
 #endif
 #include "X1EDpuPcc.h"
 #include "X1EDpu10Bit.h"
+#include "X1EDpuFp16Csc.h"
 #include "X1ECpuFreq.h"
 #include "X1ECpuTopology.h"
 #include "X1EMemlat.h"
@@ -386,6 +389,20 @@ class XnuDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(XnuDisplay)
 public:
     int dp0MirrorCtl(int cmd);   // 5.43: 13 = mirror on, 14 = off, 15 = read-only pipeline dump
+    bool applyDpuPqLutMilliNits(uint32_t peakMilliNits, uint32_t gammaX100 = 220u) {
+        if (!fDpuMdp) return false;
+        auto rd = [&](uint32_t off) -> uint32_t { return fDpuMdp[off / 4u]; };
+        auto wr = [&](uint32_t off, uint32_t val) {
+            fDpuMdp[off / 4u] = val;
+            __asm__ volatile("dsb sy" ::: "memory");
+        };
+        x1e_pq_lut::applyDsppPqLutMilliNits(rd, wr, peakMilliNits, gammaX100);
+        return true;
+    }
+    bool applyDpuPqLut(uint32_t peakNits, uint32_t gammaX100 = 220u) {
+        if (peakNits > 10000u) peakNits = 10000u;
+        return applyDpuPqLutMilliNits(peakNits * 1000u, gammaX100);
+    }
     bool start(IOService *) override;
     void stop(IOService *) override;
     bool start_hardware() override;
@@ -476,6 +493,20 @@ private:
     uint32_t fPccLinDiag[3] = {0x08000u, 0x08000u, 0x08000u};
     uint64_t fStoredMatrix[3][3] = {{1ULL << 32, 0, 0}, {0, 1ULL << 32, 0}, {0, 0, 1ULL << 32}};
     void applyPccLocked(bool enable);
+    void programPccWithEdrLocked(bool pccEnable, bool xr10, uint32_t edrScaleQ16, uint32_t *outRb0 = nullptr);
+    void syncEdrScaleLocked(bool isFp16Hw, bool wantXr10, bool flushVig);
+    void publishEdrScaleState();
+    uint32_t fSwapEdrQ16 = x1e_fp16_csc::kEdrUnitQ16;
+    uint32_t fSwapHeadroomQ16 = x1e_fp16_csc::kEdrUnitQ16;
+    uint32_t fSwapEdrDirty = 0u;
+    uint32_t fSwapEdrCount = 0u;
+    uint32_t fSwapEdrRejected = 0u;
+    int      fLastEdrGamma = x1e_fp16_csc::kDefaultGammaMode;
+    bool     fDpuFp16CscActive = false;
+    uint16_t fDpuFp16CscScaleFp16 = x1e_fp16_csc::kFp16One;
+    uint32_t fDpuFp16CscRbCfg0 = 0u, fDpuFp16CscRbP0 = 0u;
+    uint32_t fDpuFp16CscUpdates = 0u;
+    uint32_t fDpuPccEdrQ16 = x1e_fp16_csc::kEdrUnitQ16;
     uint64_t fCursorUpdates, fCursorMoves;
     // R1 cursor diagnostics: the two position sources are kept apart. A swap's layer-1 words (+97/+101) are where the cursor
     // surface's pixel (0, 0) goes; set_parameter(-1) carries its own x/y (semantics measured with debug.x1e_cursor_model).
@@ -741,12 +772,13 @@ private:
     IOInterruptEventSource *fDpuVblSource = nullptr;
     // G4b/G4c: APPS SMMU CB4 in-place Stage-1 translation + VIG0/VIG1 CTL0 zero-copy flip + DMA0/DMA1 hw cursor
     // (page-table layout inspired by BSD-2-Clause-Patent UniXNU-j716f J716fDpuScanout/J716fDpuSmmu).
-    static constexpr uint32_t kDpuSmmuWindow      = 0x10000000u;
+    static constexpr uint32_t kDpuSmmuWindow      = 0x0C000000u;
     static constexpr uint32_t kDpuSmmuSlots       = 4u;
-    static constexpr uint32_t kDpuSmmuSlotBytes   = (32u << 20);
-    static constexpr uint32_t kDpuSmmuSlotL3s     = (kDpuSmmuSlotBytes >> 21); // 16 L3 pages per 32 MiB slot
-    static constexpr uint32_t kDpuCursorIova      = 0x18000000u;               // L2[192] -> page 66 (16 x 4K = 64 KiB)
-    static constexpr uint32_t kDpuSmmuTotalPages  = 2u + kDpuSmmuSlots * kDpuSmmuSlotL3s + 1u; // 67 pages = 268 KiB
+    static constexpr uint32_t kDpuSmmuSlotBytes   = (48u << 20);               // 48 MiB: fits 2944x1840x8 RGhA (41.33 MiB)
+    static constexpr uint32_t kDpuSmmuSlotL3s     = (kDpuSmmuSlotBytes >> 21); // 24 L3 pages per 48 MiB slot
+    static constexpr uint32_t kDpuCursorIova      = 0x18000000u;               // L2[192] -> page 98 (16 x 4K = 64 KiB)
+    static constexpr uint32_t kDpuSmmuTotalPages  = 2u + kDpuSmmuSlots * kDpuSmmuSlotL3s + 1u; // 99 pages = 396 KiB
+    static_assert(kDpuSmmuWindow + kDpuSmmuSlots * kDpuSmmuSlotBytes <= kDpuCursorIova, "internal DPU SMMU slots");
     static constexpr uint32_t kExternalWindow = 0x20000000u;
     static constexpr uint32_t kExternalSlotBytes = 64u << 20;   // 5120x3200x4 = 62.5 MiB
     static constexpr uint32_t kExternalTables = kDpuSmmuSlots * (kExternalSlotBytes >> 21);
@@ -805,9 +837,11 @@ private:
     uint32_t fDpuVigCurFmt = 0x000237FFu;
     uint32_t fDpuVigCurUnpack = 0x03020001u;
     bool fDpuVigIsXr10 = false;
-    uint64_t fDpu10BitFlips = 0, fDpuXr10Flips = 0, fDpuFp16Flips = 0;
+    uint64_t fDpu10BitFlips = 0, fDpuXr10Flips = 0, fDpuFp16Flips = 0, fDpuFp16HwFlips = 0;
     IOBufferMemoryDescriptor *fDpuFp16Desc[2] = {nullptr, nullptr};
     uint8_t *fDpuFp16Va[2] = {nullptr, nullptr};
+    uint16_t *fDpuFp16Lut = nullptr;
+    uint64_t *fDpuFp16Row = nullptr;
     uint32_t fDpuFp16BufIdx = 0;
     bool fDpuUbwcSynced = false;
     uint64_t fDpuUbwcFlips = 0, fDpuLinearFlips = 0, fDpuUbwcHits = 0, fDpuUbwcMisses = 0, fDpuUbwcFallbacks = 0;
@@ -836,8 +870,8 @@ private:
     uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
     IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
     uint32_t fDpu90HzMode = 0;      // boot-arg x1e-dpu-90hz: 0=off(60Hz), 1=desktop auto-switch, 2=90Hz
-    uint32_t fDpu90HzMinMilliHz = 89900u;
-    uint32_t fDpu90HzMaxMilliHz = 90100u;
+    uint32_t fDpu90HzMinMilliHz = 89700u;
+    uint32_t fDpu90HzMaxMilliHz = 90300u;
     volatile int fDpu90HzState = 0; // 0=60Hz, 1=switching, 2=90Hz active, -1=reverted/locked
     bool fDpu90HzPending = false;
     thread_call_t fDpu90HzCall = nullptr;
@@ -1112,6 +1146,58 @@ static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpuUbwcSysctl, "I",
             "X1E 4.53 G4e: DPU UBWC 4.0 scanout (0=off, 1=kernel-pattern, 2=sidecar-ubwc)");
+static volatile int gX1EDpuFp16Hw = 0;
+static int x1eDpuFp16HwSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = __atomic_load_n(&gX1EDpuFp16Hw, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value < 0 || value > 2)
+        return EINVAL;
+    __atomic_store_n(&gX1EDpuFp16Hw, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_fp16_hw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpuFp16HwSysctl, "I",
+            "X1E DPU 9.2 zero-copy FP16 (RGhA) scanout (0=CPU LUT->AR30 [default], 1=HW ABGR16F, 2=HW XBGR16F opaque)");
+static volatile int gX1EEdrGamma = x1e_fp16_csc::kDefaultGammaMode;
+static int x1eEdrGammaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = __atomic_load_n(&gX1EEdrGamma, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value != 0 && (value < 50 || value > 400))
+        return EINVAL;
+    __atomic_store_n(&gX1EEdrGamma, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdrGammaSysctl, "I",
+            "X1E EDR SwapSetDisplayEdr transfer gamma x100 (0=bypass, 100=linear, 220=gamma 2.2 [default])");
+static volatile int gX1EEdrSample = 0;
+static char gX1EEdrSampleStr[96] = "none";
+static int x1eEdrSampleSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = __atomic_load_n(&gX1EEdrSample, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value < 0 || value > 1)
+        return EINVAL;
+    __atomic_store_n(&gX1EEdrSample, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdrSampleSysctl, "I",
+            "X1E one-shot RGhA FP16 pixel-range sampler (write 1 to sample next HW FP16 flip)");
 static volatile int gX1EDpu10BitTest = 0;
 static int x1eDpu10BitTestSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -1121,7 +1207,7 @@ static int x1eDpu10BitTestSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr)
         return error;
-    if (value < 0 || value > 3)
+    if (value < 0 || value > 4)
         return EINVAL;
     if (value > 0 && gX1EDisplay) {
         int rc = gX1EDisplay->runDpu10BitSelfTest(value);
@@ -1133,7 +1219,7 @@ static int x1eDpu10BitTestSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_10bit_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpu10BitTestSysctl, "I",
-            "X1E 4.72: DPU 10-bit/XR10/RGBA16F scanout self-test (1=AR30, 2=XR30+PCC, 3=RGhA->AR30)");
+            "X1E 4.72: DPU 10-bit/XR10/RGBA16F scanout self-test (1=AR30, 2=XR30+PCC, 3=RGhA->AR30, 4=HW FP16)");
 static int x1eBootWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1;
@@ -1356,6 +1442,18 @@ static void x1eEdpInitLocked(volatile uint8_t *base)
             gX1EDisplay->setProperty("X1EOledPsrCaps", pbuf);
             IOLog("XnuDisplay: G6-4 eDP PSR survey: %s\n", pbuf);
         }
+        if (gX1EDisplay) {
+            const uint32_t cfgCtrl = x1e_edp_aux::rd32(base, 0x408u);
+            const uint32_t miscReg = x1e_edp_aux::rd32(base, 0x42Cu);
+            const uint32_t mainCtrl = x1e_edp_aux::rd32(base, 0x400u);
+            const uint32_t misc0 = miscReg & 0xFFu;
+            const uint32_t bpcCode = (misc0 >> 5) & 0x7u;
+            const uint32_t bpcVal = (bpcCode == 0u) ? 6u : (bpcCode == 1u) ? 8u : (bpcCode == 2u) ? 10u : (bpcCode == 3u) ? 12u : 0u;
+            char lbuf[128];
+            snprintf(lbuf, sizeof(lbuf), "main=0x%08x cfg=0x%08x misc=0x%08x bpc=%u", mainCtrl, cfgCtrl, miscReg, bpcVal);
+            gX1EDisplay->setProperty("X1EEdpLinkBpc", lbuf);
+            IOLog("XnuDisplay: eDP link BPC: %s\n", lbuf);
+        }
         gX1EBrightnessInited = true;
     }
 }
@@ -1383,6 +1481,425 @@ void x1eEdpEnsureInited(uint16_t *outRaw, uint16_t *outMaxRaw)
     if (outRaw) *outRaw = gX1EBrightnessRaw;
     if (outMaxRaw) *outMaxRaw = gX1EBrightnessMaxRaw;
 }
+
+static volatile uint8_t gX1EEdpHdrCtrl = 0u;
+static volatile uint16_t gX1EEdpHdrNits = 200u;
+
+bool x1eEdpHdrNitsModeActive()
+{
+    return (__atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE) & 0x10u) != 0u;
+}
+
+int x1eEdpSetHdrCtrl(uint8_t ctrl)
+{
+    if (!gX1EEdpAuxLock) gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock) IOLockLock(gX1EEdpAuxLock);
+    IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+    if (!edpMem) { if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock); return ENOMEM; }
+    IOMemoryMap *edpMap = edpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    edpMem->release();
+    if (!edpMap) { if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock); return ENOMEM; }
+    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(edpMap->getVirtualAddress());
+    x1eEdpInitLocked(base);
+
+    uint8_t caps[6] = {};
+    (void)x1e_edp_aux::dpcdRead(base, 0x0340u, caps, 6, x1eAuxDelayUs);
+    auto wr = x1e_edp_aux::dpcdWrite(base, 0x0344u, &ctrl, 1, x1eAuxDelayUs);
+    uint8_t rb = 0u;
+    if (wr.rc == 0) {
+        (void)x1e_edp_aux::dpcdRead(base, 0x0344u, &rb, 1, x1eAuxDelayUs);
+        __atomic_store_n(&gX1EEdpHdrCtrl, rb, __ATOMIC_RELEASE);
+    }
+    uint8_t nb[2] = {};
+    (void)x1e_edp_aux::dpcdRead(base, 0x0354u, nb, 2, x1eAuxDelayUs);
+    uint16_t curNits = (uint16_t)nb[0] | ((uint16_t)nb[1] << 8);
+    if (gX1EDisplay) {
+        char hbuf[128];
+        snprintf(hbuf, sizeof(hbuf), "cap=%02x/%02x/%02x ctrl=0x%02x rb=0x%02x nits=%u rc=%d",
+                 caps[0], caps[1], caps[2], ctrl, rb, curNits, wr.rc);
+        gX1EDisplay->setProperty("X1EOledHdr", hbuf);
+        IOLog("XnuDisplay: eDP HDR %s\n", hbuf);
+    }
+    edpMap->release();
+    if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock);
+    return wr.rc == 0 ? 0 : EIO;
+}
+
+int x1eEdpSetNits(uint16_t nits)
+{
+    if (nits > 993u) nits = 993u;
+    if (!gX1EEdpAuxLock) gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock) IOLockLock(gX1EEdpAuxLock);
+    IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+    if (!edpMem) { if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock); return ENOMEM; }
+    IOMemoryMap *edpMap = edpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    edpMem->release();
+    if (!edpMap) { if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock); return ENOMEM; }
+    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(edpMap->getVirtualAddress());
+    x1eEdpInitLocked(base);
+
+    uint8_t wb[2] = { (uint8_t)(nits & 0xFFu), (uint8_t)((nits >> 8) & 0xFFu) };
+    auto wr = x1e_edp_aux::dpcdWrite(base, 0x0354u, wb, 2, x1eAuxDelayUs);
+    uint8_t rb[2] = {};
+    uint16_t rbn = 0u;
+    if (wr.rc == 0) {
+        (void)x1e_edp_aux::dpcdRead(base, 0x0354u, rb, 2, x1eAuxDelayUs);
+        rbn = (uint16_t)rb[0] | ((uint16_t)rb[1] << 8);
+        __atomic_store_n(&gX1EEdpHdrNits, rbn, __ATOMIC_RELEASE);
+    }
+    if (gX1EDisplay) {
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
+                 __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE), nits, rbn, wr.rc);
+        gX1EDisplay->setProperty("X1EOledHdr", hbuf);
+    }
+    edpMap->release();
+    if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock);
+    return wr.rc == 0 ? 0 : EIO;
+}
+
+static int x1eEdpHdrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    uint8_t ctrl = 0u;
+    if (value == 0) ctrl = 0x00u;
+    else if (value == 1) ctrl = 0x10u;       // BRIGHTNESS_NITS only (keeps SDR EOTF)
+    else if (value == 2) ctrl = 0x13u;       // 2084_DECODE | 2020_GAMUT | BRIGHTNESS_NITS
+    else if (value == 3) ctrl = 0x53u;       // 2084_DECODE | 2020_GAMUT | BRIGHTNESS_NITS | SDP_COLORIMETRY
+    else if (value >= 0 && value <= 0xFF) ctrl = (uint8_t)value;
+    else return EINVAL;
+    return x1eEdpSetHdrCtrl(ctrl);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_hdr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdpHdrSysctl, "I",
+            "X1E Stage 3 eDP HDR TCON DPCD 0x0344 (0=SDR, 1=nits, 2=PQ+BT2020+nits, 3=+SDP, or raw mask)");
+
+static int x1eEdpNitsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value < 0 || value > 993) return EINVAL;
+    return x1eEdpSetNits((uint16_t)value);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_nits, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdpNitsSysctl, "I",
+            "X1E Stage 3 eDP HDR target brightness in nits (DPCD 0x0354..0x0355, 0..993)");
+
+static uint32_t gX1EEdpSdpMode = 0u;
+
+static int x1eEdpSetSdpMode(int mode)
+{
+    auto *display = gX1EDisplay;
+    if (!display)
+        return ENODEV;
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+
+    IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+    if (!edpMem) {
+        if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock);
+        return ENOMEM;
+    }
+    IOMemoryMap *edpMap = edpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    edpMem->release();
+    if (!edpMap) {
+        if (gX1EEdpAuxLock) IOLockUnlock(gX1EEdpAuxLock);
+        return EIO;
+    }
+
+    volatile uint32_t *link = reinterpret_cast<volatile uint32_t *>(
+        edpMap->getVirtualAddress() + x1e_dpu::kEdpLinkOff);
+    auto rd = [&](uint32_t off) -> uint32_t { return link[off / 4u]; };
+    auto wr = [&](uint32_t off, uint32_t val) {
+        link[off / 4u] = val;
+        __asm__ volatile("dsb sy" ::: "memory");
+    };
+
+    const bool enableVsc    = (mode >= 1 && mode <= 4);
+    const bool bt2020       = (mode >= 1 && mode <= 3);
+    const bool enableHdrDrm = (mode >= 1 && mode <= 5);
+    const uint8_t eotf      = (mode == 4) ? 0u : 2u;
+    const bool touchMiscVsc = (mode >= 1 && mode <= 4);
+
+    const x1e_edp_sdp::SdpStatus st = x1e_edp_sdp::applyHdrSdps(
+        rd, wr, enableVsc, bt2020, enableHdrDrm, eotf, 993u, 496u, touchMiscVsc);
+
+    edpMap->release();
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+
+    __atomic_store_n(&gX1EEdpSdpMode, static_cast<uint32_t>(mode), __ATOMIC_RELEASE);
+
+    char msg[160];
+    snprintf(msg, sizeof(msg), "mode=%d bpc=%u ml=0x%x misc=0x%x cfg=0x%x cfg2=0x%x",
+             mode, (unsigned)st.wireBpc, st.mainlinkCtrl, st.misc1Misc0, st.sdpCfg, st.sdpCfg2);
+    display->setProperty("X1EEdpSdp", msg);
+    IOLog("XnuDisplay: Stage 3 eDP SDP %s\n", msg);
+
+    if (mode == 0) {
+        (void)x1eEdpSetHdrCtrl(0x00u);
+    } else if (mode == 2 || mode == 5) {
+        (void)x1eEdpSetHdrCtrl(0x53u);
+    } else if (mode == 3) {
+        (void)x1eEdpSetHdrCtrl(0x13u);
+    }
+    return 0;
+}
+
+static int x1eEdpSdpSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&gX1EEdpSdpMode, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value < 0 || value > 5) return EINVAL;
+    return x1eEdpSetSdpMode(value);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_sdp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdpSdpSysctl, "I",
+            "X1E Stage 3 eDP SDP mode (0=off, 1=VSC+HDR, 2=+0x53, 3=+0x13, 4=sRGB/SDR, 5=HDR-only+0x53)");
+
+static uint32_t gX1EPqHdrMilliNits = 0u;
+static uint32_t gX1EPqManualPin    = 0u;
+static volatile uint32_t gX1EEdpDisplayOff = 0u;
+
+void x1eEdpSetDisplayOff(bool off)
+{
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+    __atomic_store_n(&gX1EEdpDisplayOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+}
+
+bool x1eEdpPqActive()
+{
+    return (__atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE) != 0u) &&
+           (__atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE) == 0x51u);
+}
+
+bool x1eEdpPqManualPinned()
+{
+    return __atomic_load_n(&gX1EPqManualPin, __ATOMIC_ACQUIRE) != 0u;
+}
+
+int x1eEdpSetPqHdrMilliNits(uint32_t milliNits, bool manualPin, int32_t exitSdrRaw, bool forceReinit)
+{
+    auto *display = gX1EDisplay;
+    if (!display)
+        return ENODEV;
+
+    if (milliNits > 993000u)
+        milliNits = 993000u;
+
+    if (!gX1EEdpAuxLock)
+        gX1EEdpAuxLock = IOLockAlloc();
+    if (gX1EEdpAuxLock)
+        IOLockLock(gX1EEdpAuxLock);
+
+    const bool dispOff = (__atomic_load_n(&gX1EEdpDisplayOff, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t curMilli = __atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE);
+    const uint8_t curCtrl = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+    const auto action = x1e_pq_lut::decidePqUpdate(milliNits, dispOff, curMilli, curCtrl, forceReinit);
+
+    if (action == x1e_pq_lut::PqUpdateAction::kSkipOff) {
+        if (gX1EEdpAuxLock)
+            IOLockUnlock(gX1EEdpAuxLock);
+        return 0;
+    }
+
+    if (action == x1e_pq_lut::PqUpdateAction::kExitPq) {
+        int rc = 0;
+        bool wroteRaw = false;
+        uint16_t appliedRaw = 0u;
+        IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+        IOMemoryMap *edpMap = edpMem ? edpMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (edpMem) edpMem->release();
+
+        if (edpMap) {
+            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(edpMap->getVirtualAddress());
+            x1eEdpInitLocked(base);
+
+            // 1. Switch Samsung TCON out of PQ decode (DPCD 0x0344 = 0x00) BEFORE bypassing
+            //    DSPP_GC PQ LUT so raw 1023/1023 SDR white never hits an active PQ decoder.
+            const uint8_t sdrCtrl = 0x00u;
+            auto wrCtrl = x1e_edp_aux::dpcdWrite(base, 0x0344u, &sdrCtrl, 1, x1eAuxDelayUs);
+            if (wrCtrl.rc == 0)
+                __atomic_store_n(&gX1EEdpHdrCtrl, sdrCtrl, __ATOMIC_RELEASE);
+            else
+                rc = EIO;
+
+            // 2. Program target SDR brightness (DPCD 0x0722) before releasing the LUT.
+            if (exitSdrRaw >= 0) {
+                uint16_t raw = ((uint32_t)exitSdrRaw > gX1EBrightnessMaxRaw)
+                    ? gX1EBrightnessMaxRaw : (uint16_t)exitSdrRaw;
+                uint8_t wb[2] = { (uint8_t)((raw >> 8) & 0xFFu), (uint8_t)(raw & 0xFFu) };
+                auto wrRaw = x1e_edp_aux::dpcdWrite(base, 0x0722u, wb, 2, x1eAuxDelayUs);
+                if (wrRaw.rc == 0) {
+                    wroteRaw = true;
+                    appliedRaw = raw;
+                    gX1EBrightnessRaw = raw;
+                    gX1EBrightnessPct = (int)(((uint32_t)raw * 100u + (gX1EBrightnessMaxRaw / 2u)) / gX1EBrightnessMaxRaw);
+                    if (raw > 0u)
+                        gX1EBrightnessSavedRaw = raw;
+                } else {
+                    rc = EIO;
+                }
+            }
+
+            // 3. Bypass DSPP_0/1 GC LUT immediately (< 2 us MMIO) so SDR mode + bypass latch together.
+            (void)display->applyDpuPqLutMilliNits(0u, 220u);
+
+            // 4. Disable GEN1 CTA-861-G HDR DRM InfoFrame SDP without disturbing VSC/MISC1.
+            volatile uint32_t *link = reinterpret_cast<volatile uint32_t *>(
+                edpMap->getVirtualAddress() + x1e_dpu::kEdpLinkOff);
+            auto rd = [&](uint32_t off) -> uint32_t { return link[off / 4u]; };
+            auto wr = [&](uint32_t off, uint32_t val) {
+                link[off / 4u] = val;
+                __asm__ volatile("dsb sy" ::: "memory");
+            };
+            (void)x1e_edp_sdp::applyHdrSdps(rd, wr, false, false, false, 0u, 993u, 496u, false);
+            __atomic_store_n(&gX1EEdpSdpMode, 0u, __ATOMIC_RELEASE);
+
+            edpMap->release();
+        } else {
+            (void)display->applyDpuPqLutMilliNits(0u, 220u);
+            rc = ENOMEM;
+        }
+
+        __atomic_store_n(&gX1EPqManualPin, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EPqHdrMilliNits, 0u, __ATOMIC_RELEASE);
+        const uint8_t hdrCtrlNow = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+        const uint16_t hdrNitsNow = __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE);
+        if (gX1EEdpAuxLock)
+            IOLockUnlock(gX1EEdpAuxLock);
+
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
+                 hdrCtrlNow, hdrNitsNow, hdrNitsNow, rc);
+        display->setProperty("X1EOledHdr", hbuf);
+        display->setProperty("X1EPqHdr", "active=0 nits=0");
+        if (wroteRaw) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "pct=%d raw=%u/%u readback=%u rc=%d intr=0x8",
+                     (int)gX1EBrightnessPct, (unsigned)appliedRaw, (unsigned)gX1EBrightnessMaxRaw,
+                     (unsigned)appliedRaw, rc);
+            display->setProperty("X1EOledBrightness", buf);
+        }
+        return rc;
+    }
+
+    int rc = 0;
+    bool gcOk = false;
+    bool updatedHdrProp = false;
+    uint8_t finalCtrl = curCtrl;
+    uint16_t finalHdrNits = __atomic_load_n(&gX1EEdpHdrNits, __ATOMIC_ACQUIRE);
+
+    if (action == x1e_pq_lut::PqUpdateAction::kFullEnterPq) {
+        // One-time entry on boot/wake (or recovery): enable DPCD 0x0344 = 0x51 with full 993-nit
+        // HDR envelope (DPCD 0x0354 = 993) and GEN1 HDR InfoFrame, then program initial LUT and
+        // read back DPCD 0x0344 to confirm the TCON actually latched PQ decode mode.
+        IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+        IOMemoryMap *edpMap = edpMem ? edpMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (edpMem) edpMem->release();
+
+        if (edpMap) {
+            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(edpMap->getVirtualAddress());
+            x1eEdpInitLocked(base);
+
+            const uint16_t envNits = 993u;
+            uint8_t wb[2] = { (uint8_t)(envNits & 0xFFu), (uint8_t)((envNits >> 8) & 0xFFu) };
+            (void)x1e_edp_aux::dpcdWrite(base, 0x0354u, wb, 2, x1eAuxDelayUs);
+
+            volatile uint32_t *link = reinterpret_cast<volatile uint32_t *>(
+                edpMap->getVirtualAddress() + x1e_dpu::kEdpLinkOff);
+            auto rd = [&](uint32_t off) -> uint32_t { return link[off / 4u]; };
+            auto wr = [&](uint32_t off, uint32_t val) {
+                link[off / 4u] = val;
+                __asm__ volatile("dsb sy" ::: "memory");
+            };
+            (void)x1e_edp_sdp::applyHdrSdps(rd, wr, false, false, true, 2u, 993u, 496u, false);
+
+            gcOk = display->applyDpuPqLutMilliNits(milliNits, 220u);
+            const uint8_t pqCtrl = 0x51u;
+            auto wrCtrl = x1e_edp_aux::dpcdWrite(base, 0x0344u, &pqCtrl, 1, x1eAuxDelayUs);
+            auto wrNits = x1e_edp_aux::dpcdWrite(base, 0x0354u, wb, 2, x1eAuxDelayUs);
+            uint8_t rbCtrl = 0u;
+            auto rdCtrl = (wrCtrl.rc == 0)
+                ? x1e_edp_aux::dpcdRead(base, 0x0344u, &rbCtrl, 1, x1eAuxDelayUs)
+                : wrCtrl;
+            if (wrCtrl.rc == 0 && rdCtrl.rc == 0 && rbCtrl == pqCtrl) {
+                __atomic_store_n(&gX1EEdpHdrCtrl, rbCtrl, __ATOMIC_RELEASE);
+                __atomic_store_n(&gX1EPqHdrMilliNits, milliNits, __ATOMIC_RELEASE);
+                __atomic_store_n(&gX1EPqManualPin, manualPin ? 1u : 0u, __ATOMIC_RELEASE);
+                finalCtrl = rbCtrl;
+            } else {
+                // TCON did not latch 0x51 (e.g. panel still waking from sleep): revert DSPP_GC
+                // LUT so PQ pixels are never fed into an SDR TCON, and signal caller to retry.
+                (void)display->applyDpuPqLutMilliNits(0u, 220u);
+                __atomic_store_n(&gX1EEdpHdrCtrl, (rdCtrl.rc == 0) ? rbCtrl : 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gX1EPqHdrMilliNits, 0u, __ATOMIC_RELEASE);
+                finalCtrl = (rdCtrl.rc == 0) ? rbCtrl : 0u;
+                gcOk = false;
+            }
+            if (wrNits.rc == 0) {
+                __atomic_store_n(&gX1EEdpHdrNits, envNits, __ATOMIC_RELEASE);
+                finalHdrNits = envNits;
+            }
+            rc = (wrCtrl.rc == 0 && rdCtrl.rc == 0 && rbCtrl == pqCtrl && wrNits.rc == 0) ? 0 : EIO;
+            updatedHdrProp = true;
+
+            edpMap->release();
+        } else {
+            rc = ENOMEM;
+        }
+    } else {
+        // Steady-state Always-On PQ brightness update (serialized under gX1EEdpAuxLock):
+        // pure VSync-atomic dual-bank DSPP_GC LUT swap with zero eDP AUX writes.
+        gcOk = display->applyDpuPqLutMilliNits(milliNits, 220u);
+        rc = gcOk ? 0 : ENODEV;
+        if (gcOk) {
+            __atomic_store_n(&gX1EPqHdrMilliNits, milliNits, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1EPqManualPin, manualPin ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        finalCtrl = __atomic_load_n(&gX1EEdpHdrCtrl, __ATOMIC_ACQUIRE);
+    }
+
+    if (gX1EEdpAuxLock)
+        IOLockUnlock(gX1EEdpAuxLock);
+
+    if (updatedHdrProp) {
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "ctrl=0x%02x nits=%u rb=%u rc=%d",
+                 finalCtrl, 993u, finalHdrNits, rc);
+        display->setProperty("X1EOledHdr", hbuf);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "active=%d nits=%u.%03u ctrl=0x%02x gc=%d manual=%d rc=%d",
+             (rc == 0 && finalCtrl == 0x51u) ? 1 : 0,
+             (unsigned)(milliNits / 1000u), (unsigned)(milliNits % 1000u),
+             finalCtrl, gcOk ? 1 : 0, manualPin ? 1 : 0, rc);
+    display->setProperty("X1EPqHdr", msg);
+    return rc;
+}
+
+static int x1eEdpPqNitsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = (int)((__atomic_load_n(&gX1EPqHdrMilliNits, __ATOMIC_ACQUIRE) + 500u) / 1000u);
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value != 0 && (value < 5 || value > 993)) return EINVAL;
+    return x1eEdpSetPqHdrMilliNits(static_cast<uint32_t>(value) * 1000u, value != 0, -1, false);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_pq_nits, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eEdpPqNitsSysctl, "I",
+            "X1E Stage 3 Hardware PQ + DSPP_GC Gamma-2.2->PQ LUT (0=auto/off, 5..993=manual nits)");
 
 int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
 {
@@ -4838,7 +5355,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_io_boost);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+    sysctl_register_oid(&sysctl__debug_x1e_dpu_fp16_hw);
+    sysctl_register_oid(&sysctl__debug_x1e_edr_gamma);
+    sysctl_register_oid(&sysctl__debug_x1e_edr_sample);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_hdr);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_nits);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_sdp);
+    sysctl_register_oid(&sysctl__debug_x1e_edp_pq_nits);
     sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
     sysctl_register_oid(&sysctl__debug_x1e_vbl_log);
     if (!gX1EWdogLock) gX1EWdogLock = IOLockAlloc();
@@ -5082,8 +5606,8 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("x1e-dpu-90hz-min-mhz", &fDpu90HzMinMilliHz, sizeof(fDpu90HzMinMilliHz));
     PE_parse_boot_argn("x1e-dpu-90hz-max-mhz", &fDpu90HzMaxMilliHz, sizeof(fDpu90HzMaxMilliHz));
     if (fDpu90HzMinMilliHz > fDpu90HzMaxMilliHz) {
-        fDpu90HzMinMilliHz = 89900u;
-        fDpu90HzMaxMilliHz = 90100u;
+        fDpu90HzMinMilliHz = 89700u;
+        fDpu90HzMaxMilliHz = 90300u;
     }
     fDpuCtlLock = IOLockAlloc();
     fDpu90HzCall = thread_call_allocate(x1eDpu90HzThreadCall, this);
@@ -5354,6 +5878,13 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_fp16_hw);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edr_gamma);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edr_sample);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edp_hdr);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edp_nits);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edp_sdp);
+            sysctl_unregister_oid(&sysctl__debug_x1e_edp_pq_nits);
             if (gX1ELidSysctlRegistered) {
                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
                 gX1ELidSysctlRegistered = false;
@@ -5390,6 +5921,14 @@ void XnuDisplay::stop(IOService *provider)
     if (fEntries)
         IOFree(fEntries, VirtioGpu::kMaxEntries * sizeof(VirtioGpuEntry));
     fEntries = nullptr;
+    if (fDpuFp16Lut) {
+        IOFree(fDpuFp16Lut, 32768u * sizeof(uint16_t));
+        fDpuFp16Lut = nullptr;
+    }
+    if (fDpuFp16Row) {
+        IOFree(fDpuFp16Row, static_cast<size_t>(fVideo.v_width) * 8u);
+        fDpuFp16Row = nullptr;
+    }
     if (fHalfToByte)
         IOFree(fHalfToByte, 16384);
     if (fRow)
@@ -6063,6 +6602,20 @@ bool XnuDisplay::clean_queue_gated()
 // Never cancel or reset fVBL here: keeping fVBL phase-locked to its monotonic grid gives true hardware VSync pacing.
 void XnuDisplay::drainBacklightSwap_gated()
 {
+    const int gammaMode = __atomic_load_n(&gX1EEdrGamma, __ATOMIC_ACQUIRE);
+    const bool edrChanged = (__atomic_exchange_n(&fSwapEdrDirty, 0u, __ATOMIC_ACQ_REL) != 0u) ||
+                            (gammaMode != fLastEdrGamma);
+    if (edrChanged) {
+        fLastEdrGamma = gammaMode;
+        if (!fPanel && fDpuMdp && fDpuSmmuReady && !fDpuOnBootFb) {
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            const bool isFp16Hw = !fDpuVigIsUbwc &&
+                                  (fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16 ||
+                                   fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16Opaque);
+            syncEdrScaleLocked(isFp16Hw, fDpuVigIsXr10, true);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+        }
+    }
     uint32_t rej = __atomic_load_n(&fSwapNitsRejected, __ATOMIC_RELAXED);
     if (!(__atomic_load_n(&fSwapNits, __ATOMIC_RELAXED) & x1e_bl::kSwapNitsPending) && rej == fSwapNitsRejectedSeen)
         return;
@@ -6219,10 +6772,11 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
         fSubmitWork[idx] = fGpu.ready() ? droidvm_virtgpu_submitted() : adrenoLastFence();
     }
     const uint8_t *r = reinterpret_cast<const uint8_t *>(rec);
-    if (r && __atomic_load_n(&fBacklight, __ATOMIC_RELAXED) && r[x1e_bl::kSwapBrightnessPresent + kBrightnessOffsetDelta]) {
+    X1EBacklight *blSwap = __atomic_load_n(&fBacklight, __ATOMIC_RELAXED);
+    if (r && blSwap && r[x1e_bl::kSwapBrightnessPresent + kBrightnessOffsetDelta]) {
         uint64_t bits = 0, q16 = 0;
         __builtin_memcpy(&bits, r + x1e_bl::kSwapBrightnessNits + kBrightnessOffsetDelta, sizeof(bits));
-        if (x1e_bl::doubleBitsToQ16(bits, (uint64_t)x1e_bl::kMaxNitsDefault << 16, &q16) == 0) {
+        if (x1e_bl::doubleBitsToQ16(bits, (uint64_t)blSwap->maxNits() << 16, &q16) == 0) {
             __atomic_store_n(&fSwapNits, q16 | x1e_bl::kSwapNitsPending, __ATOMIC_RELEASE);
             static uint32_t blSwapLogs = 0;
             if (blSwapLogs < 8) {
@@ -6233,6 +6787,35 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
             }
         } else {
             __atomic_add_fetch(&fSwapNitsRejected, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    if (r && !fPanel) {
+        if (r[x1e_fp16_csc::kSwapEdrPresent + kBrightnessOffsetDelta]) {
+            uint64_t bits = 0;
+            uint32_t edrQ16 = x1e_fp16_csc::kEdrUnitQ16;
+            __builtin_memcpy(&bits, r + x1e_fp16_csc::kSwapEdrFactor + kBrightnessOffsetDelta, sizeof(bits));
+            if (x1e_fp16_csc::parseEdrFactorBits(bits, &edrQ16)) {
+                const uint32_t prev = __atomic_exchange_n(&fSwapEdrQ16, edrQ16, __ATOMIC_ACQ_REL);
+                if (prev != edrQ16)
+                    __atomic_store_n(&fSwapEdrDirty, 1u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&fSwapEdrCount, 1u, __ATOMIC_RELAXED);
+                static uint32_t edrLogs = 0;
+                if (edrLogs < 12) {
+                    edrLogs++;
+                    IOLog("XnuDisplay: swap_submit display_edr bits=0x%016llx -> %u.%03u (q16=%#x)\n",
+                          (unsigned long long)bits, edrQ16 >> 16,
+                          (unsigned)x1e_bl::q16ToMilli(edrQ16 & 0xFFFFu), edrQ16);
+                }
+            } else {
+                __atomic_add_fetch(&fSwapEdrRejected, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        if (r[x1e_fp16_csc::kSwapHeadroomPresent + kBrightnessOffsetDelta]) {
+            uint64_t bits = 0;
+            uint32_t hrQ16 = x1e_fp16_csc::kEdrUnitQ16;
+            __builtin_memcpy(&bits, r + x1e_fp16_csc::kSwapHeadroomVal + kBrightnessOffsetDelta, sizeof(bits));
+            if (x1e_fp16_csc::parseHeadroomBits(bits, &hrQ16))
+                __atomic_store_n(&fSwapHeadroomQ16, hrQ16, __ATOMIC_RELEASE);
         }
     }
     return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
@@ -6311,6 +6894,16 @@ IOReturn XnuDisplay::do_power_state_change_gated()
             bl->setDisplayPower(true, wakeRaw);
         if (fPccEnabled && fPccActive) {
             applyPccLocked(true);
+        }
+        if (fDpuMdp && fDpuSmmuReady && !fDpuOnBootFb) {
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            const bool isFp16Hw = !fDpuVigIsUbwc &&
+                                  (fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16 ||
+                                   fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16Opaque);
+            fDpuFp16CscActive = false; // force hardware reprogram after panel power-on
+            fDpuPccEdrQ16 = 0u;
+            syncEdrScaleLocked(isFp16Hw, fDpuVigIsXr10, true);
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         }
         if (fShown && !fPendingCopy)
             requestCopy(fShown, true, 0ULL);
@@ -6911,7 +7504,7 @@ IOReturn XnuDisplay::moveCursor(bool image)
 
 // 8-bit BGRA, 16-bit half-float RGBA, and 'b3a8': two planes, 10-bit extended-range BGR in 32 bits and 8-bit alpha (QuartzCore's
 // four_cc_to_mtl_format: Metal's format 550), what WindowServer draws with a deep framebuffer (CADeviceUseCIF10).
-static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8', kFormatLosslessBGRA = '&BGA';
+static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8', kFormatLosslessBGRA = '&BGA', kFormatLosslessB3A8 = '&b38';
 
 // '&BGA' plane 0 comes in two forms: WindowServer's framebuffers carry plain BGRA rows (bytes per element 4, linear row bytes),
 // while surfaces whose plane is described by the compressed accounting report one 16-line tile row (16 x the 16-pixel-aligned
@@ -7827,6 +8420,10 @@ void XnuDisplay::publishDpuDiagProperties_gated()
                  err0, err1, fetch0);
         setProperty("X1EDpuUbwc", lb);
     }
+    if (fDpu10BitEnabled) {
+        publishDpu10BitState();
+        publishEdrScaleState();
+    }
     if (fDpuCb)
         setProperty("X1EDpuSmmuFsr", static_cast<uint64_t>(fDpuCb[0x58u / 4u]), 32);
 }
@@ -8456,6 +9053,11 @@ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
             fDpuCursorLeftOn = fDpuCursorRightOn = false;
         }
         programVig01LinearLocked(fDpuBootAddr, fDpuBootStride);
+        x1e_fp16_csc::programVig01Fp16CscLocked(fDpuMdp, x1e_fp16_csc::kFp16One, false,
+                                                &fDpuFp16CscRbCfg0, &fDpuFp16CscRbP0);
+        fDpuFp16CscActive = false;
+        fDpuFp16CscScaleFp16 = x1e_fp16_csc::kFp16One;
+        fDpuPccEdrQ16 = x1e_fp16_csc::kEdrUnitQ16;
         fDpuVigIsUbwc = false;
         __asm__ volatile("dsb sy" ::: "memory");
         // CTL_0 FLUSH VIG_0|VIG_1|VIG_2|LM_0|LM_1|DMA_0|DMA_1 and the CTL itself (bit 17), so the restored CTL_LAYER takes effect
@@ -8510,6 +9112,12 @@ void XnuDisplay::initDpuSmmuStage1()
     PE_parse_boot_argn("x1e-dpu-ubwc", &wantUbwc, sizeof(wantUbwc));
     if (wantUbwc > 2u) wantUbwc = 2u;
     __atomic_store_n(&gX1EDpuUbwc, static_cast<int>(wantUbwc), __ATOMIC_RELEASE);
+    uint32_t hdrBootForFp16 = 0u;
+    PE_parse_boot_argn("x1e-hdr", &hdrBootForFp16, sizeof(hdrBootForFp16));
+    uint32_t wantFp16Hw = hdrBootForFp16 ? 1u : 0u;
+    PE_parse_boot_argn("x1e-dpu-fp16-hw", &wantFp16Hw, sizeof(wantFp16Hw));
+    if (wantFp16Hw > 2u) wantFp16Hw = 2u;
+    __atomic_store_n(&gX1EDpuFp16Hw, static_cast<int>(wantFp16Hw), __ATOMIC_RELEASE);
 
     static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
     // First map 0xD0000 bytes (covers GR0 + GR1 + CB0..CB73 on X1E80100: (128+74)*0x1000 = 0xCA000).
@@ -8594,7 +9202,7 @@ void XnuDisplay::initDpuSmmuStage1()
     }
 
     // Build 3-level ARMv8 4K Stage-1 tables (T0SZ=32 -> 4 GiB IOVA space):
-    //   L1[0] -> L2 (covers 0x00000000..0x3FFFFFFF); L2[128..191] -> 64 L3 tables (0x10000000..0x17FFFFFF)
+    //   L1[0] -> L2 (covers 0x00000000..0x3FFFFFFF); L2[96..191] -> 96 L3 tables (0x0C000000..0x17FFFFFF)
     //   L1[2] = 1 GiB identity block 0x80000000..0xBFFFFFFF
     //   L1[3] = 1 GiB identity block 0xC0000000..0xFFFFFFFF (covers UEFI GOP 0xE4800000!)
     static constexpr uint64_t kPteAttrs = (1ULL << 10) | (1ULL << 6); // AF=1, AP[1]=1 (RW), AttrIdx=0 (NC)
@@ -8604,7 +9212,7 @@ void XnuDisplay::initDpuSmmuStage1()
     l1[0] = (fDpuPtPa + 4096ULL) | 3ULL;
     l1[2] = 0x80000000ULL | kPteAttrs | 1ULL;
     l1[3] = 0xC0000000ULL | kPteAttrs | 1ULL;
-    const uint32_t l2Base = kDpuSmmuWindow >> 21; // 128
+    const uint32_t l2Base = kDpuSmmuWindow >> 21; // 96
     for (uint32_t t = 0; t < kDpuSmmuSlots * kDpuSmmuSlotL3s; ++t) {
         l2[l2Base + t] = (fDpuPtPa + static_cast<uint64_t>(2u + t) * 4096ULL) | 3ULL;
     }
@@ -9151,7 +9759,7 @@ void XnuDisplay::programVig01LinearLocked(uint32_t iova, uint32_t stride, uint32
 
 bool XnuDisplay::ensureFp16ScanoutBufs()
 {
-    if (fDpuFp16Desc[0] && fDpuFp16Desc[1])
+    if (fDpuFp16Desc[0] && fDpuFp16Desc[1] && fDpuFp16Lut && fDpuFp16Row)
         return true;
     const size_t bytes = static_cast<size_t>(fVideo.v_width) * static_cast<size_t>(fVideo.v_height) * 4u;
     for (int i = 0; i < 2; ++i) {
@@ -9166,6 +9774,15 @@ bool XnuDisplay::ensureFp16ScanoutBufs()
         fDpuFp16Desc[i] = d;
         fDpuFp16Va[i] = static_cast<uint8_t *>(d->getBytesNoCopy());
     }
+    if (!fDpuFp16Lut) {
+        fDpuFp16Lut = static_cast<uint16_t *>(IOMalloc(32768u * sizeof(uint16_t)));
+        if (!fDpuFp16Lut) return false;
+        x1e_10bit::buildHalfTo10BitLut(fDpuFp16Lut);
+    }
+    if (!fDpuFp16Row) {
+        fDpuFp16Row = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(fVideo.v_width) * 8u));
+        if (!fDpuFp16Row) return false;
+    }
     return true;
 }
 
@@ -9174,13 +9791,85 @@ void XnuDisplay::publishDpu10BitState()
     if (!fDpuMdp) return;
     const uint32_t rbFmt = fDpuMdp[(0x4000u + 0x30u) / 4u];
     const uint32_t rbUnp = fDpuMdp[(0x4000u + 0x34u) / 4u];
-    char buf[160];
+    const uint32_t fp16Cfg0 = fDpuMdp[(0x4000u + 0x200u) / 4u];
+    char buf[224];
     snprintf(buf, sizeof(buf),
-             "en=%d curFmt=%#x curUnp=%#x xr10=%d flips10=%llu flipsXr10=%llu flipsFp16=%llu rbFmt=%#x rbUnp=%#x",
-             fDpu10BitEnabled ? 1 : 0, fDpuVigCurFmt, fDpuVigCurUnpack, fDpuVigIsXr10 ? 1 : 0,
+             "en=%d fp16Hw=%d curFmt=%#x curUnp=%#x xr10=%d flips10=%llu flipsXr10=%llu flipsFp16=%llu flipsFp16Hw=%llu rbFmt=%#x rbUnp=%#x fp16Cfg0=%#x",
+             fDpu10BitEnabled ? 1 : 0, __atomic_load_n(&gX1EDpuFp16Hw, __ATOMIC_RELAXED),
+             fDpuVigCurFmt, fDpuVigCurUnpack, fDpuVigIsXr10 ? 1 : 0,
              (unsigned long long)fDpu10BitFlips, (unsigned long long)fDpuXr10Flips,
-             (unsigned long long)fDpuFp16Flips, rbFmt, rbUnp);
+             (unsigned long long)fDpuFp16Flips, (unsigned long long)fDpuFp16HwFlips,
+             rbFmt, rbUnp, fp16Cfg0);
     setProperty("X1EDpu10Bit", buf);
+}
+
+void XnuDisplay::programPccWithEdrLocked(bool pccEnable, bool xr10, uint32_t edrScaleQ16, uint32_t *outRb0)
+{
+    if (!fDpuMdp) return;
+    uint32_t effMat[3][3];
+    x1e_fp16_csc::scalePccMatrix(fPccMat, edrScaleQ16, effMat);
+    const bool hwEnable = pccEnable || xr10 || (edrScaleQ16 < x1e_fp16_csc::kEdrUnitQ16);
+    x1e_pcc::programBothHalves(fDpuMdp, effMat, hwEnable, outRb0, xr10);
+}
+
+void XnuDisplay::syncEdrScaleLocked(bool isFp16Hw, bool wantXr10, bool flushVig)
+{
+    if (!fDpuMdp) return;
+    const uint32_t edrQ16 = __atomic_load_n(&fSwapEdrQ16, __ATOMIC_ACQUIRE);
+    const int gammaMode = __atomic_load_n(&gX1EEdrGamma, __ATOMIC_ACQUIRE);
+    const uint32_t scaleQ16 = x1e_fp16_csc::edrScaleQ16(edrQ16, gammaMode);
+
+    const bool wantFp16Csc = isFp16Hw && (scaleQ16 < x1e_fp16_csc::kEdrUnitQ16);
+    const uint16_t wantFp16Scale = wantFp16Csc ? x1e_fp16_csc::q16ToFp16(scaleQ16) : x1e_fp16_csc::kFp16One;
+    const uint32_t wantPccEdrQ16 = isFp16Hw ? x1e_fp16_csc::kEdrUnitQ16 : scaleQ16;
+
+    bool vigTouched = false;
+    if (wantFp16Csc != fDpuFp16CscActive || (wantFp16Csc && wantFp16Scale != fDpuFp16CscScaleFp16)) {
+        x1e_fp16_csc::programVig01Fp16CscLocked(fDpuMdp, wantFp16Scale, wantFp16Csc,
+                                                &fDpuFp16CscRbCfg0, &fDpuFp16CscRbP0);
+        fDpuFp16CscActive = wantFp16Csc;
+        fDpuFp16CscScaleFp16 = wantFp16Scale;
+        fDpuFp16CscUpdates++;
+        vigTouched = true;
+    }
+    if (wantXr10 != fDpuVigIsXr10 || wantPccEdrQ16 != fDpuPccEdrQ16) {
+        fDpuVigIsXr10 = wantXr10;
+        fDpuPccEdrQ16 = wantPccEdrQ16;
+        programPccWithEdrLocked(fPccActive, fDpuVigIsXr10, fDpuPccEdrQ16);
+    }
+    if (flushVig && vigTouched) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
+void XnuDisplay::publishEdrScaleState()
+{
+    if (!fDpuMdp || fPanel) return;
+    const uint32_t edrQ16 = __atomic_load_n(&fSwapEdrQ16, __ATOMIC_RELAXED);
+    const uint32_t hrQ16 = __atomic_load_n(&fSwapHeadroomQ16, __ATOMIC_RELAXED);
+    const int gammaMode = __atomic_load_n(&gX1EEdrGamma, __ATOMIC_RELAXED);
+    const uint32_t scaleQ16 = x1e_fp16_csc::edrScaleQ16(edrQ16, gammaMode);
+    const uint32_t rbCfg0 = fDpuMdp[(x1e_fp16_csc::kVig0Base + x1e_fp16_csc::kFp16CscOff) / 4u];
+    const uint32_t rbP0   = fDpuMdp[(x1e_fp16_csc::kVig0Base + x1e_fp16_csc::kFp16CscOff + 0x04u) / 4u];
+    const uint32_t rbCfg1 = fDpuMdp[(x1e_fp16_csc::kVig1Base + x1e_fp16_csc::kFp16CscOff) / 4u];
+    char buf[280];
+    snprintf(buf, sizeof(buf),
+             "edr=%u.%03u hr=%u.%03u gamma=%d sc=%u.%03u fp16=%#x cscEn=%d rbCfg=%#x/%#x rbP0=%#x pccEdr=%u.%03u swaps=%u rej=%u upd=%u sample=%s",
+             edrQ16 >> 16, (unsigned)x1e_bl::q16ToMilli(edrQ16 & 0xFFFFu),
+             hrQ16 >> 16, (unsigned)x1e_bl::q16ToMilli(hrQ16 & 0xFFFFu),
+             gammaMode,
+             scaleQ16 >> 16, (unsigned)x1e_bl::q16ToMilli(scaleQ16 & 0xFFFFu),
+             (unsigned)fDpuFp16CscScaleFp16,
+             fDpuFp16CscActive ? 1 : 0,
+             rbCfg0, rbCfg1, rbP0,
+             fDpuPccEdrQ16 >> 16, (unsigned)x1e_bl::q16ToMilli(fDpuPccEdrQ16 & 0xFFFFu),
+             __atomic_load_n(&fSwapEdrCount, __ATOMIC_RELAXED),
+             __atomic_load_n(&fSwapEdrRejected, __ATOMIC_RELAXED),
+             fDpuFp16CscUpdates,
+             gX1EEdrSampleStr);
+    setProperty("X1EEdrScale", buf);
 }
 
 int XnuDisplay::runDpu10BitSelfTest(int mode)
@@ -9221,13 +9910,25 @@ int XnuDisplay::runDpu10BitSelfTest(int mode)
         fp16CheckPx = outPx;
         testFmt = x1e_10bit::kSrcFmtAr30;
         testUnp = x1e_10bit::kUnpackBgra;
+    } else if (mode == 4) {
+        // Hardware ABGR16161616F (FP16) VIG0/1 register acceptance & zero-fault verification
+        testFmt = x1e_10bit::kSrcFmtFp16;
+        testUnp = x1e_10bit::kUnpackRgba;
     }
 
     uint32_t rbFmt0 = 0, rbFmt1 = 0, rbUnp0 = 0, rbPccR = 0, rbPccC = 0;
     bool pccOk = true;
     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
-    programVig01LinearLocked(savedAddr0, savedStride0, testFmt, testUnp);
-    if (testXr10) {
+    const bool savedCscEn = fDpuFp16CscActive;
+    const uint16_t savedCscSc = fDpuFp16CscScaleFp16;
+    programVig01LinearLocked(savedAddr0, (mode == 4) ? 0u : savedStride0, testFmt, testUnp);
+    if (mode == 4) {
+        uint32_t cscCfg = 0, cscP0 = 0;
+        x1e_fp16_csc::programVig01Fp16CscLocked(fDpuMdp, 0x3800u /* 0.5 */, true, &cscCfg, &cscP0);
+        pccOk = ((cscCfg & x1e_fp16_csc::kFp16CscEnBit) != 0u) && (cscP0 == 0x3800u);
+        rbPccR = cscCfg;
+        rbPccC = cscP0;
+    } else if (testXr10) {
         pccOk = x1e_pcc::programBothHalves(fDpuMdp, fPccMat, true, &rbPccR, true, &rbPccC);
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -9243,8 +9944,11 @@ int XnuDisplay::runDpu10BitSelfTest(int mode)
     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
     programVig01LinearLocked(savedAddr0, savedStride0, savedFmt, savedUnp);
     fDpuVigIsXr10 = savedXr10;
-    if (testXr10) {
-        x1e_pcc::programBothHalves(fDpuMdp, fPccMat, fPccActive, nullptr, savedXr10);
+    if (mode == 4) {
+        x1e_fp16_csc::programVig01Fp16CscLocked(fDpuMdp, savedCscSc, savedCscEn,
+                                                &fDpuFp16CscRbCfg0, &fDpuFp16CscRbP0);
+    } else if (testXr10) {
+        programPccWithEdrLocked(fPccActive, savedXr10, fDpuPccEdrQ16);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u;
@@ -9351,10 +10055,7 @@ void XnuDisplay::dpuShowBootFbForCopy(uint32_t srcW, uint32_t srcH)
     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
     programVig01LinearLocked(fDpuBootAddr, fDpuBootStride);
     fDpuVigIsUbwc = false;
-    if (fDpuVigIsXr10) {
-        fDpuVigIsXr10 = false;
-        x1e_pcc::programBothHalves(fDpuMdp, fPccMat, fPccActive, nullptr, false);
-    }
+    syncEdrScaleLocked(false, false, false);
     __asm__ volatile("dsb sy" ::: "memory");
     fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u; // CTL_0 FLUSH: VIG_0 | VIG_1
     __asm__ volatile("dsb sy" ::: "memory");
@@ -9390,6 +10091,10 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             adrenoSetScanoutUbwc(false);
             fDpuUbwcSynced = false;
             fDpuUbwcFallbacks++;
+        }
+        if (fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16 || fDpuVigCurFmt == x1e_10bit::kSrcFmtFp16Opaque) {
+            __atomic_store_n(&gX1EDpuFp16Hw, 0, __ATOMIC_RELEASE);
+            IOLog("XnuDisplay: runtime SMMU fault during HW FP16 scanout (fsr=%#x), disabling x1e_dpu_fp16_hw\n", fsr);
         }
         revertDpuSmmuToBypass("runtime-flip-fault", fsr);
         fDpuFlipFallbacks++;
@@ -9447,7 +10152,8 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint32_t fmt = ioSurfacePixelFormat(surface);
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
-        fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
+        const int fp16HwMode = fPanel ? 0 : __atomic_load_n(&gX1EDpuFp16Hw, __ATOMIC_ACQUIRE);
+        fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled, fp16HwMode);
         const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)) &&
                                         (!__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) ||
                                          x1e_typec_dp::dpuFastSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)))
@@ -9464,7 +10170,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             IOMemoryDescriptor *srcMem = ioSurfaceMemory(surface);
             const uint64_t srcRowBytes = ioSurfaceBytesPerRow(surface);
             const uint64_t srcBase = ioSurfaceBaseOffset(surface);
-            if (!srcMem || srcRowBytes < w * 8u || !ensureFp16ScanoutBufs()) {
+            if (!srcMem || srcRowBytes < w * 8u || w > fVideo.v_width || h > fVideo.v_height || !ensureFp16ScanoutBufs()) {
                 fDpuFlipFallbacks++;
                 return false;
             }
@@ -9480,11 +10186,12 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             }
             const uint32_t idx = (fDpuFp16BufIdx ^= 1u);
             const uint32_t dstStride = static_cast<uint32_t>(w * 4u);
-            x1e_10bit::convertRghaToL10r(
+            x1e_10bit::convertRghaToL10rLut(
                 reinterpret_cast<const uint8_t *>(srcMap->getVirtualAddress()) + srcBase,
                 static_cast<uint32_t>(srcRowBytes),
                 fDpuFp16Va[idx], dstStride,
-                static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+                static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                fDpuFp16Row, fDpuFp16Lut);
             dpuCacheClean(fDpuFp16Va[idx], static_cast<size_t>(dstStride) * static_cast<size_t>(h));
             srcMap->release();
             srcMem->complete(kIODirectionOut);
@@ -9497,7 +10204,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             if (fmt == x1e_10bit::kFourccB3A8 && ioSurfacePlaneCount(surface) >= 1u) {
                 rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
                 base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
-            } else if (fmt == kFormatLosslessBGRA && ioSurfacePlaneCount(surface) >= 1u &&
+            } else if ((fmt == kFormatLosslessBGRA || fmt == kFormatLosslessB3A8) && ioSurfacePlaneCount(surface) >= 1u &&
                        losslessValidBpe(ioSurfacePlaneBytesPerElement(surface, 0u))) {
                 rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0u), w);
                 base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
@@ -9506,7 +10213,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
                 base = ioSurfaceBaseOffset(surface);
             }
             mem = ioSurfaceMemory(surface);
-            if (rowBytes < w * 4u || rowBytes > 0xFFFFu || (base & 0xFFFULL) != 0ULL || !mem) {
+            if (rowBytes < w * fmtInfo.bpp || rowBytes > 0xFFFFu || (base & 0xFFFULL) != 0ULL || !mem) {
                 fDpuFlipFallbacks++;
                 return false;
             }
@@ -9652,17 +10359,54 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         return true;
     }
 
-    // Atomic hardware flip: update VIG_0 (left half) and VIG_1 (right half), then CTL_0 FLUSH.
+    // Optional one-shot RGhA FP16 pixel-range sampler (debug.x1e_edr_sample=1, zero hot-path overhead).
+    if (!isUbwc && fmtInfo.kind == x1e_10bit::kScanFp16Hw &&
+        __atomic_load_n(&gX1EEdrSample, __ATOMIC_RELAXED) == 1 &&
+        __atomic_exchange_n(&gX1EEdrSample, 0, __ATOMIC_ACQ_REL) == 1) {
+        IOMemoryDescriptor *sMem = fDpuSlots[slot].mem;
+        if (sMem && base + totalBytes <= sMem->getLength()) {
+            if (IOMemoryMap *sMap = sMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                const uint8_t *ptr = reinterpret_cast<const uint8_t *>(sMap->getVirtualAddress()) + base;
+                int32_t minM = 999999, maxM = -999999;
+                uint32_t gt1050 = 0, gt1500 = 0, totalS = 0;
+                const uint32_t stepY = fVideo.v_height >= 36u ? (fVideo.v_height / 36u) : 1u;
+                const uint32_t stepX = fVideo.v_width >= 64u ? (fVideo.v_width / 64u) : 1u;
+                for (uint32_t y = stepY / 2u; y < fVideo.v_height; y += stepY) {
+                    const uint16_t *row = reinterpret_cast<const uint16_t *>(ptr + static_cast<size_t>(y) * rowBytes);
+                    for (uint32_t x = stepX / 2u; x < fVideo.v_width; x += stepX) {
+                        const int32_t rM = x1e_fp16_csc::fp16ToMilli(row[x * 4u + 0u]);
+                        const int32_t gM = x1e_fp16_csc::fp16ToMilli(row[x * 4u + 1u]);
+                        const int32_t bM = x1e_fp16_csc::fp16ToMilli(row[x * 4u + 2u]);
+                        const int32_t mx = (rM > gM ? (rM > bM ? rM : bM) : (gM > bM ? gM : bM));
+                        const int32_t mn = (rM < gM ? (rM < bM ? rM : bM) : (gM < bM ? gM : bM));
+                        if (mn < minM) minM = mn;
+                        if (mx > maxM) maxM = mx;
+                        if (mx > 1050) gt1050++;
+                        if (mx > 1500) gt1500++;
+                        totalS++;
+                    }
+                }
+                sMap->release();
+                snprintf(gX1EEdrSampleStr, sizeof(gX1EEdrSampleStr),
+                         "n=%u/min=%d/max=%d/gt105=%u/gt150=%u",
+                         totalS, minM, maxM, gt1050, gt1500);
+            }
+        }
+    }
+
+    // Atomic hardware flip: update VIG_0 (left half) and VIG_1 (right half), FP16_CSC/PCC, then CTL_0 FLUSH.
     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
     if (isUbwc) {
         programVig01UbwcLocked(iova, pixelOffset, static_cast<uint32_t>(rowBytes), metaStride);
         fDpuVigIsUbwc = true;
+        syncEdrScaleLocked(false, false, false);
         fDpuUbwcFlips++;
     } else {
         const bool needReprog = fDpuVigIsUbwc ||
                                 (fmtInfo.srcFmt != fDpuVigCurFmt) ||
                                 (fmtInfo.unpack != fDpuVigCurUnpack);
         const bool wantXr10 = (fmtInfo.kind == x1e_10bit::kScanXr10);
+        const bool isFp16Hw = (fmtInfo.kind == x1e_10bit::kScanFp16Hw);
         if (needReprog) {
             programVig01LinearLocked(iova, static_cast<uint32_t>(rowBytes), fmtInfo.srcFmt, fmtInfo.unpack);
             fDpuVigIsUbwc = false;
@@ -9672,14 +10416,12 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             fDpuMdp[(0x6000u + 0x14u) / 4u] = iova;
             fDpuMdp[(0x6000u + 0x24u) / 4u] = static_cast<uint32_t>(rowBytes);
         }
-        if (wantXr10 != fDpuVigIsXr10) {
-            fDpuVigIsXr10 = wantXr10;
-            x1e_pcc::programBothHalves(fDpuMdp, fPccMat, fPccActive, nullptr, fDpuVigIsXr10);
-        }
+        syncEdrScaleLocked(isFp16Hw, wantXr10, false);
         fDpuLinearFlips++;
         if (fmtInfo.kind == x1e_10bit::kScan10Bit) fDpu10BitFlips++;
         else if (fmtInfo.kind == x1e_10bit::kScanXr10) fDpuXr10Flips++;
         else if (fmtInfo.kind == x1e_10bit::kScanFp16To10) fDpuFp16Flips++;
+        else if (isFp16Hw) fDpuFp16HwFlips++;
     }
     __asm__ volatile("dsb sy" ::: "memory");
     fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u; // CTL_0 FLUSH: BIT(0)=VIG_0 | BIT(1)=VIG_1
@@ -10684,8 +11426,16 @@ bool XnuDisplay::createDisplayAttributes()
         }
         if (!timingsOk)
             break;
+        uint32_t hdrBootEn = 0;
+        PE_parse_boot_argn("x1e-hdr", &hdrBootEn, sizeof(hdrBootEn));
+        const bool hdrOn = !fPanel && (hdrBootEn != 0);
+        // Under x1e-hdr=1, publish ASCII "A41064" (0x343630313441ULL -> 41064 == 0xa068) and
+        // LegacyManufacturerID 0x0610 so SkyLight SLCADisplay and CoreBrightness enable built-in XDR EDR.
+        static constexpr uint64_t kBuiltinXdrProductIdAscii = 0x343630313441ULL;
         if (!(appendString(product, "ManufacturerID", sink ? sink->mfg : fPanel ? "CYS" : "APP") &&
-              appendNumber(product, "ProductID", sink ? sink->product : fPanel ? 0xbc5a : 0xa068) &&
+              (hdrOn ? appendNumber(product, "LegacyManufacturerID", 0x0610u) : true) &&
+              (hdrOn ? appendNumber(product, "ProductID", kBuiltinXdrProductIdAscii, 64)
+                     : appendNumber(product, "ProductID", sink ? sink->product : fPanel ? 0xbc5a : 0xa068)) &&
               appendNumber(product, "SerialNumber", displaySerial) &&
               appendString(product, "ProductName", sink ? sink->name : fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
               appendNumber(product, "WeekOfManufacture", sink ? sink->week : fPanel ? 5 : 42) &&
@@ -10700,7 +11450,9 @@ bool XnuDisplay::createDisplayAttributes()
             break;
         if (!appendNumber(whitePoint, "Gamma", 144179))   // 2.2
             break;
-        if (!(attributes->setObject("SupportsPQEOTF", kOSBooleanFalse) && attributes->setObject("ProductAttributes", product) &&
+        if (!(attributes->setObject("SupportsPQEOTF", hdrOn ? kOSBooleanTrue : kOSBooleanFalse) &&
+              (hdrOn ? attributes->setObject("SupportsHDRStaticMetadataType1", kOSBooleanTrue) : true) &&
+              attributes->setObject("ProductAttributes", product) &&
               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanFalse) &&
               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
@@ -10749,6 +11501,17 @@ bool XnuDisplay::createDisplayAttributes()
                 timingColors->setObject(color10);
                 color10->release();
             }
+        }
+        if (fDpu10BitEnabled && hdrOn) {
+            // Stage 3 HDR: 10-bit RGB Full-Range (range=0) SMPTE ST 2084 (PQ, eotf=2) BT.2020 (IOAVVideoColorimetry=7)
+            if (OSObject *colorHdr = ioavColorWithCapabilities(2, 10, 0, 0, 2, 7, false, nullptr, nullptr, nullptr, nullptr)) {
+                at<uint64_t>(colorHdr, kElementID) = kColorID + 2u;
+                at<uint32_t>(colorHdr, kElementScore) = kColorID + 20u;
+                colors->setObject(colorHdr);
+                timingColors->setObject(colorHdr);
+                colorHdr->release();
+            }
+            IOLog("XnuDisplay: Stage 3 HDR/EDR advertised (x1e-hdr=1, SupportsPQEOTF=Yes, PQ/BT2020 ColorElement)\n");
         }
         IOLog("XnuDisplay: DPU 10-bit/XR10/FP16 scanout=%u (x1e-dpu-10bit)\n", dpu10En);
         uint32_t iomfbHwScale = 1u;
@@ -10823,7 +11586,7 @@ IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes 
 // The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
 IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    const bool validColor = (colorID == kColorID) || (fDpu10BitEnabled && colorID == kColorID + 1u);
+    const bool validColor = (colorID == kColorID) || (fDpu10BitEnabled && (colorID == kColorID + 1u || colorID == kColorID + 2u));
     if (!validColor || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
         return kIOReturnBadArgument;
     uint32_t hz = fTimingHz[timingID - kTimingID];
@@ -10920,8 +11683,13 @@ void XnuDisplay::applyPccLocked(bool enable)
 {
     if (!fDpuMdp) return;
     uint32_t rb0 = 0;
-    bool ok = x1e_pcc::programBothHalves(fDpuMdp, fPccMat, enable, &rb0, fDpuVigIsXr10);
+    if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+    uint32_t effMat[3][3];
+    x1e_fp16_csc::scalePccMatrix(fPccMat, fDpuPccEdrQ16, effMat);
+    const bool hwEnable = enable || fDpuVigIsXr10 || (fDpuPccEdrQ16 < x1e_fp16_csc::kEdrUnitQ16);
+    bool ok = x1e_pcc::programBothHalves(fDpuMdp, effMat, hwEnable, &rb0, fDpuVigIsXr10);
     fPccActive = enable && ok;
+    if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
     char buf[160];
     snprintf(buf, sizeof(buf), "en=%d mode=%u ok=%d lin=%05x/%05x/%05x diag=%05x/%05x/%05x rb0=%05x",
              enable ? 1 : 0, fPccMode, ok ? 1 : 0,
