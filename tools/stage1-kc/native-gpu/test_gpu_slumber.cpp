@@ -124,6 +124,50 @@ int main()
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
     }
 
+    // 6. Blocker classification identifies exact reason GX did not enter Slumber.
+    {
+        auto in = makeIdleInput();
+        in.idleDurationMs = 1000;
+        assert(classifySlumberBlocker(cfg, in) == kBlockNone);
+
+        in.idleDurationMs = 150;
+        assert(classifySlumberBlocker(cfg, in) == kBlockIdleWindow);
+
+        in.idleDurationMs = 1000;
+        in.ddrBwFloorIdx = kDdrBwFloorBlockIdx;
+        assert(classifySlumberBlocker(cfg, in) == kBlockDdrFloor);
+
+        in.swapActive = true;
+        assert(classifySlumberBlocker(cfg, in) == kBlockSwap);
+
+        in.inputActive = true;
+        assert(classifySlumberBlocker(cfg, in) == kBlockInput);
+
+        in.submitPending = true;
+        assert(classifySlumberBlocker(cfg, in) == kBlockSubmit);
+
+        in.ringBusy = true;
+        assert(classifySlumberBlocker(cfg, in) == kBlockRingBusy);
+
+        in.oppLock = 4;
+        assert(classifySlumberBlocker(cfg, in) == kBlockOppLock);
+
+        in.slumberEnabled = false;
+        assert(classifySlumberBlocker(cfg, in) == kBlockDisabled);
+    }
+
+    // 7. Adaptive GPU DCVS sleep interval relaxes in Slumber / deep idle while staying 10 ms when active.
+    {
+        assert(dcvsSleepMs(true, true, 0ULL, true, true) == 500u);
+        assert(dcvsSleepMs(true, false, 0ULL, false, false) == 500u);
+        assert(dcvsSleepMs(false, true, 0ULL, true, true) == 250u);
+        assert(dcvsSleepMs(false, false, 100ULL, true, true) == 10u);
+        assert(dcvsSleepMs(false, false, 1000ULL, true, true) == 10u); // Slumber enabled -> keep 10 ms to trip entry promptly
+        assert(dcvsSleepMs(false, false, 499ULL, false, true) == 10u);
+        assert(dcvsSleepMs(false, false, 500ULL, false, false) == 10u);
+        assert(dcvsSleepMs(false, false, 500ULL, false, true) == 50u);
+    }
+
     std::printf("test_gpu_slumber: ALL PASSED\n");
     return 0;
 }

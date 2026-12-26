@@ -184,6 +184,70 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     return out;
 }
 
+// Effective mode values mirror x1e_power::EffectiveMode (0=perf, 1=eff, 2=lowpwr)
+// to keep X1EGpuDcvsPolicy.h self-contained for standalone host tests.
+struct X1EGpuPowerKnobs {
+    uint32_t swapFloorOpp;
+    uint32_t animFloorOpp;
+    uint32_t inputFloorOpp;
+    int32_t  ddrFloor;
+    int32_t  slumberMode;
+    uint32_t slumberMs;
+    bool     allowMinOpp1;
+};
+
+static inline X1EGpuPowerKnobs resolvePowerProfileKnobs(uint32_t effectiveMode,
+                                                        uint32_t effMaxOpp,
+                                                        int32_t  rtSwapOpp,
+                                                        int32_t  rtAnimOpp,
+                                                        int32_t  rtDdrFloor,
+                                                        int32_t  rtSlumberMode,
+                                                        int32_t  rtSlumberMs,
+                                                        bool     explicitSlumberMode,
+                                                        bool     explicitSlumberMs)
+{
+    const uint32_t safeSwap = (rtSwapOpp > 0) ? static_cast<uint32_t>(rtSwapOpp) : 0u;
+    const uint32_t safeAnim = (rtAnimOpp > 0) ? static_cast<uint32_t>(rtAnimOpp) : 0u;
+    const uint32_t baseMs   = (rtSlumberMs >= 100 && rtSlumberMs <= 10000)
+        ? static_cast<uint32_t>(rtSlumberMs) : 500u;
+
+    X1EGpuPowerKnobs out{};
+    if (effectiveMode == 0u) {
+        // AC / Performance: preserve exact mainline tuning.
+        out.swapFloorOpp  = safeSwap;
+        out.animFloorOpp  = safeAnim;
+        out.inputFloorOpp = effMaxOpp;
+        out.ddrFloor      = rtDdrFloor;
+        out.slumberMode   = rtSlumberMode;
+        out.slumberMs     = baseMs;
+        out.allowMinOpp1  = (rtSlumberMode > 0);
+        return out;
+    }
+
+    if (effectiveMode == 1u) {
+        // Battery / Efficiency: lower idle/swap/anim floors, release idle DDR floor,
+        // and enable runtime GX Slumber with a 200 ms threshold unless explicitly overridden.
+        out.swapFloorOpp  = (safeSwap > 2u) ? 2u : safeSwap; // <= 390 MHz
+        out.animFloorOpp  = (safeAnim > 4u) ? 4u : safeAnim; // <= 687 MHz
+        out.inputFloorOpp = (effMaxOpp > 6u) ? 6u : effMaxOpp; // <= 800 MHz
+        out.ddrFloor      = 0;
+        out.slumberMode   = explicitSlumberMode ? rtSlumberMode : 1;
+        out.slumberMs     = explicitSlumberMs ? baseMs : 200u;
+        out.allowMinOpp1  = true;
+        return out;
+    }
+
+    // Low-Power profile: tightest GPU/DDR floors and 150 ms Slumber entry.
+    out.swapFloorOpp  = (safeSwap > 1u) ? 1u : safeSwap; // <= 300 MHz
+    out.animFloorOpp  = (safeAnim > 2u) ? 2u : safeAnim; // <= 390 MHz
+    out.inputFloorOpp = (effMaxOpp > 4u) ? 4u : effMaxOpp; // <= 687 MHz
+    out.ddrFloor      = 0;
+    out.slumberMode   = explicitSlumberMode ? rtSlumberMode : 1;
+    out.slumberMs     = explicitSlumberMs ? baseMs : 150u;
+    out.allowMinOpp1  = true;
+    return out;
+}
+
 } // namespace x1e_dcvs
 
 #endif // X1E_GPU_DCVS_POLICY_H

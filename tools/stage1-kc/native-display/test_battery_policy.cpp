@@ -205,12 +205,142 @@ static void testTimeFreshness()
     CHECK(computeEstimate(in, state).ttfSec == 101u);
 }
 
+static void testTemperatureAndDesignVoltage()
+{
+    // Qualcomm X1E BAT_STATUS.temperature is signed centi-Celsius (2950 = 29.50 C).
+    CHECK(tempCentiCValid(0u));
+    CHECK(tempCentiCValid(2950u));
+    CHECK(tempCentiC(2950u) == 2950);
+    CHECK(tempCentiCValid(static_cast<uint32_t>(-1005)));
+    CHECK(tempCentiC(static_cast<uint32_t>(-1005)) == -1005);
+    CHECK(!tempCentiCValid(static_cast<uint32_t>(-4000)));
+    CHECK(!tempCentiCValid(12000u));
+    CHECK(!tempCentiCValid(0xFFFFFFFFu) == false); // -1 centi-C is valid (-0.01 C)
+    CHECK(!tempCentiCValid(0x80000000u));
+
+    // Design voltage scaling: uses valid designMv, falls back to 7720 mV otherwise.
+    CHECK(effectiveNominalMv(7720u) == 7720u);
+    CHECK(effectiveNominalMv(15440u) == 15440u);
+    CHECK(effectiveNominalMv(0u) == kNominalVoltageMv);
+    CHECK(effectiveNominalMv(4999u) == kNominalVoltageMv);
+    CHECK(effectiveNominalMv(25001u) == kNominalVoltageMv);
+
+    CHECK(capacityToMah(70000u, 0u, 7720u) == 9067u);
+    CHECK(capacityToMah(70000u, 0u, 15440u) == 4533u);
+    CHECK(capacityToMah(70000u, 0u, 0u) == 9067u);
+    CHECK(capacityToMah(6500u, 1u, 15440u) == 6500u);
+}
+
+static void testExternalDebounce()
+{
+    ExternalDebounce db{};
+    bool recheck = false;
+
+    // First sample establishes baseline immediately (on AC).
+    CHECK(db.observe(true, 1000000000ULL, &recheck) == true);
+    CHECK(!recheck && db.absorbedGlitches == 0u);
+
+    // Brief 1.0 s AC dropout is held high and absorbed on reconnect.
+    CHECK(db.observe(false, 2000000000ULL, &recheck) == true);
+    CHECK(recheck && db.disconnectPending);
+    CHECK(db.observe(false, 3000000000ULL, &recheck) == true);
+    CHECK(recheck && db.disconnectPending);
+    CHECK(db.observe(true, 3200000000ULL, &recheck) == true);
+    CHECK(!recheck && !db.disconnectPending && db.absorbedGlitches == 1u);
+
+    // Genuine unplug (>= 1.5 s) transitions cleanly to battery.
+    CHECK(db.observe(false, 5000000000ULL, &recheck) == true);
+    CHECK(recheck);
+    CHECK(db.observe(false, 6499999999ULL, &recheck) == true);
+    CHECK(recheck);
+    CHECK(db.observe(false, 6500000000ULL, &recheck) == false);
+    CHECK(!recheck && !db.disconnectPending);
+
+    // Replug is immediate (0 ms delay).
+    CHECK(db.observe(true, 6500000001ULL, &recheck) == true);
+    CHECK(!recheck);
+
+    // Reset allows clean fresh baseline starting on battery.
+    db.reset();
+    CHECK(db.observe(false, 9000000000ULL, &recheck) == false);
+    CHECK(!recheck);
+}
+
+static void testPublishDedup()
+{
+    PublishDigest a{};
+    a.external = true;
+    a.full = true;
+    a.percent = 100;
+    a.amperageMa = 0;
+    a.voltageMv = 8691;
+    a.curCap = 50790;
+    a.fullCap = 51030;
+    a.designCap = 70000;
+    a.cycleCount = 52;
+    a.tempDeciK = 2940;
+    a.tteMin = kUnknownMinutes;
+    a.ttfMin = 0;
+    a.chgSource = 2;
+
+    // Initial publish always fires.
+    CHECK(shouldPublishUpdate(false, PublishDigest{}, a));
+
+    // Identical poll is suppressed (prevents 5 s NVRAM battery-health write spam).
+    CHECK(!shouldPublishUpdate(true, a, a));
+
+    // Sub-threshold jitter (±10 mV, ±20 mWh, ±3 deciK) is suppressed.
+    PublishDigest jitter = a;
+    jitter.voltageMv = 8681;
+    jitter.curCap = 50770;
+    jitter.tempDeciK = 2943;
+    CHECK(!shouldPublishUpdate(true, a, jitter));
+
+    // Meaningful analog changes trigger publish.
+    PublishDigest vDelta = a;
+    vDelta.voltageMv = 8666; // -25 mV
+    CHECK(shouldPublishUpdate(true, a, vDelta));
+
+    PublishDigest tDelta = a;
+    tDelta.tempDeciK = 2945; // +0.5 C
+    CHECK(shouldPublishUpdate(true, a, tDelta));
+
+    PublishDigest cDelta = a;
+    cDelta.curCap = 50740; // -50 mWh
+    CHECK(shouldPublishUpdate(true, a, cDelta));
+
+    // Leaving zero current triggers immediately even if |mA| < 25.
+    PublishDigest iZero = a;
+    iZero.amperageMa = -10;
+    CHECK(shouldPublishUpdate(true, a, iZero));
+
+    // Sign flip triggers immediately.
+    PublishDigest iPos = iZero;
+    iPos.amperageMa = 10;
+    CHECK(shouldPublishUpdate(true, iZero, iPos));
+
+    // Small current ripple while discharging (< 25 mA) is suppressed, >= 25 mA publishes.
+    PublishDigest iSmall = iZero;
+    iSmall.amperageMa = -30;
+    CHECK(!shouldPublishUpdate(true, iZero, iSmall));
+    iSmall.amperageMa = -35;
+    CHECK(shouldPublishUpdate(true, iZero, iSmall));
+
+    // Discrete state changes trigger immediately.
+    PublishDigest stateChange = a;
+    stateChange.external = false;
+    CHECK(shouldPublishUpdate(true, a, stateChange));
+}
+
 int main()
 {
     testDecodeRate();
     testEstimatorEmaAndJumps();
     testTimeEstimates();
     testTimeFreshness();
+    testTemperatureAndDesignVoltage();
+    testExternalDebounce();
+    testPublishDedup();
     if (gFailures) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);
         return 1;

@@ -11,8 +11,10 @@
 #include "NativeAdrenoABI.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
+#include "X1EPowerState.h"
 #include "X1EScanoutUbwc.h"
 #include "X1ESurfaceFence.h"
+#include "X1EGpuWaitTelemetry.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -52,6 +54,21 @@ static uint64_t gPerfSubmits    = 0;
 static uint64_t gPerfWaits      = 0;
 static uint64_t gPerfWaitNs     = 0;
 static uint64_t gPerfWaitMaxNs  = 0;
+static x1e_gpu_wait::WaitTelemetry *gGpuWaitTelemetry = nullptr;
+
+static inline x1e_gpu_wait::WaitTelemetry *x1eGpuWaitTelemetry()
+{
+    auto *p = __atomic_load_n(&gGpuWaitTelemetry, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    auto *n = static_cast<x1e_gpu_wait::WaitTelemetry *>(IOMallocZero(sizeof(x1e_gpu_wait::WaitTelemetry)));
+    if (!n) return nullptr;
+    x1e_gpu_wait::WaitTelemetry *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&gGpuWaitTelemetry, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOFree(n, sizeof(x1e_gpu_wait::WaitTelemetry));
+        return exp;
+    }
+    return n;
+}
 static uint64_t gPerfMaps       = 0;
 static uint64_t gPerfMapNs      = 0;
 static uint64_t gPerfImports    = 0;
@@ -201,6 +218,8 @@ static void scanWatchFormat(char *buf, size_t len, ScanWatch *snap)
              s.newMaxNs / 1000ULL, s.oldWrites, s.oldHist[0], s.oldHist[1], s.oldHist[2], s.oldHist[3]);
 }
 
+static volatile int32_t gX1EGpuPerfLog = 1;
+
 static void maybeLogGpuPerf()
 {
     uint64_t now = mach_absolute_time();
@@ -221,7 +240,7 @@ static void maybeLogGpuPerf()
     uint64_t mns  = __atomic_exchange_n(&gPerfMapNs, 0, __ATOMIC_RELAXED);
     uint64_t imps = __atomic_exchange_n(&gPerfImports, 0, __ATOMIC_RELAXED);
     uint64_t alcs = __atomic_exchange_n(&gPerfAllocs, 0, __ATOMIC_RELAXED);
-    if (subs || wts || maps) {
+    if ((subs || wts || maps) && __atomic_load_n(&gX1EGpuPerfLog, __ATOMIC_RELAXED) != 0) {
         X1EGpuIrqStats irq{};
         X1EGpuDcvsStats dcvs{};
         x1eGpuGetIrqStats(&irq);
@@ -1622,6 +1641,8 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         __atomic_fetch_add(&gPerfWaitNs, dtNs, __ATOMIC_RELAXED);
         uint64_t curMax = __atomic_load_n(&gPerfWaitMaxNs, __ATOMIC_RELAXED);
         if (dtNs > curMax) __atomic_store_n(&gPerfWaitMaxNs, dtNs, __ATOMIC_RELAXED);
+        if (auto *wt = x1eGpuWaitTelemetry())
+            wt->record(fIsWindowServer ? 0u : 1u, dtNs, ret == kIOReturnTimeout);
         return ret;
     }
 
@@ -2033,14 +2054,19 @@ static int x1eGpuSlumberSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr)
         return error;
-    if (value < 0 || value > 2)
+    if (value < -1 || value > 2)
         return EINVAL;
+    if (value == -1) {
+        __atomic_store_n(&gX1EGpuSlumberExplicit, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (value == 2) {
         x1eGpuTryEnterSlumber(true);
         x1eAdrenoServiceRefreshTelemetry();
         return 0;
     }
     __atomic_store_n(&gX1EGpuSlumberMode, value, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EGpuSlumberExplicit, 1, __ATOMIC_RELEASE);
     if (value == 0 && x1eGpuIsSlumbering())
         x1eGpuWakeFromSlumber();
     x1eAdrenoServiceRefreshTelemetry();
@@ -2051,7 +2077,108 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberSysctl, "I",
-                  "X1E G-2a: GMU Slumber power collapse (0=off/wake, 1=auto, 2=force-enter now)");
+                  "X1E G-2a: GMU Slumber power collapse (-1=auto profile, 0=off/wake, 1=auto, 2=force-enter now)");
+
+static int x1eGpuSlumberMsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value == 0) {
+        __atomic_store_n(&gX1EGpuSlumberMsExplicit, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EGpuSlumberMs, 500, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (value < 100 || value > 10000)
+        return EINVAL;
+    __atomic_store_n(&gX1EGpuSlumberMs, value, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EGpuSlumberMsExplicit, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_ms,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuSlumberMsSysctl, "I",
+                  "X1E GMU Slumber idle threshold ms (0=auto profile, 100..10000)");
+
+static int x1eGpuPerfLogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = __atomic_load_n(&gX1EGpuPerfLog, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value != 0 && value != 1)
+        return EINVAL;
+    __atomic_store_n(&gX1EGpuPerfLog, value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_perf_log,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuPerfLogSysctl, "I",
+                  "X1E periodic 5s GPU perf IOLog emission (0=quiet, 1=on)");
+
+static int x1eGpuPowerStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr)
+        return EPERM;
+    X1EGpuPowerStats ps{};
+    x1eGmuGetPowerStats(&ps);
+    uint64_t totalNs = 0ULL;
+    for (uint32_t i = 0; i < 14u; ++i)
+        totalNs += ps.oppTimeNs[i];
+    const uint32_t slumPermille = totalNs ? static_cast<uint32_t>((ps.oppTimeNs[0] * 1000ULL) / totalNs) : 0u;
+    char buf[1024] = {};
+    int off = snprintf(buf, sizeof(buf),
+        "mode=%s ticks=%llu effSwap=%u effAnim=%u effSlum=%d(%ums) avgActiveMHz=%u slumberPct=%u.%u%% "
+        "blockers=dis:%llu,lock:%llu,fail:%llu,ring:%llu,sub:%llu,inp:%llu,swp:%llu,cmp:%llu,ddr:%llu,idle:%llu oppMs=",
+        x1e_power::modeName(static_cast<x1e_power::EffectiveMode>(ps.effMode)),
+        static_cast<unsigned long long>(ps.dcvsTicks),
+        ps.effSwapOpp, ps.effAnimOpp, ps.effSlumberMode, ps.effSlumberMs,
+        ps.avgActiveMHz, slumPermille / 10u, slumPermille % 10u,
+        static_cast<unsigned long long>(ps.slumberBlocks[1]),
+        static_cast<unsigned long long>(ps.slumberBlocks[2]),
+        static_cast<unsigned long long>(ps.slumberBlocks[3]),
+        static_cast<unsigned long long>(ps.slumberBlocks[4]),
+        static_cast<unsigned long long>(ps.slumberBlocks[5]),
+        static_cast<unsigned long long>(ps.slumberBlocks[6]),
+        static_cast<unsigned long long>(ps.slumberBlocks[7]),
+        static_cast<unsigned long long>(ps.slumberBlocks[8]),
+        static_cast<unsigned long long>(ps.slumberBlocks[9]),
+        static_cast<unsigned long long>(ps.slumberBlocks[10]));
+    if (off < 0) off = 0;
+    if (static_cast<size_t>(off) >= sizeof(buf)) off = static_cast<int>(sizeof(buf) - 1u);
+    for (uint32_t i = 0; i < 14u && static_cast<size_t>(off) < sizeof(buf); ++i) {
+        const size_t rem = sizeof(buf) - static_cast<size_t>(off);
+        int n = snprintf(buf + off, rem, "%s%llu",
+                         i ? "," : "", static_cast<unsigned long long>(ps.oppTimeNs[i] / 1000000ULL));
+        if (n <= 0 || static_cast<size_t>(n) >= rem) break;
+        off += n;
+    }
+    if (const auto *wt = x1eGpuWaitTelemetry()) {
+        if (static_cast<size_t>(off) + 2u < sizeof(buf)) {
+            buf[off++] = ' ';
+            off += static_cast<int>(wt->format(buf + off, sizeof(buf) - static_cast<size_t>(off)));
+        }
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_power_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuPowerStatsSysctl, "A",
+                  "X1E GPU OPP residency, GX slumber percentage, and slumber blocker breakdown");
 
 static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2199,7 +2326,10 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_llcc);
         sysctl_register_oid(&sysctl__debug_x1e_llcc_probe);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_ms);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_power_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_perf_log);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
@@ -2344,6 +2474,11 @@ void x1eAdrenoServiceRefreshTelemetry()
              static_cast<unsigned long long>(ps.irqCpSw),
              ps.lastSwitchUs);
     svc->setProperty("X1EGpuPreempt", pb);
+    if (const auto *wt = x1eGpuWaitTelemetry()) {
+        char wb[256] = {};
+        wt->format(wb, sizeof(wb));
+        svc->setProperty("X1EGpuWaitHist", wb);
+    }
 
     x1e_gpu::X1EScanoutUbwcStats us{};
     if (gScanoutUbwcLock) {

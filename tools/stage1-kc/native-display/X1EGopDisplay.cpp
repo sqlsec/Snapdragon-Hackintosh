@@ -46,6 +46,8 @@
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
 #include "X1ECpuTopology.h"
+#include "X1EPowerState.h"
+#include "X1ECpuGovPolicy.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
@@ -1973,55 +1975,26 @@ static int gX1EInputBoost = 1;
 // 钉页/解钉等 CPU 工作会停在 ~0.8 GHz（2026-12-21 USB4 NVMe 单流读实测）。
 static int gX1EIoBoostLvl = 12;
 
+static x1e_cpugov::Telemetry *gX1ECpuTelemetry = nullptr;
+
+static inline x1e_cpugov::Telemetry *x1eCpuTelemetry()
+{
+    auto *p = __atomic_load_n(&gX1ECpuTelemetry, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    auto *n = static_cast<x1e_cpugov::Telemetry *>(IOMallocZero(sizeof(x1e_cpugov::Telemetry)));
+    if (!n) return nullptr;
+    x1e_cpugov::Telemetry *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&gX1ECpuTelemetry, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOFree(n, sizeof(x1e_cpugov::Telemetry));
+        return exp;
+    }
+    return n;
+}
+
 static void x1eWakeCpuGovAsync(void)
 {
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_RELAXED) == 3)
         thread_call_enter(gX1ECpuGovCall);
-}
-
-static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const uint32_t sumU[3],
-                                      uint32_t totalBusyPct, uint32_t busiestCluster, bool uiActive,
-                                      bool inputBoost, bool animBoost, uint32_t top1Cluster, uint32_t top2Cluster)
-{
-    uint32_t lvl = 0u;
-    const bool uiBoost = inputBoost || animBoost;
-    const uint32_t fullThr = uiBoost ? 25u : 40u;
-    if (maxU[d] >= fullThr || sumU[d] >= 75u || (totalBusyPct >= 75u && d == busiestCluster)) {
-        lvl = 12u; // 3417600 kHz
-    } else if (maxU[d] >= 45u) {
-        lvl = 10u; // 2976000 kHz
-    } else if (maxU[d] >= 35u) {
-        lvl = 8u;  // 2515200 kHz
-    } else if (maxU[d] >= 25u) {
-        lvl = 6u;  // 1920000 kHz
-    } else if (maxU[d] >= 18u) {
-        lvl = 5u;  // 1670400 kHz
-    } else if (maxU[d] >= 12u) {
-        lvl = 3u;  // 1190400 kHz
-    } else if (maxU[d] >= 6u) {
-        lvl = 2u;  // 998400 kHz
-    } else if (maxU[d] >= 3u) {
-        lvl = 1u;  // 806400 kHz
-    }
-    if (uiBoost) {
-        const uint32_t busyThr = inputBoost ? 60u : 50u;
-        if (totalBusyPct >= busyThr) {
-            // 5.26 / 5.36: Under concurrent CPU load during active HID interaction or sustained UI animation
-            // (e.g. cold-starting Maps/Photos while dragging Safari or scrolling), hold top-2 clusters at 3.42 GHz
-            // and 3rd cluster at 2.98 GHz to prevent WindowServer CPU encode jitter; drops when idle.
-            if ((d == top1Cluster || d == top2Cluster) && lvl < 12u)
-                lvl = 12u; // 3417600 kHz
-            else if (lvl < 10u)
-                lvl = 10u; // 2976000 kHz
-        } else if ((d == top1Cluster || d == top2Cluster) && lvl < 10u) {
-            lvl = 10u; // 2976000 kHz floor on top-2 active clusters during 550ms input / sustained animation window
-        } else if (lvl < 5u) {
-            lvl = 5u;  // 1670400 kHz floor on remaining cluster
-        }
-    } else if (uiActive && d == busiestCluster && lvl < 5u) {
-        lvl = 5u; // 1670400 kHz floor only on the active UI cluster
-    }
-    return lvl;
 }
 
 static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -2098,6 +2071,11 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     static uint64_t lastThermalSample = 0;
     const uint64_t sampleTime = mach_absolute_time();
+    uint64_t sampleNowNs = 0ULL;
+    absolutetime_to_nanoseconds(sampleTime, &sampleNowNs);
+    const x1e_power::EffectiveMode pwrMode = x1ePowerEffectiveMode();
+    if (auto *tel = x1eCpuTelemetry())
+        tel->recordSlice(gX1EClusterHwLvl, pwrMode, sampleNowNs);
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
@@ -2120,6 +2098,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
     const bool animBoost = (gX1ECpuAnimStreak >= 3u);
 
+    uint32_t lastTotalBusyPct = 0u;
     if (gov == 3) {
         const x1e_cputopo::Topology topo = x1eDetectedTopology();
         x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
@@ -2145,35 +2124,60 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (shared)
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
 
-            uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
+            auto *tel = x1eCpuTelemetry();
+            uint32_t filtMaxU[3] = { maxU[0], maxU[1], maxU[2] };
+            uint32_t filtSumU[3] = { sumU[0], sumU[1], sumU[2] };
+            if (tel)
+                tel->smoother.filter(pwrMode, maxU, sumU, filtMaxU, filtSumU);
+
+            uint32_t totalBusyPct = filtSumU[0] + filtSumU[1] + filtSumU[2];
+            lastTotalBusyPct = totalBusyPct;
             uint32_t busiestCluster = 0u;
-            if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
-            if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
+            if (filtSumU[1] > filtSumU[busiestCluster]) busiestCluster = 1u;
+            if (filtSumU[2] > filtSumU[busiestCluster]) busiestCluster = 2u;
 
             uint32_t top1Cluster = busiestCluster;
             uint32_t top2Cluster = (top1Cluster == 0u) ? 1u : 0u;
             for (uint32_t d = 0; d < 3u; ++d) {
-                if (d != top1Cluster && sumU[d] >= sumU[top2Cluster])
+                if (d != top1Cluster && filtSumU[d] >= filtSumU[top2Cluster])
                     top2Cluster = d;
             }
 
+            x1e_cpugov::GovInputs gi{};
+            for (uint32_t d = 0; d < 3u; ++d) {
+                gi.maxU[d] = filtMaxU[d];
+                gi.sumU[d] = filtSumU[d];
+            }
+            gi.totalBusyPct   = totalBusyPct;
+            gi.busiestCluster = busiestCluster;
+            gi.top1Cluster    = top1Cluster;
+            gi.top2Cluster    = top2Cluster;
+            gi.uiActive       = uiActive;
+            gi.inputBoost     = inputBoost;
+            gi.animBoost      = animBoost;
+            gi.ioBoost        = ioBoost;
+            gi.ioBoostLvl     = ioBoostLvl;
+            gi.thermalMaxLvl  = thermalMaxLvl;
+            gi.mode           = pwrMode;
+
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
+            uint32_t prevL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
+            uint32_t wantReasons[3] = {};
             bool anyChange = false;
+            const uint32_t holdTicks = x1e_cpugov::holdTicksForRaise(pwrMode, inputBoost || animBoost);
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
-                                                     inputBoost, animBoost, top1Cluster, top2Cluster);
-                if (ioBoost && maxU[d] >= 5u && wantL < ioBoostLvl)
-                    wantL = ioBoostLvl;
-                if (wantL > thermalMaxLvl)
-                    wantL = thermalMaxLvl;
+                const auto dec = x1e_cpugov::decideClusterTarget(d, gi);
+                uint32_t wantL = tel ? tel->smoother.stepUp(d, pwrMode, curL, dec.targetLvl) : dec.targetLvl;
+                wantReasons[d] = dec.reason;
 
                 if (wantL > curL) {
                     nextL[d] = wantL;
-                    gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
+                    gX1EClusterHoldTicks[d] = holdTicks;
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (curL > thermalMaxLvl) {
                     nextL[d] = thermalMaxLvl;
+                    wantReasons[d] = x1e_cpugov::kReasonThermalCap;
                     gX1EClusterHoldTicks[d] = 0u;
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (wantL < curL) {
@@ -2192,7 +2196,17 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     anyChange = true;
             }
             if (anyChange && gX1ECpuFreqReady) {
-                (void)x1eCpuFreqSetClusterLevels(nextL, false);
+                if (x1eCpuFreqSetClusterLevels(nextL, false) == 0) {
+                    const uint32_t upMs = x1eUptimeMs32();
+                    for (uint32_t d = 0; d < 3u; ++d) {
+                        if (nextL[d] != prevL[d]) {
+                            if (auto *tel = x1eCpuTelemetry()) {
+                                tel->recordTransition(upMs, d, prevL[d], nextL[d],
+                                                      wantReasons[d], maxU[d], pwrMode);
+                            }
+                        }
+                    }
+                }
             }
         } else if (sample.ok) {
             gX1EPerCpuInit = true;
@@ -2222,7 +2236,11 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
-        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || ioBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
+        const bool boosted = inputBoost || animBoost || ioBoost;
+        const bool active = uiActive || (lastTotalBusyPct >= 15u);
+        uint32_t ms = (gov == 3)
+            ? x1e_cpugov::pollIntervalMs(pwrMode, boosted, active)
+            : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
     }
@@ -2251,6 +2269,8 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
             gX1EPerCpuInit = false;
             gX1EUtilRingIdx = 0u;
             gX1EUtilRingCount = 0u;
+            if (auto *tel = x1eCpuTelemetry())
+                tel->smoother.reset();
         }
         if (!gX1ECpuGovCall)
             gX1ECpuGovCall = thread_call_allocate(x1eCpuGovTick, nullptr);
@@ -2296,6 +2316,103 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c1_khz, CTLTYPE_INT | CTLFLAG_RD
                   nullptr, 1, x1eCpuFreqClusterKhzSysctl, "I", "X1E CPU cluster 1 current frequency (kHz)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c2_khz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 2, x1eCpuFreqClusterKhzSysctl, "I", "X1E CPU cluster 2 current frequency (kHz)");
+
+static int x1ePowerProfileSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    X1EPowerShared *ps = x1ePowerSharedInit();
+    int val = ps ? static_cast<int>(__atomic_load_n(&ps->profileOverride, __ATOMIC_ACQUIRE)) : 0;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    if (ps)
+        __atomic_store_n(&ps->profileOverride, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    x1eWakeCpuGovAsync();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerProfileSysctl, "I",
+                  "X1E power profile (0=auto AC/Batt, 1=perf, 2=efficiency, 3=low-power)");
+
+static int x1ePowerStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    X1EPowerShared *ps = x1ePowerShared();
+    const bool onBatt = ps ? (__atomic_load_n(&ps->onBattery, __ATOMIC_ACQUIRE) != 0u) : false;
+    const uint32_t prof = ps ? __atomic_load_n(&ps->profileOverride, __ATOMIC_ACQUIRE) : 0u;
+    const x1e_power::EffectiveMode mode = x1e_power::resolveEffectiveMode(prof, onBatt);
+    const uint32_t bPub = ps ? __atomic_load_n(&ps->battPublishCount, __ATOMIC_RELAXED) : 0u;
+    const uint32_t bSup = ps ? __atomic_load_n(&ps->battSuppressCount, __ATOMIC_RELAXED) : 0u;
+    const uint32_t bGli = ps ? __atomic_load_n(&ps->battAcGlitchAbsorbed, __ATOMIC_RELAXED) : 0u;
+
+    const auto *tp = x1eCpuTelemetry();
+    if (!tp) return ENOMEM;
+    const auto &t = *tp;
+    char buf[1536] = {};
+    int off = snprintf(buf, sizeof(buf),
+        "profile=%s(%u) mode=%s onBatt=%d ticks=%llu chg=%llu modeMs=%llu,%llu,%llu "
+        "reasons=load:%llu,input:%llu,anim:%llu,io:%llu,ui:%llu,therm:%llu,ecap:%llu "
+        "batt=pub:%u,sup:%u,glitch:%u avgKhz=%u,%u,%u",
+        x1e_power::profileName(prof), prof, x1e_power::modeName(mode), onBatt ? 1 : 0,
+        static_cast<unsigned long long>(t.govTicks),
+        static_cast<unsigned long long>(t.freqChanges),
+        static_cast<unsigned long long>(t.modeTimeNs[0] / 1000000ULL),
+        static_cast<unsigned long long>(t.modeTimeNs[1] / 1000000ULL),
+        static_cast<unsigned long long>(t.modeTimeNs[2] / 1000000ULL),
+        static_cast<unsigned long long>(t.reasonCounts[0]),
+        static_cast<unsigned long long>(t.reasonCounts[1]),
+        static_cast<unsigned long long>(t.reasonCounts[2]),
+        static_cast<unsigned long long>(t.reasonCounts[3]),
+        static_cast<unsigned long long>(t.reasonCounts[4]),
+        static_cast<unsigned long long>(t.reasonCounts[5]),
+        static_cast<unsigned long long>(t.reasonCounts[6]),
+        bPub, bSup, bGli,
+        t.avgKhz(0u), t.avgKhz(1u), t.avgKhz(2u));
+    if (off < 0) off = 0;
+    if (static_cast<size_t>(off) >= sizeof(buf)) off = static_cast<int>(sizeof(buf) - 1u);
+    for (uint32_t d = 0; d < x1e_cpugov::kNumClusters && static_cast<size_t>(off) < sizeof(buf); ++d) {
+        size_t rem = sizeof(buf) - static_cast<size_t>(off);
+        int n = snprintf(buf + off, rem, " c%u_ms=", d);
+        if (n <= 0 || static_cast<size_t>(n) >= rem) break;
+        off += n;
+        for (uint32_t l = 0; l < x1e_cpugov::kNumLevels && static_cast<size_t>(off) < sizeof(buf); ++l) {
+            rem = sizeof(buf) - static_cast<size_t>(off);
+            n = snprintf(buf + off, rem, "%s%llu",
+                         l ? "," : "", static_cast<unsigned long long>(t.oppTimeNs[d][l] / 1000000ULL));
+            if (n <= 0 || static_cast<size_t>(n) >= rem) { off = static_cast<int>(sizeof(buf)); break; }
+            off += n;
+        }
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerStatsSysctl, "A",
+                  "X1E CPU governor residency, boost reasons, power profile, and battery dedup stats");
+
+static int x1ePowerTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const auto *tp = x1eCpuTelemetry();
+    if (!tp) return ENOMEM;
+    const auto &t = *tp;
+    char buf[1536] = {};
+    size_t off = 0u;
+    const uint32_t count = t.traceCount < 16u ? t.traceCount : 16u;
+    const uint32_t first = t.traceHead - count;
+    for (uint32_t i = 0; i < count && off < sizeof(buf); ++i) {
+        const auto &ev = t.trace[(first + i) % x1e_cpugov::kTraceRingSize];
+        int n = snprintf(buf + off, sizeof(buf) - off, "%s#%u t=%ums c%u:%u->%u(%s,u=%u%%,m=%s)",
+                         off ? "; " : "", first + i + 1u, ev.uptimeMs, ev.cluster,
+                         ev.fromLvl, ev.toLvl, x1e_cpugov::reasonName(ev.reason), ev.maxU,
+                         x1e_power::modeName(static_cast<x1e_power::EffectiveMode>(ev.mode)));
+        if (n <= 0) break;
+        off += (static_cast<size_t>(n) < sizeof(buf) - off) ? static_cast<size_t>(n) : (sizeof(buf) - off - 1u);
+    }
+    if (!off)
+        snprintf(buf, sizeof(buf), "(no transitions)");
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerTraceSysctl, "A",
+                  "X1E recent CPU governor OPP transition flight recorder (last 16 events)");
 
 // ============================================================================
 // X1E80100 CPUCP SCMI Vendor Protocol 0x80 MEMLAT (DDR/LLCC/DDR_QOS scaling)
@@ -2759,6 +2876,7 @@ static x1e_batt::BattSnapshot gX1EBattSnap = {
     .appliedResume = 95u,
 };
 static x1e_batt_policy::TimeState gX1EBattTime;
+static x1e_batt_policy::ExternalDebounce gX1EBattExtDebounce;
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
 static int32_t gX1ETypecPanEnable = 0;
 static bool gX1EUcsiDeferred = false;
@@ -2811,6 +2929,7 @@ static void x1eBattInvalidateSamplesLocked()
     gX1EBattSnap.amperageMa = 0;
     gX1EBattSnap.times = {};
     gX1EBattTime = {};
+    gX1EBattExtDebounce.reset();
     // Withdraw live readings from existing services before the validity checks
     // block publication. A closed PMIC channel may never send another packet.
     if (gX1ESmartBattery) x1eBattPublishServicesLocked();
@@ -2984,12 +3103,28 @@ static void x1eBattPublishServicesLocked()
     }
     if (!gX1ESmartBattery) return;
 
-    gX1ESmartBattery->publishSnapshot(gX1EBattSnap);
+    const bool published = gX1ESmartBattery->publishSnapshot(gX1EBattSnap);
+    if (published)
+        gX1EBattSnap.publishCount++;
+    else
+        gX1EBattSnap.suppressCount++;
+
+    if (X1EPowerShared *ps = x1ePowerSharedInit()) {
+        const uint32_t prevBatt = __atomic_exchange_n(&ps->onBattery, s.external ? 0u : 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&ps->battPublishCount, gX1EBattSnap.publishCount, __ATOMIC_RELAXED);
+        __atomic_store_n(&ps->battSuppressCount, gX1EBattSnap.suppressCount, __ATOMIC_RELAXED);
+        __atomic_store_n(&ps->battAcGlitchAbsorbed, gX1EBattSnap.acGlitchAbsorbed, __ATOMIC_RELAXED);
+        if ((prevBatt != 0u) != (!s.external))
+            x1eWakeCpuGovAsync();
+    }
+
+    bool createdSub = false;
     if (__atomic_load_n(&gX1EBattPackEnabled, __ATOMIC_ACQUIRE) != 0 && !gX1ESmartBatteryPack) {
         gX1ESmartBatteryPack = OSTypeAlloc(AppleSmartBatteryPack);
         if (gX1ESmartBatteryPack) {
             if (gX1ESmartBatteryPack->init() && gX1ESmartBatteryPack->attach(gX1ESmartBattery)) {
                 gX1ESmartBatteryPack->registerService();
+                createdSub = true;
                 IOLog("X1EBattery: published AppleSmartBatteryPack ID=0\n");
             } else {
                 gX1ESmartBatteryPack->release();
@@ -2997,13 +3132,15 @@ static void x1eBattPublishServicesLocked()
             }
         }
     }
-    if (gX1ESmartBatteryPack) {
+    if (gX1ESmartBatteryPack && (published || createdSub)) {
         gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap);
+        bool createdBank = false;
         if (!gX1ESmartBatteryBank) {
             gX1ESmartBatteryBank = OSTypeAlloc(AppleSmartBatteryBank);
             if (gX1ESmartBatteryBank) {
                 if (gX1ESmartBatteryBank->init() && gX1ESmartBatteryBank->attach(gX1ESmartBatteryPack)) {
                     gX1ESmartBatteryBank->registerService();
+                    createdBank = true;
                     IOLog("X1EBattery: published AppleSmartBatteryBank[0]\n");
                 } else {
                     gX1ESmartBatteryBank->release();
@@ -3011,7 +3148,7 @@ static void x1eBattPublishServicesLocked()
                 }
             }
         }
-        if (gX1ESmartBatteryBank)
+        if (gX1ESmartBatteryBank && (published || createdBank))
             gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
     }
 }
@@ -3217,7 +3354,12 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
 
         bool disch = (st.battery_state & 1u) != 0;
         bool chg   = (st.battery_state & 2u) != 0;
-        bool ext   = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
+        bool rawExt = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
+        uint64_t nowNs = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        bool needDebounceRecheck = false;
+        bool ext = gX1EBattExtDebounce.observe(rawExt, nowNs, &needDebounceRecheck);
+        gX1EBattSnap.acGlitchAbsorbed = gX1EBattExtDebounce.absorbedGlitches;
         uint32_t denom = gX1EBattSnap.fullCap > 0u ? gX1EBattSnap.fullCap : gX1EBattSnap.designCap;
         int pct = 50;
         if (denom > 0u) {
@@ -3229,13 +3371,16 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         gX1EBattSnap.percent = pct;
         gX1EBattSnap.external = ext;
         gX1EBattSnap.charging = chg;
-        gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
         uint64_t deadline = 0;
         x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
         x1eBattObserveRateLocked(changedSource, deadline);
+        gX1EBattSnap.full = ext && !chg && (!disch || gX1EBattSnap.amperageMa == 0) && (pct >= 98);
         gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
         gX1EBattNeedStatus = false;
-        x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
+        if (needDebounceRecheck)
+            clock_interval_to_deadline(800u, kMillisecondScale, &gX1EBattNextStatus);
+        else
+            x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
         publish = true;
     } else if ((hdr.opcode == x1e_batt::kOpDischargeTime || hdr.opcode == x1e_batt::kOpChargeTime) &&
                plen == sizeof(uint32_t)) {
@@ -3267,7 +3412,7 @@ static void x1eBattPublishIoreg()
     snprintf(buf, sizeof(buf),
         "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
         "tte/ttf=%u/%u raw=%u/%u ema=%d/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
-        "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u)",
+        "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u) pub=%u/%u acGlitch=%u",
         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
         gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount,
@@ -3279,7 +3424,8 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.desiredStop, gX1EBattSnap.desiredResume, gX1EBattSnap.limitAckCount,
         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,
         gX1EBattSnap.chgSource, gX1EBattSnap.batState, gX1EBattSnap.powerState,
-        gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount);
+        gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount,
+        gX1EBattSnap.publishCount, gX1EBattSnap.suppressCount, gX1EBattSnap.acGlitchAbsorbed);
     gX1EDisplay->setProperty("X1EBattery", buf);
 
     char gbuf[384];
@@ -3361,6 +3507,7 @@ static void x1eBattPollStepLocked()
     const bool woke = __atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0;
     if (woke) {
         gX1EBattTime = {};
+        gX1EBattExtDebounce.reset();
         gX1EBattNeedInfo = true;
         gX1EBattNeedStatus = true;
         gX1EBattNeedTime = true;
@@ -4854,6 +5001,16 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c2_khz);
+    sysctl_register_oid(&sysctl__debug_x1e_power_profile);
+    sysctl_register_oid(&sysctl__debug_x1e_power_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_power_trace);
+    {
+        uint32_t pprof = 0u;
+        PE_parse_boot_argn("x1e-power-profile", &pprof, sizeof(pprof));
+        if (pprof > 3u) pprof = 0u;
+        if (X1EPowerShared *ps = x1ePowerSharedInit())
+            __atomic_store_n(&ps->profileOverride, pprof, __ATOMIC_RELEASE);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_memlat);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);

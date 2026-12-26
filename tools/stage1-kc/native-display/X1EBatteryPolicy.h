@@ -11,7 +11,175 @@ static constexpr uint32_t kUnknownMinutes = 65535u;
 static constexpr uint32_t kMaxMinutes = 65534u;
 static constexpr uint32_t kMaxSeconds = kMaxMinutes * 60u;
 static constexpr uint32_t kMinValidVoltageMv = 3000u;
+static constexpr uint32_t kNominalVoltageMv = 7720u;
+static constexpr uint32_t kMinDesignVoltageMv = 5000u;
+static constexpr uint32_t kMaxDesignVoltageMv = 25000u;
 static constexpr uint32_t kEmaWindow = 8u;
+static constexpr uint64_t kAcDisconnectDebounceNs = 1500000000ULL; // 1.5 s
+
+// Qualcomm sc8280xp/x1e80100 BAT_STATUS.temperature is signed centi-Celsius
+// (e.g. 2950 = 29.50 C; verified against mainline Linux qcom_battmgr.c
+// DIV_ROUND_CLOSEST(temp, 10) -> 295 deci-C on Yoga Slim 7x).
+static inline bool tempCentiCValid(uint32_t rawTemp)
+{
+    const int32_t t = static_cast<int32_t>(rawTemp);
+    return t > -4000 && t < 12000;
+}
+
+static inline int32_t tempCentiC(uint32_t rawTemp)
+{
+    return static_cast<int32_t>(rawTemp);
+}
+
+static inline uint32_t effectiveNominalMv(uint32_t designMv)
+{
+    if (designMv >= kMinDesignVoltageMv && designMv <= kMaxDesignVoltageMv)
+        return designMv;
+    return kNominalVoltageMv;
+}
+
+static inline uint32_t capacityToMah(uint32_t value, uint32_t powerUnit, uint32_t designMv = kNominalVoltageMv)
+{
+    if (powerUnit != 0u)
+        return value;
+    const uint32_t mv = effectiveNominalMv(designMv);
+    return static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / mv);
+}
+
+// Debounces brief AC disconnect glitches (< 1.5 s USB-C PD renegotiations) while
+// allowing instant AC reconnects (0 ms delay), matching macOS AppleSmartBattery behavior.
+struct ExternalDebounce {
+    bool     initialized = false;
+    bool     effectiveExternal = false;
+    bool     disconnectPending = false;
+    uint64_t disconnectSinceNs = 0ULL;
+    uint32_t absorbedGlitches = 0u;
+
+    void reset() {
+        initialized = false;
+        effectiveExternal = false;
+        disconnectPending = false;
+        disconnectSinceNs = 0ULL;
+    }
+
+    bool observe(bool rawExternal, uint64_t nowNs, bool *outNeedsRecheck = nullptr) {
+        if (outNeedsRecheck)
+            *outNeedsRecheck = false;
+        if (!initialized) {
+            initialized = true;
+            effectiveExternal = rawExternal;
+            disconnectPending = false;
+            disconnectSinceNs = 0ULL;
+            return effectiveExternal;
+        }
+        if (rawExternal) {
+            if (disconnectPending) {
+                ++absorbedGlitches;
+                disconnectPending = false;
+                disconnectSinceNs = 0ULL;
+            }
+            effectiveExternal = true;
+            return true;
+        }
+        // rawExternal == false
+        if (!effectiveExternal) {
+            disconnectPending = false;
+            disconnectSinceNs = 0ULL;
+            return false;
+        }
+        if (!disconnectPending) {
+            disconnectPending = true;
+            disconnectSinceNs = nowNs;
+            if (outNeedsRecheck)
+                *outNeedsRecheck = true;
+            return true;
+        }
+        if (nowNs >= disconnectSinceNs && (nowNs - disconnectSinceNs) >= kAcDisconnectDebounceNs) {
+            effectiveExternal = false;
+            disconnectPending = false;
+            disconnectSinceNs = 0ULL;
+            return false;
+        }
+        if (outNeedsRecheck)
+            *outNeedsRecheck = true;
+        return true;
+    }
+};
+
+// Comparable digest of user-visible IOPMPowerSource state used to suppress redundant
+// updateStatus() broadcasts when a 5-second BAT_STATUS poll shows no meaningful change.
+struct PublishDigest {
+    bool     external = false;
+    bool     charging = false;
+    bool     full = false;
+    bool     limitEnabled = false;
+    bool     limitHeld = false;
+    bool     limitPending = false;
+    int32_t  percent = 0;
+    int32_t  amperageMa = 0;
+    uint32_t voltageMv = 0;
+    uint32_t curCap = 0;
+    uint32_t fullCap = 0;
+    uint32_t designCap = 0;
+    uint32_t cycleCount = 0;
+    uint32_t tempDeciK = 0;
+    uint32_t tteMin = kUnknownMinutes;
+    uint32_t ttfMin = kUnknownMinutes;
+    uint32_t chgSource = 0;
+    uint32_t appliedStop = 100u;
+    uint32_t powerUnit = 0;
+};
+
+static inline uint32_t absDiffU32(uint32_t a, uint32_t b)
+{
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+static inline uint32_t absDiffI32(int32_t a, int32_t b)
+{
+    const int64_t d = static_cast<int64_t>(a) - static_cast<int64_t>(b);
+    return static_cast<uint32_t>(d < 0 ? -d : d);
+}
+
+static inline bool shouldPublishUpdate(bool hasPrev, const PublishDigest &prev, const PublishDigest &cur)
+{
+    if (!hasPrev)
+        return true;
+    if (prev.external != cur.external ||
+        prev.charging != cur.charging ||
+        prev.full != cur.full ||
+        prev.limitEnabled != cur.limitEnabled ||
+        prev.limitHeld != cur.limitHeld ||
+        prev.limitPending != cur.limitPending ||
+        prev.percent != cur.percent ||
+        prev.fullCap != cur.fullCap ||
+        prev.designCap != cur.designCap ||
+        prev.cycleCount != cur.cycleCount ||
+        prev.tteMin != cur.tteMin ||
+        prev.ttfMin != cur.ttfMin ||
+        prev.chgSource != cur.chgSource ||
+        prev.appliedStop != cur.appliedStop ||
+        prev.powerUnit != cur.powerUnit)
+        return true;
+
+    // Sign or zero-crossing transition on current must publish immediately.
+    const bool prevZero = (prev.amperageMa == 0);
+    const bool curZero  = (cur.amperageMa == 0);
+    if (prevZero != curZero || (!curZero && (prev.amperageMa < 0) != (cur.amperageMa < 0)))
+        return true;
+    if (absDiffI32(prev.amperageMa, cur.amperageMa) >= 25u)
+        return true;
+    if (absDiffU32(prev.voltageMv, cur.voltageMv) >= 25u)
+        return true;
+    if (absDiffU32(prev.tempDeciK, cur.tempDeciK) >= 5u) // >= 0.5 C
+        return true;
+    if ((cur.curCap == 0u) != (prev.curCap == 0u) ||
+        (cur.fullCap > 0u && ((cur.curCap >= cur.fullCap) != (prev.curCap >= prev.fullCap))) ||
+        absDiffU32(prev.curCap, cur.curCap) >= 50u)
+        return true;
+
+    return false;
+}
 
 struct RateSample {
     bool valid = false;

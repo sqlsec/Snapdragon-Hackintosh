@@ -164,12 +164,35 @@ static void testDcvsSwapFloorAllowsDownscaleFromHighOpp()
     assert(st.curOpp == params.minOpp);
 }
 
+static void testPowerProfileKnobs()
+{
+    // Mode 0 (AC / Performance): exact passthrough of mainline tuning.
+    auto ac = x1e_dcvs::resolvePowerProfileKnobs(0u, 11u, 6, 10, 1, 0, 500, false, false);
+    assert(ac.swapFloorOpp == 6u && ac.animFloorOpp == 10u && ac.inputFloorOpp == 11u);
+    assert(ac.ddrFloor == 1 && ac.slumberMode == 0 && ac.slumberMs == 500u && !ac.allowMinOpp1);
+
+    // Mode 1 (Battery / Efficiency): lower floors, DDR floor 0, auto Slumber 200 ms.
+    auto batt = x1e_dcvs::resolvePowerProfileKnobs(1u, 11u, 6, 10, 1, 0, 500, false, false);
+    assert(batt.swapFloorOpp == 2u && batt.animFloorOpp == 4u && batt.inputFloorOpp == 6u);
+    assert(batt.ddrFloor == 0 && batt.slumberMode == 1 && batt.slumberMs == 200u && batt.allowMinOpp1);
+
+    // Explicit sysctl overrides are respected on battery.
+    auto battOv = x1e_dcvs::resolvePowerProfileKnobs(1u, 11u, 6, 10, 1, 0, 350, true, true);
+    assert(battOv.slumberMode == 0 && battOv.slumberMs == 350u);
+
+    // Mode 2 (Low-Power): tightest floors & 150 ms Slumber.
+    auto lp = x1e_dcvs::resolvePowerProfileKnobs(2u, 11u, 6, 10, 1, 0, 500, false, false);
+    assert(lp.swapFloorOpp == 1u && lp.animFloorOpp == 2u && lp.inputFloorOpp == 4u);
+    assert(lp.ddrFloor == 0 && lp.slumberMode == 1 && lp.slumberMs == 150u && lp.allowMinOpp1);
+}
+
 int main()
 {
     testSpeedBinDecode();
     testTlbBatchQueue();
     testDcvsPolicyBounds();
     testDcvsSwapFloorAllowsDownscaleFromHighOpp();
+    testPowerProfileKnobs();
     std::printf("test_gpu_route2: ALL_PASSED\n");
     return 0;
 }
