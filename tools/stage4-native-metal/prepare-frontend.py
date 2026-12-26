@@ -4,6 +4,40 @@ import argparse
 from pathlib import Path
 
 
+def patch_lossless_b38_pitch(text):
+    # '&b38' (Apple lossless-compressed 2-plane 10-bit 'b3a8') uses the same 16-line tiled
+    # bytes-per-row accounting as '&BGA' on plane 0 (4 Bpp BGR10A2/XR10) and plane 1 (1 Bpp A8/R8).
+    anchor = """    if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
+        (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (pw > 0 && linear >= pw * 4u && linear < ((pw + 15u) & ~(size_t)15u) * 4u + 64u && planeRel0 < (uint64_t)allocSize &&
+            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }"""
+    addition = """
+    // X1E: '&b38' (Apple lossless-compressed 2-plane 10-bit 'b3a8') uses 16-line tiled bpr accounting.
+    if (surfFourCC == 0x26623338u /* '&b38' */ && planeCount >= 1 && bpr >= 16u && (bpr % 16u) == 0u) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const size_t bpp = (plane == 0) ? 4u : 1u;
+        const BOOL fmtOk = (plane == 0)
+            ? (rawMtlFmt == 550u || rawMtlFmt == 551u || rawMtlFmt == 554u || rawMtlFmt == 555u ||
+               rawMtlFmt == (uint64_t)MTLPixelFormatBGR10A2Unorm)
+            : (rawMtlFmt == (uint64_t)MTLPixelFormatA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatR8Unorm);
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (fmtOk && pw > 0 && linear >= pw * bpp && linear < ((pw + 15u) & ~(size_t)15u) * bpp + 64u &&
+            planeRel0 < (uint64_t)allocSize && (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }"""
+    return replace_once(text, anchor, anchor + addition)
+
+
 def dynamic_threadgroup_source(text):
     # Keep one TLS definition in the bundle. Scope restores nested compiles.
     prefix = """#include "X1EThreadgroup.hpp"
@@ -457,6 +491,7 @@ def prepare(source, output):
     text = source.read_text()
     if "IOSurfaceIncrementUseCount(" in text:
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
+    text = patch_lossless_b38_pitch(text)
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
     text = wait_for_cg_surface_writes(text)
