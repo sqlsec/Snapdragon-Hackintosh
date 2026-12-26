@@ -35,6 +35,7 @@ extern void x1e_adsp_fw_close(void *handle);
 }
 
 #include "X1ESensorSnapshot.h"
+#include "X1EFastRpcPollPolicy.h"
 
 namespace x1e_frpc {
 
@@ -834,6 +835,7 @@ static void opsLogCall(void *, uint32_t handle, uint32_t method, uint32_t sc, co
 static void glinkStateCb(void *, QcomGlinkChannel *, int up)
 {
     gFrpc.chOpen = (up != 0);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)));
     IOLog("[x1e-fastrpc] GLINK fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
 }
 
@@ -844,6 +846,7 @@ static void glinkRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_
     if (x1e_frpc_parse_rsp(data, len, &rsp) == 0) {
         gFrpc.lastRsp = rsp;
         __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)));
     }
 }
 
@@ -874,6 +877,7 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
 
     const uint32_t t0 = nowMs();
     uint32_t fastSpins = 0u;
+    uint32_t idleIters = 0u;
     while (gFrpc.running && gFrpc.chOpen) {
         if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE)) {
             if (gFrpc.lastRsp.ctx == ctx) {
@@ -892,11 +896,25 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
             if (gFrpc.pumpGlinkLocked) gFrpc.pumpGlinkLocked(gFrpc.pumpCtx);
             IOLockUnlock(gFrpc.glinkLock);
         }
-        if (fastSpins < 20u) {
+        if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        if (fastSpins < X1E_FRPC_FAST_SPIN_ITERS) {
             fastSpins++;
             IODelay(100);
         } else {
-            IOSleep(1);
+            const uint32_t delayMs = x1e_frpc_wait_delay_ms(timeoutMs, idleIters);
+            if (idleIters < 1000u) idleIters++;
+            wait_result_t wr = assert_wait_timeout(
+                reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)),
+                THREAD_UNINT, delayMs, NSEC_PER_MSEC);
+            if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE) || !gFrpc.running || !gFrpc.chOpen) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                continue;
+            }
+            if (wr == THREAD_WAITING) {
+                (void)thread_block(THREAD_CONTINUE_NULL);
+            }
         }
     }
     return -4;
@@ -914,6 +932,7 @@ static void closeSessionFiles()
 
 static void listenerThreadEntry(void *, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "x1e-fastrpc");
     IOLog("[x1e-fastrpc] listener thread started\n");
     int rc = setupSmmuAndDma();
     if (rc != 0) {
@@ -1142,6 +1161,7 @@ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
 static inline void stopListener()
 {
     gFrpc.running = false;
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)));
 }
 
 static inline size_t formatStatus(char *buf, size_t cap)

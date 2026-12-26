@@ -31,6 +31,7 @@
 extern "C" {
 #include "X1EGpr.h"
 #include "X1EAudioReach.h"
+#include "X1EAudioIdlePolicy.h"
 #include "X1EAudioAbi.h"
 #include "QcomRpmh.h"
 }
@@ -545,7 +546,9 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
             IOLockUnlock(gEng.lock);
             return false;
         }
-        const uint32_t step = ((deadline - now) > 3ULL) ? 3u : (uint32_t)(deadline - now);
+        const bool activeStream = gEng.spkRunning || gEng.micRunning;
+        const bool isSyncCmd = (halSnapshot == UINT32_MAX);
+        const uint32_t step = x1e_audio_pop_sleep_step_ms(deadline - now, activeStream, isSyncCmd);
         uint64_t absDl = 0;
         clock_interval_to_deadline(step, kMillisecondScale, &absDl);
         IOLockSleepDeadline(gEng.lock, &gEng.rxHead, absDl, THREAD_ABORTSAFE);
@@ -1540,6 +1543,7 @@ static bool runStepGraphsAndServe()
 
 static void workerThread(void *, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "x1e-audio");
     IOLog("X1EAudio: thread started (x1e-audio=%d, zero-MMIO until full ADSP PAS ready)\n", gEng.bootMode);
     gEng.stage = 1;
 

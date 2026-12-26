@@ -16,6 +16,7 @@
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiAwdlIoucRing.h"
+#include "X1EAwdlIdlePsPolicy.h"
 
 /* Self-contained Apple80211 channel/PHY bit definitions used by AWDL (compatible with WifiLink.h). */
 #ifndef SHENG_WIFI_LINK_H
@@ -490,6 +491,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t sleeping;
   uint8_t sync_enabled;
   uint8_t sync_requested;
+  uint8_t idle_ps_mode; /* 0=off (default), 1=demand-only (ignore passive services), 2=force-quiet */
   uint8_t btle_state;
   uint8_t custom_chanseq;
   uint8_t custom_master_chan;
@@ -1237,21 +1239,30 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
-  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
-    return 0;
-  }
-  /* Explicit AWDL transfer/service demand always activates awdl0. */
-  if (st->sync_requested ||
-      st->explicit_awdl_active > 0u ||
-      st->active_service_count > 0u ||
-      st->userspace_service_count > 0u) {
-    return 1;
-  }
-  /* Infrastructure AirPlay / Media Playing suppresses opportunistic AWDL & BLE hints. */
-  if (st->infra_airplay_active > 0u) {
-    return 0;
-  }
-  return (st->peer_traffic_active > 0u || st->active_advertiser_count > 0u) ? 1 : 0;
+  x1e_awdl_demand_in_t in;
+  in.power_on = st->power_on;
+  in.sleeping = st->sleeping;
+  in.suspended = (st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) ? 1u : 0u;
+  in.sync_requested = st->sync_requested;
+  in.idle_ps_mode = st->idle_ps_mode;
+  in.explicit_awdl_active = st->explicit_awdl_active;
+  in.active_service_count = st->active_service_count;
+  in.userspace_service_count = st->userspace_service_count;
+  in.infra_airplay_active = st->infra_airplay_active;
+  in.peer_traffic_active = st->peer_traffic_active;
+  in.active_advertiser_count = st->active_advertiser_count;
+  return x1e_awdl_policy_want_active(&in);
+}
+
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
+                                            const struct sheng_awdl_ops *ops);
+
+static inline void sheng_awdl_set_idle_ps(struct sheng_awdl_ioctl_state *st,
+                                          const struct sheng_awdl_ops *ops,
+                                          uint8_t mode) {
+  if (!st) return;
+  st->idle_ps_mode = x1e_awdl_sanitize_idle_ps(mode);
+  if (ops) sheng_awdl_sync_hardware(st, ops);
 }
 
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,

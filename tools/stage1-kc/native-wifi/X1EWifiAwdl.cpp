@@ -83,6 +83,7 @@ uint32_t gAwdlTargetMtu = 1500u;
 uint32_t gAwdlTxp0 = 0u;
 uint32_t gAwdlTxp1 = 0u;
 uint32_t gAwdlDpMode = 1u;
+uint32_t gAwdlIdlePs = 0u;
 uint32_t gLastDataPackets = 0;
 uint64_t gLastDataMoveMs = 0;
 
@@ -641,7 +642,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 
     pos = snprintf(
         buf, sizeof(buf),
-        "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u freq=%u cc=%s master_ch=%u sec_ch=%u\n"
+        "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u idle_ps=%u freq=%u cc=%s master_ch=%u sec_ch=%u\n"
         "mac: self=%02x:%02x:%02x:%02x:%02x:%02x master=%02x:%02x:%02x:%02x:%02x:%02x\n"
         "ctrl: traffic=%u(explicit=%u infra=%u) services=%u advertisers=%u\n"
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
@@ -650,7 +651,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "hwdp: mode=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
-        __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, masterCh, secCh,
+        __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlIdlePs, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, masterCh, secCh,
         selfMac[0], selfMac[1], selfMac[2], selfMac[3], selfMac[4], selfMac[5],
         drv.master_mac[0], drv.master_mac[1], drv.master_mac[2], drv.master_mac[3], drv.master_mac[4], drv.master_mac[5],
         peerTr, explTr, infraTr, svcCnt, advCnt,
@@ -756,6 +757,29 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dp_mode, CTLTYPE_INT | CTLFLAG
                   nullptr, 0, awdlDpModeSysctl, "I",
                   "X1E AWDL HW DP mode (0=offchan, 1=TCL-nwifi, 2=TCL-raw, 3=REO-only, 4=STA-coex-REO)");
 
+int awdlIdlePsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gAwdlIdlePs, __ATOMIC_RELAXED));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0 || val > 2)
+        return EINVAL;
+    const uint32_t uval = static_cast<uint32_t>(val);
+    __atomic_store_n(&gAwdlIdlePs, uval, __ATOMIC_RELEASE);
+    if (gAwdlStarted && gAwdlLock && gAwdlState) {
+        IOLockLock(gAwdlLock);
+        sheng_awdl_set_idle_ps(gAwdlState, &kAwdlOps, static_cast<uint8_t>(uval));
+        IOLockUnlock(gAwdlLock);
+    }
+    awdlLog("wifi-awdl: idle_ps=%u\n", uval);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_idle_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlIdlePsSysctl, "I",
+                  "X1E AWDL idle power-save (0=off/mainline, 1=demand-only, 2=force-quiet)");
+
 } // namespace
 
 extern "C" void x1e_wifi_awdl_register_sysctl(void)
@@ -765,6 +789,7 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp0);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp1);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dp_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_idle_ps);
 }
 
 extern "C" void x1e_wifi_awdl_sleep_quiesce(void)
@@ -896,6 +921,14 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
         __atomic_store_n(&gAwdlTxp1, txp1, __ATOMIC_RELAXED);
     nw_awdl_set_offchan_tx_params(__atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED),
                                   __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED));
+    uint32_t idlePs = 0u;
+    if (PE_parse_boot_argn("x1e-awdl-ps", &idlePs, sizeof(idlePs))) {
+        if (idlePs > 2u)
+            idlePs = 2u;
+    }
+    __atomic_store_n(&gAwdlIdlePs, idlePs, __ATOMIC_RELAXED);
+    gAwdlState->idle_ps_mode = static_cast<uint8_t>(idlePs);
+
     gAwdlStarted = true;
     if (IOService::getPMRootDomain())
         (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
