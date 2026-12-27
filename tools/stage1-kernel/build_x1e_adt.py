@@ -410,7 +410,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ],
     )
     devices = [intc_node, gpu_node, kbd_node, tpd_node, ts_node, bt_node]
-    if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+    if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C62", "26C60-control"):
         devices.append(adt_node(
             "ane",
             properties=[
@@ -442,6 +442,8 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("partition-style", cstr("macOS")),
     ]
     if ident.get("proled_k114"):
+        if not display_gamut and os.environ.get("X1E_KC_PROFILE") == "26C62":
+            display_gamut = "sRGB"
         gamut_val = display_gamut if display_gamut else ident["gamut"]
         product_props.extend([
             ("product-id", ident["product_id"]),

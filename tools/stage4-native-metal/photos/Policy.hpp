@@ -42,7 +42,7 @@ class Capability {
 // Permit a single known system build. No per-machine identity, global
 // preferences, filesystem markers or process environment overrides.
 static inline Mode select(const char *process, const char *path, const char *bundle, const char *build) {
-    if (!process || !path || !build || strcmp(build, "26C60"))
+    if (!process || !path || !build || (strcmp(build, "26C60") && strcmp(build, "26C62")))
         return Mode::Original;
     if (!strcmp(process, "Photos") && bundle && !strcmp(bundle, "com.apple.Photos") &&
         !strcmp(path, "/System/Applications/Photos.app/Contents/MacOS/Photos"))

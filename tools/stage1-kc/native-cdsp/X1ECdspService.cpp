@@ -1148,7 +1148,8 @@ static bool supportsSurfaceLayout(const char *banner)
 {
     constexpr char prefix[] = "Darwin Kernel Version 27.3.0:";
     return strncmp(banner, prefix, sizeof(prefix) - 1u) == 0 &&
-           strnstr(banner, ":xnu-12377.121.6-X1E-compat-26C60/", 256u) != nullptr;
+           (strnstr(banner, ":xnu-12377.121.6-X1E-compat-26C60/", 256u) != nullptr ||
+            strnstr(banner, ":xnu-12377.121.6-X1E-compat-26C62/", 256u) != nullptr);
 }
 
 /* 参照 macOS 27.3 IOSurfaceRoot 偏移查表 retain 指定 ID 的 IOSurface */

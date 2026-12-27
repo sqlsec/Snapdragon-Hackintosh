@@ -25,6 +25,7 @@ int main() {
         using photos_policy::Mode;
         const char *path = "/System/Applications/Photos.app/Contents/MacOS/Photos";
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C60") == Mode::Photos);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62") == Mode::Photos);
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "other") == Mode::Original);
         assert(photos_policy::select("Photos", path, "other", "26C60") == Mode::Original);
         assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C60") == Mode::Original);

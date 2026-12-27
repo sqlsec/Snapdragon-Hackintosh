@@ -78,7 +78,8 @@ def verify_kernel(kc, control):
                     for name in ("_version_major", "_version_minor", "_version_revision"))
     if release != "27.3.0" or version != (27, 3, 0) or not banner.startswith("Darwin Kernel Version 27.3.0:"):
         fail(f"Darwin release mismatch: {release}, {version}, {banner}")
-    if "xnu-12377.121.6-X1E-compat-26C60/" not in banner:
+    if ("xnu-12377.121.6-X1E-compat-26C60/" not in banner
+            and "xnu-12377.121.6-X1E-compat-26C62/" not in banner):
         fail("Missing X1E source version in kernel banner")
     print(f"[OK] osrelease={release}, version={version}, {banner}")
     print(f"[OK] kern.uuid={member_uuid(kc, 'com.apple.kernel')}")

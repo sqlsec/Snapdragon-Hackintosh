@@ -4,7 +4,7 @@
 # 2. 开启 XNU_NATIVE_TRUST_CACHE=1 并注入 XNU_KC_SEGADDRS 链接 kernel-x1e-kc.macho（若段槽移动自动二次重链）；
 # 3. 编译净室 X1ESoftwareAES 原生 kext 对象并生成本地 JSON 描述文件；
 # 4. 合成 build/efi/kc-x1e.macho（MH_FILESET）与 build/efi/kc-x1e.macho.adt。
-# 27.3 候选用 X1E_KC_PROFILE=26C60，对照用 26C60-control，产物在 build/xnu-x1e/<配置>/efi。
+# 27.3 用 X1E_KC_PROFILE=26C60 或 26C62（两者等价），对照用 26C60-control，产物在 build/xnu-x1e/<配置>/efi。
 # 启用三口 USB4 / 雷电 4 驱动：先用 tools/usb4/extract-uc-fw.sh 提取固件，再加 X1E_USB4=1。
 set -euo pipefail
 
@@ -30,7 +30,7 @@ if grep -q '^xnu ' /proc/modules 2>/dev/null; then
 fi
 
 [ -f "$KC27_BIN" ] || { echo "ERROR: missing Apple macOS 27 kernelcache at $KC27_BIN" >&2; exit 1; }
-if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 ]]; then
+if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 || "${X1E_KC_PROFILE:-legacy}" == 26C62 ]]; then
   echo "96d4d0ca6f528aebf92d6ed4cd6c0abce454d044f85d0c89cb117187ff771c3c  $KC27_BIN" | sha256sum -c -
 fi
 mkdir -p "$WORK" "$OUT_EFI"
@@ -49,7 +49,7 @@ if [ "${X1E_USB4:-0}" = "1" ]; then
 fi
 USB4_ADDON=()
 if [ "${X1E_USB4_U1:-0}" = "1" ]; then
-  [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 ]] || { echo 'USB4 U1 requires X1E_KC_PROFILE=26C60' >&2; exit 1; }
+  [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 || "${X1E_KC_PROFILE:-legacy}" == 26C62 ]] || { echo 'USB4 U1 requires X1E_KC_PROFILE=26C60 or 26C62' >&2; exit 1; }
 fi
 if [ "${X1E_USB4_FW_CHECK:-0}" = "1" ]; then
   [[ "${X1E_USB4_U1:-0}" == 1 && "${WIFI_ADDON:-1}" == 1 ]] || {
@@ -78,8 +78,13 @@ export USB4_DIR USB4_OUT
 mkdir -p "$USB4_OUT"
 
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+  # 26C62 与 26C60 等价：新 profile 首次构建时复用 26C60 的配套 trustcache。
+  if [[ ! -s "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache" && "${X1E_KC_PROFILE:-legacy}" == 26C62 ]]; then
+    SRC_TC="$X1E_SOURCE/26C60/efi/kc-x1e${KCONF_SUFFIX}.macho.trustcache"
+    [[ -s "$SRC_TC" ]] && cp -p "$SRC_TC" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache"
+  fi
   [[ -s "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache" ]] || {
-    echo "Run tools/build-trustcache.py --ipsw <26C60 IPSW> --out $OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache first" >&2
+    echo "Run tools/build-trustcache.py --ipsw <26C60/26C62 IPSW> --out $OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache first" >&2
     exit 1
   }
 fi
@@ -370,7 +375,7 @@ port2_observer = os.environ.get("X1E_USB4_PORT2") == "1"
 if port2_observer:
     handoff_flags = ["-DX1E_USB4_HANDOFF=1", "-DX1E_USB4_PORT2=1"]
 disp_flags = handoff_flags.copy()
-if os.environ.get("X1E_KC_PROFILE") == "26C60":
+if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C62"):
     disp_flags.append("-DX1E_IOMFB_26C60=1")
 compile_obj(disp_src, disp_obj, extra_flags=disp_flags)
 disp_objs = [str(disp_obj)]
@@ -906,7 +911,7 @@ compile_obj(bt_dir / "X1EBluetooth.cpp", bt_cpp_obj, extra_flags=[f"-I{bt_dir}"]
     }
 }, indent=2) + "\n")
 
-if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C62", "26C60-control"):
     # Stage 6 N1+: X1ECdspNpu (clean-room Hexagon CDSP 45 TOPS NPU PAS + GLINK FastRPC + APPS SMMU driver)
     cdsp_dir = Path(os.environ["CDSP_DIR"]).resolve()
     cdsp_out = Path(os.environ["CDSP_OUT"]).resolve()
@@ -1150,7 +1155,8 @@ if [ "${WIFI_ADDON:-1}" = "1" ]; then
   ADT_ADDON=(--addon)
 fi
 # X1E_ADT_GAMUT=sRGB is a workaround for systems where WindowServer asks for a 10-bit two-plane (b3a8)
-# framebuffer and aborts in a loop. Unset or empty keeps the gamut of the identity profile (Rec2020 on 27.3).
+# framebuffer and aborts in a loop. The 26C62 profile defaults to sRGB; other profiles keep the identity
+# profile default (Rec2020 on 27.3) unless X1E_ADT_GAMUT is set explicitly.
 ADT_GAMUT=()
 [ -z "${X1E_ADT_GAMUT:-}" ] || ADT_GAMUT=(--display-gamut "$X1E_ADT_GAMUT")
 python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_SOC[@]}" "${ADT_GAMUT[@]}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
