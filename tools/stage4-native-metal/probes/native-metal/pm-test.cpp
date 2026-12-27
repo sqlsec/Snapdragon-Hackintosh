@@ -15,7 +15,48 @@
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
+static void test_tiled_depth_mip_descriptors() {
+    // Use an full-pyramid stride distinct from the level-zero size.
+    for (uint16_t fmt : {NM_FMT_DEPTH16_UNORM, NM_FMT_DEPTH32_FLOAT,
+                         NM_FMT_STENCIL8, NM_FMT_DEPTH32_FLOAT_STENCIL8}) {
+        NmA740Tiled63Layout layout{};
+        assert(nm_a740_compute_tiled63_layout(300, 300, fmt, 1, 1, &layout) == NM_EMIT_OK);
+        for (uint32_t layers : {1u, 3u}) {
+            NmA740TextureDescParams p{};
+            p.gpu_va = 0x1000000;
+            p.width = p.height = 300;
+            p.pixel_format = fmt;
+            p.layout = NM_LAYOUT_TILED_6_3;
+            p.tex_type = layers == 1 ? NM_A740_TEX_2D : NM_A740_TEX_2D_ARRAY;
+            p.depth_or_layers = layers;
+            p.sample_count = 1;
+            p.mip_levels = 9;
+            p.stride_bytes = layout.pixel_pitch;
+            p.array_pitch_bytes = layout.layer_size * 2;
+            uint32_t words[16]{};
+            assert(nm_a740_pack_texture_descriptor(&p, words) == NM_EMIT_OK);
+            assert((words[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS(15)) == A6XX_TEX_MEMOBJ_0_MIPLVLS(8));
+            assert(words[3] == (A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(p.array_pitch_bytes) |
+                                A6XX_TEX_MEMOBJ_3_TILE_ALL));
+            assert(words[5] == A6XX_TEX_MEMOBJ_5_DEPTH(layers));
+            p.sample_count = 4;
+            assert(nm_a740_pack_texture_descriptor(&p, words) != NM_EMIT_OK);
+            p.sample_count = 1;
+            p.pixel_format = NM_FMT_RGBA8_UNORM;
+            assert(nm_a740_pack_texture_descriptor(&p, words) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            p.pixel_format = fmt;
+            p.array_pitch_bytes += 64;
+            assert(nm_a740_pack_texture_descriptor(&p, words) != NM_EMIT_OK);
+            p.array_pitch_bytes = 0;
+            assert(nm_a740_pack_texture_descriptor(&p, words) != NM_EMIT_OK);
+            p.mip_levels = 1;
+            assert(nm_a740_pack_texture_descriptor(&p, words) == NM_EMIT_OK);
+        }
+    }
+}
+
 int main(){
+    test_tiled_depth_mip_descriptors();
     // NM-2 & NM-3 regression tests: valid Mesa Turnip null texture descriptor + SP_GFX_BINDLESS_BASE[0..7]
     // restoration across continuation segment splits.
     {

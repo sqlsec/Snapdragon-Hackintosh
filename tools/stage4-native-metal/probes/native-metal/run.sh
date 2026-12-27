@@ -8,7 +8,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 # Compile on the builder, run separately on the target with its installed driver.
-xcrun clang++ -std=c++17 -fobjc-arc -fsyntax-only "$probe/depth_stencil_mips.mm"
+xcrun clang++ -std=c++17 -fobjc-arc -fsyntax-only "$probe/depth_stencil_mips.mm" "$probe/depth_mips_shader_read.mm"
 cp "$probe"/{air-test.cpp,pm-test.cpp,fence.cpp,pso.mm} .
 cp "$WORK/X1ESurfaceFence.hpp" "$WORK/X1EThreadgroup.hpp" "$WORK/X1EMipWrite.hpp" .
 xcrun clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$probe/../threadgroup_layout.cpp" -o layout

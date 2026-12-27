@@ -228,6 +228,48 @@
  } // namespace nm::pm4
 +
 +#undef NM_PM4_ALWAYS_INLINE
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -863,6 +863,11 @@
+     NmA740Ubwc4Layout ubwc{};
+     NmA740Tiled63Layout tiled{};
+     const bool is_tiled63 = (params->layout == NM_LAYOUT_TILED_6_3);
++    const bool is_depth_stencil_fmt =
++        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
++         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
++         params->pixel_format == NM_FMT_STENCIL8 ||
++         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+     uint32_t pitchalign_rel = 0u;
+     uint64_t pixel_va = params->gpu_va;
+     if (is_ubwc) {
+@@ -891,7 +896,14 @@
+     } else if (is_tiled63) {
+         if (params->tex_type == NM_A740_TEX_1D ||
+             params->tex_type == NM_A740_TEX_3D ||
+-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
++            params->tex_type == NM_A740_TEX_BUFFER) {
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        }
++        // TILE_ALL lets TPL1 derive each depth/stencil level from the base
++        // pitch. The backing layout supplies a 4 KiB-aligned stride for the
++        // whole pyramid, not just level zero. Colour has no such layout here.
++        if (mips > 1u && (!is_depth_stencil_fmt || samples != 1u ||
++                          !params->array_pitch_bytes || (params->array_pitch_bytes & 0xfffu))) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+@@ -1022,11 +1034,6 @@
+     }
+     // Mesa fd6_layout.c:163-165 & fd6_view.cc:278-279 (#240.5):
+     // Set TILE_ALL on all tiled/UBWC depth/stencil surfaces (D16, D32F, S8, D32FS8).
+-    const bool is_depth_stencil_fmt =
+-        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+-         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+-         params->pixel_format == NM_FMT_STENCIL8 ||
+-         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+     if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
+         (is_bc && is_tiled63 && params->width < 16u)) {
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -1937,6 +1937,21 @@
