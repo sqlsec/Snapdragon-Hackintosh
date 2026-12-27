@@ -31,6 +31,8 @@ com.apple.iokit.IOUSBHostFamily
 com.apple.driver.usb.AppleUSBXHCI
 com.apple.driver.usb.AppleUSBHub
 com.apple.driver.usb.AppleUSBHostCompositeDevice
+# USB Audio Class：闭包带入 IOAudioFamily / IOPCIFamily / AppleAudioClockLibs，支持 UAC1/UAC2 声卡与 USB 麦克风
+com.apple.driver.AppleUSBAudio
 com.apple.driver.usb.AppleUSBHostDeviceSupport
 com.apple.driver.usb.IOUSBHostHIDDevice
 com.apple.driver.usb.networking
