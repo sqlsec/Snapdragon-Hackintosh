@@ -37,11 +37,17 @@ static int readValue(const char *name)
     return value;
 }
 
+static int writeValueStatus(const char *name, int value)
+{
+    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return 0;
+    const int error = errno;
+    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(error));
+    return error;
+}
+
 static bool writeValue(const char *name, int value)
 {
-    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return true;
-    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(errno));
-    return false;
+    return writeValueStatus(name, value) == 0;
 }
 
 static bool control(int command)
@@ -107,9 +113,15 @@ static bool guardedChange(int orientation, int policy, int changes, bool recover
 {
     if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
     if (!writeValue(heartbeatKey, 20)) return false;
-    bool armed = writeValue(hardwareKey, 1);
+    const int hardwareStatus = writeValueStatus(hardwareKey, 1);
+    const bool armed = hardwareStatus == 0;
+    /* The deep-sleep post-wake escort keeps the same SBSA GWDT armed for up to
+     * 180 s. EBUSY then means the hardware timer is already protecting this
+     * window; the display transition must still run, but we must not disarm a
+     * timer we do not own. */
+    const bool borrowed = hardwareStatus == EBUSY;
     bool passed = false;
-    if (armed && readValue(hardwareKey) == 1) {
+    if ((armed && readValue(hardwareKey) == 1) || borrowed) {
         if (recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");
@@ -166,14 +178,13 @@ int main(void)
             continue;
         }
         if (lostTicks) {
-            if (request == connected) {
+            lostTicks = 0;
+            if (request == connected && changes == connectedChanges) {
                 candidate = request;
-                candidateChanges = connectedChanges = changes;
+                candidateChanges = changes;
                 pollCount = recoveries = 0;
-                lostTicks = 0;
                 continue;
             }
-            lostTicks = 0;
         }
         if (request != candidate || changes != candidateChanges) {
             candidate = request;

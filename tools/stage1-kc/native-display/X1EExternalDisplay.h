@@ -97,6 +97,7 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     if (!display->fPanel) return kIOReturnBadArgument;
     if (!link) {
         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
+        x1e_sleep_set_external_display_active(0u);
         __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
         display->setExternalVsync(false);
         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
@@ -132,6 +133,7 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setProperty("IODisplayEDID", link->edid, link->edidLen);
     display->setProperty("X1EExternalOnline", true);
     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
+    x1e_sleep_set_external_display_active(1u);
     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
     display->setExternalVsync(true);
     display->scheduleNextVBL();
@@ -193,11 +195,18 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         IOLockUnlock(link->lock);
         return kIOReturnBusy;
     }
-    const bool ownTimer = !__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE);
-    if (ownTimer && x1eSetHardwareWatchdogLocked(1)) {
-        IOLockUnlock(gX1EWdogLock);
-        IOLockUnlock(link->lock);
-        return kIOReturnNotReady;
+    bool ownTimer = !__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE);
+    if (ownTimer) {
+        const int watchdogError = x1eSetHardwareWatchdogLocked(1);
+        if (watchdogError == EBUSY) {
+            /* The deep-sleep post-wake escort can own GWDT for up to 180 s. It is
+             * already guarding this transition, so proceed without claiming it. */
+            ownTimer = false;
+        } else if (watchdogError) {
+            IOLockUnlock(gX1EWdogLock);
+            IOLockUnlock(link->lock);
+            return kIOReturnNotReady;
+        }
     }
     const auto &hardware = link->hardware();
     const uint32_t previous = fRefreshHz;

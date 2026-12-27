@@ -1,0 +1,152 @@
+Subject: [PATCH] x1e: keep external-display pipeline and memory alive across s2idle
+
+When a DP/HDMI/Thunderbolt display is actively driven, macOS sleeps the
+system while the peripheral DPU pipeline and dock path must stay valid.
+Do not select native PSCI_SYSTEM_SUSPEND or withdraw RPMh DDR/MMNoC/ARC votes
+while the display driver reports an online external display. Kext-side
+board/GDSC and GPU system-sleep gating are skipped by the same exported flag.
+Also scale the GWDT stage timeout with the actual CNTFRQ and expose guard/
+watchdog counters through machdep.x1e_sleep for field diagnosis.
+
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -369,7 +369,24 @@
+ static uint32_t      x1e_wdt_saved_wor = 0u;
+ static uint64_t      x1e_wdt_until = 0ULL;
+ static thread_call_t x1e_wdt_call = NULL;
++static volatile uint32_t x1e_ext_display_active = 0u;
++static volatile uint32_t x1e_wdt_arm_count = 0u;
++static volatile uint32_t x1e_wdt_ping_count = 0u;
++static volatile uint32_t x1e_wdt_tick_count = 0u;
++static volatile uint32_t x1e_ext_rpmh_skips = 0u;
+ 
++bool
++x1e_sleep_external_display_active(void)
++{
++	return __atomic_load_n(&x1e_ext_display_active, __ATOMIC_ACQUIRE) != 0u;
++}
++
++void
++x1e_sleep_set_external_display_active(uint32_t active)
++{
++	__atomic_store_n(&x1e_ext_display_active, active ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
+ static const char *const x1e_wake_names[] = {
+ 	"none",
+ 	"aborted",
+@@ -1057,6 +1074,7 @@
+ 	if (x1e_gwdt_refresh != NULL) {
+ 		x1e_gwdt_refresh[0] = 1u;
+ 		__builtin_arm_dsb(DSB_SY);
++		__atomic_add_fetch(&x1e_wdt_ping_count, 1u, __ATOMIC_RELAXED);
+ 	}
+ }
+ 
+@@ -1090,17 +1108,23 @@
+ 		x1e_wdt_saved_wor = cur_wor;
+ 	}
+ 	uint32_t iidr = x1e_gwdt_ctrl[0xfccu / 4u];
++	uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (frq == 0ULL) {
++		frq = 19200000ULL;
++	}
++	const uint64_t wor = frq * 45ULL; /* 45s stage; SBSA single-stage hard reset is 2*WOR */
+ 	x1e_gwdt_ctrl[0] = 0u;
+ 	__builtin_arm_dsb(DSB_SY);
+-	x1e_gwdt_ctrl[2] = 19200000u * 45u; /* 45s WS0 / 90s WS1 hard reset */
++	x1e_gwdt_ctrl[2] = (uint32_t)wor;
+ 	if (((iidr >> 16) & 0xfu) == 1u) {
+-		x1e_gwdt_ctrl[3] = 0u;
++		x1e_gwdt_ctrl[3] = (uint32_t)(wor >> 32);
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	x1e_gwdt_ctrl[0] = 1u;
+ 	__builtin_arm_dsb(DSB_SY);
+ 	x1e_gwdt_ping();
+ 	x1e_wdt_owned = true;
++	__atomic_add_fetch(&x1e_wdt_arm_count, 1u, __ATOMIC_RELAXED);
+ }
+ 
+ static void
+@@ -1109,6 +1133,7 @@
+ 	if (!x1e_wdt_owned) {
+ 		return;
+ 	}
++	__atomic_add_fetch(&x1e_wdt_tick_count, 1u, __ATOMIC_RELAXED);
+ 	x1e_gwdt_ping();
+ 	if (mach_absolute_time() < x1e_wdt_until) {
+ 		uint64_t dl = 0;
+@@ -1863,7 +1888,11 @@
+ 	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_entry_snap);
+ 	x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, cnt0, &x1e_smem_entry_snap);
+ 
+-	const uint32_t rpmh_mask = os_atomic_load(&x1e_sleep_rpmh_mask, acquire);
++	const bool ext_display = x1e_sleep_external_display_active();
++	const uint32_t rpmh_mask = ext_display ? 0u : os_atomic_load(&x1e_sleep_rpmh_mask, acquire);
++	if (ext_display) {
++		__atomic_add_fetch(&x1e_ext_rpmh_skips, 1u, __ATOMIC_RELAXED);
++	}
+ 	struct x1e_rsc_io rpmh_io = { .ctx = (void *)(uintptr_t)x1e_rsc_drv2, .rd = NULL, .wr = NULL, .pause = NULL };
+ 	x1e_rpmh_wakers_last = 0u;
+ 	if (x1e_rsc_drv2 != NULL) {
+@@ -2134,9 +2163,13 @@
+ 	printf("[x1e-sleep] suspend %u enter (lid=%d kbd=%d tpad=%d max_s=%u poll=%u ms)\n",
+ 	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
+ 	x1e_gwdt_arm_for_sleep();
++	const bool ext_display = x1e_sleep_external_display_active();
++	if (ext_display) {
++		printf("[x1e-sleep] suspend %u external display active: keep display/USB/GPU/DDR alive\n", n);
++	}
+ 
+ 	/* pd_mode=4 (DEEP_OFF): 优先走原生零跳板 PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND 路径，失败自动无缝回退 s2idle */
+-	if (os_atomic_load(&x1e_sleep_pd_mode, acquire) == X1E_PD_MODE_DEEP_OFF) {
++	if (!ext_display && os_atomic_load(&x1e_sleep_pd_mode, acquire) == X1E_PD_MODE_DEEP_OFF) {
+ 		int deep_reason = x1e_s2idle_enter_native_deep(n, boot, lid_base, quiesce, active);
+ 		if (deep_reason != X1E_WAKE_NONE) {
+ 			thread_bind(prev);
+@@ -2254,7 +2287,10 @@
+ 	/* M4/M5: 睡前拍 AOP 与 SMEM 子系统睡眠快照，并按灰度掩码编程 APPS RSC DRV2 SLEEP/WAKE TCS */
+ 	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_entry_snap);
+ 	x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, cnt0, &x1e_smem_entry_snap);
+-	const uint32_t rpmh_mask = os_atomic_load(&x1e_sleep_rpmh_mask, acquire);
++	const uint32_t rpmh_mask = ext_display ? 0u : os_atomic_load(&x1e_sleep_rpmh_mask, acquire);
++	if (ext_display) {
++		__atomic_add_fetch(&x1e_ext_rpmh_skips, 1u, __ATOMIC_RELAXED);
++	}
+ 	struct x1e_rsc_io rpmh_io = {
+ 		.ctx = (void *)(uintptr_t)x1e_rsc_drv2,
+ 		.rd = NULL,
+@@ -2353,7 +2389,7 @@
+ 	/* 安全守卫：进入 PSCI_SYSTEM_SUSPEND 前必须具备常电 QTMR 定时闹钟（防 45s GWDT 复位与睡死）
+ 	 * 或同时具备硬件 Lid PDC 唤醒；若未合盖仅当 max_s > 0 且 QTMR 就绪时允许定时深睡测试。
+ 	 */
+-	if (pd_mode_cur == X1E_PD_MODE_DEEP_OFF && x1e_pd_ready &&
++	if (!ext_display && pd_mode_cur == X1E_PD_MODE_DEEP_OFF && x1e_pd_ready &&
+ 	    can_wake_qtmr && (can_wake_lid || deep_max_s > 0u)) {
+ 		/* 命令 11 个次核全部真 PSCI_CPU_OFF 下线 */
+ 		os_atomic_store(&x1e_park_cpu_off_req, 1u, release);
+@@ -2622,7 +2658,7 @@
+ 		return 0u;
+ 	}
+ 	int n = snprintf(buf, len,
+-	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d psci=%d/%#x feat=%#x st=%#x ok=%llu cl=%llu/%llu ss3=%llu/%llu pd=%u/%llu/%llu/%llu/%llu(%d) err=%llu(%d) cancel=%llu(%s:%s) phase=%u rpmh=%#x/%s(%u/%u) pdc=%u/%#x(%u:%u)",
++	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d psci=%d/%#x feat=%#x st=%#x ok=%llu cl=%llu/%llu ss3=%llu/%llu pd=%u/%llu/%llu/%llu/%llu(%d) err=%llu(%d) cancel=%llu(%s:%s) phase=%u rpmh=%#x/%s(%u/%u) pdc=%u/%#x(%u:%u) ext=%u wdt=%u/%u/%u/%u rpmh_skip=%u",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -2654,7 +2690,13 @@
+ 	    x1e_rpmh_last_flush.sleep_cmds, x1e_rpmh_last_flush.wake_cmds,
+ 	    os_atomic_load(&x1e_sleep_pdc_mode, relaxed),
+ 	    x1e_pdc_diag_inst.version,
+-	    x1e_pdc_diag_inst.lid_irq_wakes, x1e_pdc_diag_inst.spmi_irq_wakes);
++	    x1e_pdc_diag_inst.lid_irq_wakes, x1e_pdc_diag_inst.spmi_irq_wakes,
++	    x1e_sleep_external_display_active() ? 1u : 0u,
++	    x1e_wdt_owned ? 1u : 0u,
++	    __atomic_load_n(&x1e_wdt_arm_count, __ATOMIC_RELAXED),
++	    __atomic_load_n(&x1e_wdt_ping_count, __ATOMIC_RELAXED),
++	    __atomic_load_n(&x1e_wdt_tick_count, __ATOMIC_RELAXED),
++	    __atomic_load_n(&x1e_ext_rpmh_skips, __ATOMIC_RELAXED));
+ 	if (n < 0) {
+ 		return 0u;
+ 	}

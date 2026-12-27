@@ -70,6 +70,8 @@
 extern "C" int x1e_boot_wdog_get(void);
 extern "C" void x1e_boot_wdog_disarm(void);
 extern "C" bool x1e_sleep_enabled(void);
+extern "C" bool x1e_sleep_external_display_active(void);
+extern "C" void x1e_sleep_set_external_display_active(uint32_t active);
 extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
 extern "C" int ml_get_cpu_number(uint32_t phys_id);
@@ -5420,8 +5422,16 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dispcc_sleep_mode,
                   nullptr, 0, x1eDispccSleepModeSysctl, "I",
                   "X1E R4.0: DISPCC sleep gate (0=off, 1=MDSS_GDSC HW_CTRL, 2=+gate MDP/AHB CBCR)");
 
+static bool gX1EBoardGdscSleepSkipped = false;
+
 static void x1eBoardGdscEnterSleep()
 {
+    if (x1e_sleep_external_display_active()) {
+        gX1EBoardGdscSleepSkipped = true;
+        IOLog("[x1e-gdsc] PreSleep skipped: external display active\n");
+        return;
+    }
+    gX1EBoardGdscSleepSkipped = false;
     const uint32_t mode = __atomic_load_n(&gX1EBoardGdscMode, __ATOMIC_ACQUIRE);
     IODeviceMemory *mem = IODeviceMemory::withRange(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize);
     if (!mem) return;
@@ -5442,6 +5452,11 @@ static void x1eBoardGdscEnterSleep()
 
 static void x1eBoardGdscExitSleep()
 {
+    if (gX1EBoardGdscSleepSkipped) {
+        gX1EBoardGdscSleepSkipped = false;
+        IOLog("[x1e-gdsc] PostWake skipped: external display was active\n");
+        return;
+    }
     x1eDispccExitSleep();
     if (gX1EBoardGdscLast.collapsedMask == 0u)
         return;

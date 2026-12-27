@@ -3241,8 +3241,8 @@
  #define X1E_SPMI_CORE_PHYS    0x0C400000ULL
  #define X1E_SPMI_CNFG_PHYS    0x0C42D000ULL
 @@ -80,13 +97,219 @@
- #define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
- #define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
+ #define X1E_GWDT_CTRL_PHYS    0x1C840000ULL /* WCS/WOR/W_IIDR, matching the X1EGopDisplay watchdog */
+ #define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL /* write 1 to reload */
  
 +#define X1E_GICD_PHYS         0x17000000ULL
 +#define X1E_GICD_SIZE         0x10000u
@@ -5024,7 +5024,7 @@
  		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -707,21 +2222,244 @@
+@@ -707,22 +2222,244 @@
  		quiesce();
  	}
  
@@ -5266,9 +5266,8 @@
  	__builtin_arm_isb(ISB_SY);
  	x1e_slept_abs = mach_absolute_time() - abs0;
  	rtclock_base_abstime = abs0 - ml_get_hwclock();
--	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-+	/* 必须以 ml_get_max_cpu_number() 为上界，否则 12 核机型迭代到 cpu=12 会触发 cpu_common.c:87 断言崩溃。 */
-+	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+ 	int wake_max_cpu = ml_get_max_cpu_number();
+ 	for (int cpu = 0; cpu <= wake_max_cpu && cpu < MAX_CPUS; cpu++) {
  		cpu_data_t *c = cpu_datap(cpu);
  		if (c != NULL) {
  			c->cpu_base_timebase = rtclock_base_abstime;
