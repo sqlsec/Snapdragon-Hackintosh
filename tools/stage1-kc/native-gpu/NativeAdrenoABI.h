@@ -83,8 +83,10 @@ struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */
 };
 /* Pins [address, address + bytes) of the CALLING task and makes it a BO (reply: NativeAdrenoAbiBoAllocReply). The pages stay wired
- * until BoFree; they keep the caller's own CPU mapping and cache mode, so the caller cleans its caches before GPU use and invalidates
- * them after GPU writes (the GPU maps them non-cacheable). An imported BO has no CPU-map token. */
+ * while the BO is mapped or referenced by a GPU submission; an idle client's imported BOs may be unpinned by the kernel and are
+ * re-pinned on the next BoMap or submission, keeping the handle and iova valid. They keep the caller's own CPU mapping and cache
+ * mode, so the caller cleans its caches before GPU use and invalidates them after GPU writes (the GPU maps them non-cacheable).
+ * An imported BO has no CPU-map token. */
 struct NativeAdrenoAbiBoImport {
     uint64_t address;             /* 4KiB aligned */
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */

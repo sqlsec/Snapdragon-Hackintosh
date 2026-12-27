@@ -2766,6 +2766,19 @@ static inline uint32_t readDoneForFence(uint32_t target, uint32_t *outRing)
     return gCp.memptrs[0].cpu[1];
 }
 
+// Non-blocking completion test for the periodic idle-import sweeper.
+// Zero is XNU's "never retired" sentinel for the CP fence counters; treating
+// done==0 as complete would make a wrapped target look finished.
+bool x1eGpuFenceComplete(uint64_t fence)
+{
+    if (!gCp.ready || fence == 0ULL || fence > 0xFFFFFFFFULL)
+        return false;
+    const uint32_t target = static_cast<uint32_t>(fence);
+    uint32_t ring = 0u;
+    const uint32_t done = readDoneForFence(target, &ring);
+    return static_cast<int32_t>(done - target) >= 0;
+}
+
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
 {
     return waitFenceImpl(fence,timeoutNs,2u,0);
@@ -3244,10 +3257,16 @@ bool x1eGpuIsSlumbering()
     return __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
 }
 
+bool x1eGpuIsSystemSleepBlocked()
+{
+    return __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE);
+}
+
 bool x1eGpuTryEnterSlumber(bool forceWaitIdle)
 {
     if (!gCp.ready || !gCp.lock)
         return false;
+    x1eAdrenoServiceSweepBeforeSlumber();
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
     bool ok = enterSlumberLocked(forceWaitIdle);
@@ -3265,12 +3284,21 @@ bool x1eGpuWakeFromSlumber()
     return ok;
 }
 
+extern "C" bool x1e_sleep_external_display_active(void);
+
 void x1eGpuPrepareForSystemSleep()
 {
     if (!gCp.ready || !gCp.lock) {
         x1eGmuPreSystemSleep();
         return;
     }
+    if (x1e_sleep_external_display_active()) {
+        __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+        x1eGmuPreSystemSleep();
+        IOLog("[x1e-gpu] PrepareForSystemSleep skipped: external display active\n");
+        return;
+    }
+    x1eAdrenoServiceSweepBeforeSlumber();
     /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
     __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
     x1eGmuPreSystemSleep();

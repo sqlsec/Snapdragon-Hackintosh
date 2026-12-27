@@ -13,5 +13,7 @@ void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool co
 void x1eAdrenoServicePublish();
 void x1eAdrenoServiceRefreshTelemetry();
 void x1eAdrenoServicePeriodicTelemetry();
+void x1eAdrenoServiceIdleTick();
+void x1eAdrenoServiceSweepBeforeSlumber();
 
 #endif // X1E_ADRENO_SERVICE_H

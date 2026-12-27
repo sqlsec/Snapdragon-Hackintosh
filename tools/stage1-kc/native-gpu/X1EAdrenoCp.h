@@ -75,6 +75,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          const x1e_raw::Batch *batch = nullptr,
                          X1ER1Pace *pace = nullptr);
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs);
+bool     x1eGpuFenceComplete(uint64_t fence);
 uint64_t x1eGpuLastSubmittedFence();
 uint64_t x1eGpuReadTimestamp();
 uint64_t x1eGpuFaultCount();
@@ -175,6 +176,7 @@ struct X1EGpuSlumberStats {
 };
 void     x1eGpuGetSlumberStats(X1EGpuSlumberStats *out);
 bool     x1eGpuIsSlumbering();
+bool     x1eGpuIsSystemSleepBlocked();
 bool     x1eGpuTryEnterSlumber(bool forceWaitIdle);
 bool     x1eGpuWakeFromSlumber();
 void     x1eGpuPrepareForSystemSleep();
