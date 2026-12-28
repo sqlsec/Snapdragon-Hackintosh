@@ -4,6 +4,8 @@
 
 This document describes the native deep sleep architecture, default settings, hardware safety boundaries, and raw `mWh` hardware measurements on Lenovo Yoga Slim 7x Gen 9 (Qualcomm `X1E-78-100` / Hamoa) running macOS 27.3 (Build `26C60`).
 
+> **Updated 2026-12-28 (26C62).** The 26C62 profile now uses this sleep stack (Phase A `x1e-sleep=1`). Energy rows below were measured on earlier 26C60 builds unless noted; the 2026-12-28 external-display sleep run uses 26C62.
+
 ## Architecture Overview
 
 1. **Full Driver Power-Tree & Peripheral Power-Down**:
@@ -15,7 +17,17 @@ This document describes the native deep sleep architecture, default settings, ha
 4. **Cross-Sleep 19.2 MHz -> 24 MHz Clock Compensation**: `x1e_cntvct_delta_to_ns()` converts raw `CNTVCT` ticks overflow-free into the 24 MHz XNU timebase, eliminating the 20% offline wake-clock skew.
 5. **Raw `mWh` Battery Telemetry**: `X1EBattery.h` exports raw ADSP `mWh` energy (`debug.x1e_batt_raw`, `71,440 mWh` design/full scale), replacing earlier 12-minute `mAh` short-window estimates that suffered from fuel-gauge quantization drift.
 
+### External-display sleep guard, GWDT and GPU idle reclaim (2026-12-27/28)
+
+- **External-display sleep guard (XNU patch 0047).** While `X1EExternalDisplay` reports an online DP/HDMI display, XNU skips native `PSCI_CPU_SUSPEND` and RPMh DDR/MMNoC/ARC vote withdrawal; the board skips GDSC/DISPCC power-down and the GPU skips idle sweep, slumber and clock gating. `x1e-dp0d` treats `EBUSY` during the wake escort as borrowed ownership. `machdep.x1e_sleep` reports `ext=`, `rpmh_skip=` and `wdt=` counters.
+- **GWDT ownership fix.** The GCC watchdog uses control `0x1C840000` and refresh `0x1C850000`, saves/restores WCS/WOR, scales WOR from `CNTFRQ`, and keeps an escort thread pinging for 180 s after wake.
+- **GPU imported-BO idle unpin.** Imported BOs are unpinned after fence completion and idle imports are swept after 2000 ms (`x1e-gpu-idle-unpin-ms=0` disables). Counters: `X1EGpuIdleUnpins`, `X1EGpuIdleUnpinMiB`, `X1EGpuSlumberEntries`. All sweep/slumber/clock-gating paths are suppressed while a system sleep is active.
+- **Measured external-display sleep (2026-12-28, 26C62).** 6 h 08 m Idle Sleep with a 4K60 external display online, keyboard wake, no reboot; `machdep.x1e_sleep` captured `ext/rpmh_skip/wdt`. The `debug.x1e_sleep_max=30` timer auto-wake test did not wake at 30 s and showed two boottime changes without a panic; do not use it for acceptance.
+
 ## Measured Results (Raw `mWh` Energy Scale)
+
+> **History note.** The clamshell energy rows below are from earlier 26C60 evaluation builds; the external-display sleep guard results above were measured on the 26C62 baseline.
+
 
 > Machine: Lenovo Yoga Slim 7x Gen 9 (`X1E-78-100`, 32 GB RAM, Samsung 3K OLED `ATNA45DC02-0`, macOS 27.3 `26C60`, BIOS `Flip to Boot = Disabled`). All figures are computed from raw `mWh` deltas over `>= 30 min` unplugged clamshell runs.
 
@@ -31,9 +43,11 @@ This document describes the native deep sleep architecture, default settings, ha
 
 > **Scope note on `CXSD / AOSD / DDR LPM`**: All R4.0/R4.1 additions (`rpmh_mask=0x546` adding `mxc.lvl`, `gpu_rscc_sleep=2`, `dispcc_sleep_mode=2`, `timer_park=2`, `psci_ss3=1`) are verified both individually and together across a 68-minute (136-slice) unplugged clamshell run. Under the current Gunyah EL2 -> macOS EL1 architecture (matching stock Ubuntu 6.17), AOP `cxsd/aosd/ddr` counters remain `0` because `MDSS_GDSC` retains DPU 9.2 register context alongside PCIe/EL1 barriers, making `~1.25–1.30 W` the hardware floor for this architecture; dropping further requires bypassing Gunyah to EL2 and cold-rebuilding the DPU, which is outside this PR's stability boundary.
 
+> **Current boot-args budget (2026-12-28).** `config/unixnu.toml` currently tops out at `1013/1023 B`; a deployed TOML can differ (the live baseline uses `1019/1023 B`). Check any edited TOML with `python3 tools/check-bootargs-len.py`.
+
 ## Defaults, Boot Arguments & Rollback
 
-> `config/unixnu.toml` boot-args are close to UniXNU's `1023-byte` limit (`1009/1023 B`), so all verified sleep optimizations default to **enabled in code** without consuming extra boot-arg bytes.
+> `config/unixnu.toml` boot-args are close to UniXNU's `1023-byte` limit (current template max `1013/1023 B`), so all verified sleep optimizations default to **enabled in code** without consuming extra boot-arg bytes.
 
 * **Enable**: Keep `x1e-sleep=1 x1e-gpu-slumber=1` on the chosen `unixnu.toml` entry to activate the full stack out of the box:
   * Kernel defaults: `pd_mode=4`, `rpmh_mask=0x546`, `pdc_mode=3`, `timer_park=2`, `psci_ss3=1`, `cpuidle=1`.
@@ -47,6 +61,17 @@ This document describes the native deep sleep architecture, default settings, ha
   sysctl -w debug.x1e_gpu_rscc_sleep=0
   ```
 * **Boot-arg emergency rollback**: Add `x1e-sleep-pd=0 x1e-sleep-rpmh-mask=0 x1e-sleep-pdc=0 x1e-edp-pwr-sleep=0` (or `x1e-sleep=0`). Per-feature boot-arg overrides are also supported: `x1e-sleep-psci-ss3=0`, `x1e-sleep-timer-park=1`, `x1e-dispcc-sleep-mode=0`, `x1e-gpu-rscc-sleep=0`, `x1e-adsp-smp2p-sleep=0`.
+
+## Verification and telemetry
+
+```bash
+pmset -g log | grep -E 'Sleep|Wake'
+sysctl machdep.x1e_sleep
+sysctl debug.x1e_sleep_enable debug.x1e_sleep_max
+ioreg -l -w 0 | grep -E 'X1EGpuIdleUnpins|X1EGpuIdleUnpinMiB|X1EGpuSlumberEntries'
+```
+
+Expect `ext=1` and rising `rpmh_skip` while an external display is online, `wdt=` counters from the GWDT escort, and the GPU idle counters increasing under normal compositing. To disable only the idle BO sweep for diagnostics, add `x1e-gpu-idle-unpin-ms=0` to a separate boot entry.
 
 ## Hardware Safety Red Lines (Do Not Enable)
 

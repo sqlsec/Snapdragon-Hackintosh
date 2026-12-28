@@ -259,6 +259,16 @@ For the control, set `profile` to `26C62-control` and repeat both commands with 
 
 **Experimental GPU dependency tracking** is off by default. Page-table recycling and the larger buffer limit work without it. For cross-ring diagnostics only, add `x1e-gpu-raw=1` to a separate test entry. Heavy concurrent work can cause the dependency wait to time out and reject a submission. Check `X1EGpuRawWaitTimeout` in IORegistry. Remove the option and reboot to restore the normal path. Explicit fences remain active in both modes.
 
+### 26C62 baseline features: USB audio, GPU idle reclaim and external-display sleep
+
+The current 26C62 `X1E_USB4=1` kernel collection (`X1E_KC_PROFILE=26C62 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh`) includes:
+
+- **USB Audio (UAC1/UAC2).** `AppleUSBAudio` and `IOAudioFamily` are kept in `tools/stage1-kc/kc-keep-x1e.txt`; the 110-entry fileset also carries `IOPCIFamily` and `AppleAudioClockLibs`, so USB sound cards and microphones enumerate as native CoreAudio devices. Physical USB capture has not yet been verified on 83ED.
+- **GPU imported-BO idle reclaim.** Imported BOs are unpinned after fence completion; idle imports are swept after 2000 ms (`x1e-gpu-idle-unpin-ms=0` disables). Sweep, slumber and clock gating are skipped while a system sleep is active. Diagnose with IORegistry properties `X1EGpuIdleUnpins`, `X1EGpuIdleUnpinMiB` and `X1EGpuSlumberEntries`.
+- **Deep-sleep guard (XNU patch 0047) and GWDT fix.** With an external DP/HDMI display online, XNU skips native `PSCI_CPU_SUSPEND` and RPMh DDR/MMNoC/ARC vote withdrawal; the board skips GDSC/DISPCC power-down and the GPU skips sleep sweep/slumber/clock gating. `x1e-dp0d` treats `EBUSY` during the wake escort as borrowed ownership. Read `sysctl machdep.x1e_sleep` (`ext=`, `rpmh_skip=`, `wdt=`). Measured 2026-12-28: 6 h 08 m Idle Sleep with a 4K60 external display, keyboard wake, no reboot. `debug.x1e_sleep_max=30` still shows an anomaly and must not be used for acceptance. The R1c/R1d DVFS diagnostics/protection source is merged and host-tested (57 tests) but is not deployed in the current baseline.
+
+See [Deep sleep](sleep.md) for architecture, verification commands and rollback.
+
 ### 6.2 Optional on-demand Dynamic Island (26C62 only)
 
 **Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).
@@ -614,7 +624,7 @@ python3 tools/x1e-update.py repair-preboot --root <mounted-preboot> --apply
 
 `repair-preboot` creates the `com.apple.security.cryptexd` state directory (`0705`, `root:wheel`) that cryptexd otherwise tries to create on a read-only Preboot mount. Verify the target mount first; on the live system, run dry-run and confirm whether it is read-only before remounting. The same-version updater has not yet been exercised against this Yoga's live ESP; host tests and the offline-root fixture are verified, live deployment is marked `PENDING_USER` in the test package.
 
-### Diagnostics and 26C62 status snapshot (2026-12-21)
+### Diagnostics and status snapshots (updated 2026-12-28)
 
 Read-only diagnostic scripts (all print redacted evidence; no ESP/ADT/NVRAM writes):
 
@@ -627,6 +637,10 @@ bash tools/perf-suite/video-decode-diag.sh                   # #41 VPU/VT-DS/fal
 bash tools/perf-suite/touch-cursor-diag.sh                   # #39 touch/cursor evidence
 python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # signature counts and log redaction
 ```
+
+**Current baseline (2026-12-28, measured).** `main` contains the sleep, external-display, USB Audio, GPU idle reclaim and OPP-layout work plus the R1c DVFS source merge: **57 host tests pass**, pins audit OK, template max boot-args `1013/1023 B`. The macOS ESP was verified read-only from Ubuntu Live against the 2026-12-28 07:40 deployment: `kc-x1e.macho` `2060c71f…`, ADT `6aa185c6…`, gpuaddon `e16b285c…`, trustcache `e005bbf6…`, `unixnu.toml` `64911d47…`, `UniXNU.efi` `33ea3f5b…`, capsule `7741cdcb…`; `BootOrder=0001,0002,0000`, `BootNext` absent. Deployed features include 4K60 external DP/HDMI with 2-lane HBR3/EDID, external-display sleep guard + GWDT escort (6 h 08 m Idle Sleep measured), PLD battery telemetry + YogaStatus 0.2.2, hidden Wi-Fi named scan, USB Audio entries, GPU idle BO unpin, camera/CMIO and optional USB4. R1c DVFS diagnostics/protection is source-only and not deployed; `debug.x1e_sleep_max=30` remains anomalous.
+
+**Historical 2026-12-21 snapshot.** The paragraphs below are retained from 2026-12-21; “Current integrated branch status” in them refers to that date, not the current branch.
 
 Current integrated branch status: 31 host tests pass and the integrated 26C62 KC/ADT + CMIO maintenance TOML (`macos-cmio`, `lp-sip0=2051`, default remains `macos-dp`) were **deployed and booted 2026-12-21 UTC** through one approved Ubuntu Live session (full ESP backups, readback hashes, unchanged `BootOrder`/`BootNext`, 3 normal reboots). Low-power CPU/GPU caps and AC-full battery fields were verified directly on the new KC; external SAC DM72u 4K and battery unplug tests remain **PENDING_USER**. NativeMetal bundle `0a65110c…` paired with the new KC passes `gl_mipmap_test` (old backup `c4b488cb…`), Photos `CAMetalLayer setPixelFormat` is fixed (user confirmed Photos normal); Weather's 15:51 `CAMetalLayer setPixelFormat` crash was fixed by Weather XR policy bundle `1f1e5289…` (process/window alive; visual check pending), and #41 4K HEVC decode remains `decOk=0` / VT-DS `-12903` with the `x1e-vtpv-dec-disabled` software-fallback toggle verified. Upstream #31–#33 fixes leave ALS `ambient_light:0`, early clock `Dec 2`, and AWDL/IPv4 residuals; `IORTC`/platform-name now appear on the new ADT/KC; #42 `repair-preboot` is tested on an offline root only (live Preboot untouched); CMIO extension is installed `[activated waiting for user]` and user enable/verification is **PENDING_USER**; PR #29 sleep stays disabled (`x1e_sleep_enable=0`); USB4 remains opt-in and U1 26C60-only (`X1E_USB4=0`). Other physical validation is **PENDING_USER**; Sealed/SSV/FileVault/online OTA/SEP are not claimed.
 

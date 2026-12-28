@@ -247,6 +247,16 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 **實驗性 GPU 跨佇列相依性追蹤**預設關閉。頁表回收和緩衝區擴充不需要開啟此選項。僅在診斷時為獨立的測試開機項目加入 `x1e-gpu-raw=1`。高負載下，等待相依工作可能逾時並拒絕提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。移除參數並重新開機即可還原預設路徑。兩種模式均保留明確的柵欄同步。
 
+### 26C62 基線新增：USB 音訊、GPU 閒置回收與外接顯示睡眠保護
+
+目前 26C62 `X1E_USB4=1` 核心集合（`X1E_KC_PROFILE=26C62 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh`）包含：
+
+- **USB 音訊（UAC1/UAC2）**：`tools/stage1-kc/kc-keep-x1e.txt` 保留 `AppleUSBAudio` 與 `IOAudioFamily`（110 項 fileset 同時包含 `IOPCIFamily`、`AppleAudioClockLibs`），USB 音效卡/麥克風可列舉為原生 CoreAudio 裝置；83ED 尚未驗證實體 USB 擷取。
+- **GPU imported-BO 閒置回收**：imported BO 在 fence 完成後解除 pin，閒置 2000 ms 後清掃（`x1e-gpu-idle-unpin-ms=0` 關閉）；系統睡眠期間跳過清掃、休眠與時鐘門控。可透過 IORegistry 屬性 `X1EGpuIdleUnpins`、`X1EGpuIdleUnpinMiB`、`X1EGpuSlumberEntries` 觀察。
+- **深度睡眠保護（XNU 0047）與 GWDT 修正**：外接 DP/HDMI 在線時，XNU 跳過原生 `PSCI_CPU_SUSPEND` 與 RPMh DDR/MMNoC/ARC 撤票；板上跳過 GDSC/DISPCC 下電，GPU 跳過睡眠清掃/休眠/門控。`x1e-dp0d` 在喚醒 escort 期間將 `EBUSY` 視為借用所有權。用 `sysctl machdep.x1e_sleep` 查看 `ext=`、`rpmh_skip=`、`wdt=`。2026-12-28 實測：4K60 外接顯示 **6 h 08 m Idle Sleep**、鍵盤喚醒、未重開機。`debug.x1e_sleep_max=30` 仍有異常，不能用於驗收。R1c/R1d DVFS 診斷/保護原始碼已合併且 host-tested（57 項），但目前基線未部署。
+
+架構、驗證指令與回退見[深度睡眠](sleep.md)。
+
 ### 6.2 選配：靈動島按需顯示（僅限 26C62）
 
 **歷史實測**（Yoga Slim 7x，macOS 27.3，預設機型 `Mac17,11`）：閒置時隱藏小黑膠囊，使用 AirDrop 或螢幕共享時仍顯示活動卡片。保留預設開機參數即可。`x1e-notch-mode` 只改變面板幾何，無法控制閒置狀態。重新檢查 4.95 和 4.96 的實機截圖，活動膠囊上緣（`y=16` 列置中 145 像素）露出的黑色像素數從 48 降到 0（RGB 各通道均小於 10）。
@@ -593,7 +603,7 @@ python3 tools/x1e-update.py repair-preboot --root <mounted-preboot> --apply
 
 `repair-preboot` 建立 `com.apple.security.cryptexd` 狀態目錄（`0705`、`root:wheel`），避免 cryptexd 在唯讀 Preboot 上執行 `mkdirat` 失敗。先確認目標掛載點；在線上系統先 dry-run，確認唯讀狀態後再決定是否重新掛載。同版本更新器尚未在本機 Yoga 的真實 ESP 上執行；宿主測試與離線根目錄升級測試已驗證，真機部署在測試包中標為 `PENDING_USER`。
 
-### 診斷腳本與 26C62 狀態快照（2026-12-21）
+### 診斷腳本與狀態快照（2026-12-28 更新）
 
 唯讀診斷腳本（輸出脫敏證據，不寫 ESP/ADT/NVRAM）：
 
@@ -606,6 +616,10 @@ bash tools/perf-suite/video-decode-diag.sh                   # #41 VPU/VT-DS/回
 bash tools/perf-suite/touch-cursor-diag.sh                   # #39 觸控/游標證據
 python3 tools/perf-suite/x1e-triage.py <logs-or-dir>         # 日誌簽章計數與脫敏
 ```
+
+**目前基線（2026-12-28，實測）**：`main` 已包含睡眠、外接顯示、USB 音訊、GPU 閒置回收與 OPP 版面配置調整，並合併 R1c DVFS 原始碼：**57 項 host tests 通過**，pins audit OK，範本最長 boot-args `1013/1023 B`。Ubuntu Live 唯讀核對 macOS ESP 與 2026-12-28 07:40 部署一致：`kc-x1e.macho` `2060c71f…`、ADT `6aa185c6…`、gpuaddon `e16b285c…`、trustcache `e005bbf6…`、`unixnu.toml` `64911d47…`、`UniXNU.efi` `33ea3f5b…`、capsule `7741cdcb…`；`BootOrder=0001,0002,0000`、`BootNext` 缺失。基線功能包括 4K60 外接 DP/HDMI（2-lane HBR3/EDID）、外接顯示睡眠保護 + GWDT escort（實測 6 h 08 m Idle Sleep）、PLD 電池遙測 + YogaStatus 0.2.2、隱藏 Wi-Fi 名稱掃描、KC 內建 USB Audio、GPU 閒置 BO 回收、相機/CMIO 與選用 USB4。R1c DVFS 診斷/保護僅合併原始碼、尚未部署；`debug.x1e_sleep_max=30` 仍異常。
+
+**歷史 2026-12-21 快照**：以下段落保留自 2026-12-21，其中「目前整合分支狀態」指的是當時，而非目前分支。
 
 目前整合分支狀態：31 項 host tests 通過；整合 26C62 KC/ADT + CMIO 維護 TOML（`macos-cmio`，`lp-sip0=2051`，預設仍 `macos-dp`）已於 **2026-12-21 UTC 經一次核准 Ubuntu Live 會話部署並啟動**（全量 ESP 備份、讀回雜湊、`BootOrder`/`BootNext` 未改、3 次正常重開機）。低電量模式 CPU/GPU 上限與 AC 滿電電池欄位已在新 KC 直接驗證；SAC DM72u 4K 外接與拔電測試仍為 **PENDING_USER**。NativeMetal bundle `0a65110c…` 與新 KC 配對通過 `gl_mipmap_test`（舊備份 `c4b488cb…`），Photos `CAMetalLayer setPixelFormat` 已修（使用者確認相片正常）；Weather 15:51 的 `CAMetalLayer setPixelFormat` 崩潰已由 bundle `1f1e5289…` 的 Weather XR 策略修復（程序/視窗存活，畫面待目視確認）；#41 4K HEVC 解碼仍為 `decOk=0` / VT-DS `-12903`，`x1e-vtpv-dec-disabled` 軟體回退開關已實測。上游 #31–#33 修正後仍有 ALS `ambient_light:0`、早期時鐘 `Dec 2`、AWDL/IPv4 殘餘；新 ADT/KC 已出現 `IORTC`/platform-name；#42 `repair-preboot` 僅在離線根目錄測試（live Preboot 未改）；CMIO 延伸功能已安裝為 `[activated waiting for user]`，使用者啟用/驗證為 **PENDING_USER**；PR #29 睡眠維持停用（`x1e_sleep_enable=0`）；USB4 維持 opt-in 且 U1 僅 26C60（`X1E_USB4=0`）。其它實體驗證為 **PENDING_USER**；不宣稱 Sealed/SSV/FileVault/線上 OTA/SEP。
 

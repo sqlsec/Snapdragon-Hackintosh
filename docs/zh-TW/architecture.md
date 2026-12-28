@@ -87,6 +87,13 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 - **驗證邊界。** 本輪僅執行主機測試（含既有 `cpugov-topo`、`lowpower-policy`、`memlat` 與 GPU 策略回歸）；未執行 KC 建置、實機開機、部署、ESP/韌體寫入或實機熱/功耗量測。0037 新增匯出與 kext 接線僅完成原始碼審閱，需經核准的診斷建置與實機驗證；不宣稱能耗或溫升改善。
 - **KC 佈局預留（建置期）。** `tools/stage1-kc/kc_layout_x1e.py` 對除 `X1E_KC_PROFILE=26C62`、`KERNEL_CONFIG=DEVELOPMENT`（未設定時的預設值）且 `X1E_USB4=1` 之外的所有建置，保持 DroidVM `kc27-layout.py` 輸出逐位元組不變。只有該目標建置會把空的 `__PRELINK_DATA` 標記從預留的 `__BOOTDATA` 末端下移 `X1E_KC_PRELINK_BORROW_PAGES` 頁（預設 2 頁；必須為 1 到可用 margin 頁數，目前 4 頁），讓 native kext 的 `__DATA` 使用成長預留的一小部分，同時保持 `__PRELINK_INFO` 及其餘空段標記原位址不變（`__PRELINK_INFO` 仍在 `reserved_end + 0x4000`）。純函式會拒絕未對齊位址/大小、非正大小、margin 不足以及未知或已被移動的佈局（僅冪等接受自身輸出）；主機測試涵蓋非目標不變、異常佈局、邊界與重複產生。此佈局尚未在實機驗證。
 
+## 2026-12-28 基線更新
+
+- **外接顯示睡眠保護與 GWDT**：`X1EExternalDisplay` 回報外接顯示在線時，XNU 0047 保留 DP/HDMI 管線、RPMh DDR/MMNoC/ARC 投票、板上電源與 GPU 狀態；`x1e-dp0d` 在喚醒 escort 期間將 `EBUSY` 視為借用所有權。GCC 看門狗使用正確的 control/refresh 暫存器（`0x1C840000`/`0x1C850000`），還原 WCS/WOR 並執行 180 s 喚醒 escort。`sysctl machdep.x1e_sleep` 提供 `ext=`、`rpmh_skip=`、`wdt=`。2026-12-28 在 26C62 實測：4K60 外接顯示下 6 h 08 m Idle Sleep、鍵盤喚醒、未重開機。
+- **GPU 閒置 imported-BO 回收與系統睡眠保護**：imported BO 在 fence 完成後解除 pin，閒置 2 s 後清掃（`x1e-gpu-idle-unpin-ms=0` 關閉）；系統睡眠進行中阻止清掃/休眠/時鐘門控。IORegistry 計數：`X1EGpuIdleUnpins`、`X1EGpuIdleUnpinMiB`、`X1EGpuSlumberEntries`。
+- **26C62 KC 內建 USB 音訊**：`AppleUSBAudio` 與 `IOAudioFamily` 已加入 26C62 `X1E_USB4=1` 保留清單（110 項 fileset），USB Audio Class 裝置可綁定原生 CoreAudio 驅動；83ED 實體 USB 擷取尚待驗證。
+- **R1c DVFS 診斷/保護**：R1c 原始碼（遙測、SCMI performance 解碼、保護鏈、KC 佈局預留、GPU DCVS 策略、DVFS R0 TSV 工具）已合併至 `main`，57 項 host tests 通過。僅合併原始碼、未部署到實機；目前基線仍是外接顯示睡眠保護 KC `2060c71f…`。
+
 ## 安全設計
 
 - 內建 NVMe 驅動程式只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 區間內、且位於 Apple APFS 或 iSC 分割區之內的寫入。區間外的寫入一律拒絕，找不到符合條件的分割區時整顆磁碟維持唯讀。

@@ -87,6 +87,13 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 - **验证边界。** 本轮仅运行主机测试（含既有 `cpugov-topo`、`lowpower-policy`、`memlat` 与 GPU 策略回归）；未执行 KC 构建、真机启动、部署、ESP/固件写入或实机热/功耗测量。0037 新增导出与 kext 接线仅完成源码审阅，需获批诊断构建与真机验证；不宣称能耗或温升改善。
 - **KC 布局预留（构建期）。** `tools/stage1-kc/kc_layout_x1e.py` 对除 `X1E_KC_PROFILE=26C62`、`KERNEL_CONFIG=DEVELOPMENT`（未设置时的默认值）且 `X1E_USB4=1` 之外的所有构建，保持 DroidVM `kc27-layout.py` 输出逐字节不变。只有该目标构建会把空的 `__PRELINK_DATA` 标记从预留的 `__BOOTDATA` 末端下移 `X1E_KC_PRELINK_BORROW_PAGES` 页（默认 2 页；必须为 1 到可用 margin 页数，当前 4 页），让 native kext 的 `__DATA` 使用增长预留的一小部分，同时保持 `__PRELINK_INFO` 及其余空段标记原地址不变（`__PRELINK_INFO` 仍在 `reserved_end + 0x4000`）。纯函数会拒绝未对齐地址/大小、非正大小、margin 不足以及未知或已被移动的布局（仅幂等接受自身输出）；主机测试覆盖非目标不变、异常布局、边界与重复生成。该布局尚未在真机验证。
 
+## 2026-12-28 基线更新
+
+- **外接显示睡眠保护与 GWDT**：`X1EExternalDisplay` 报告外接显示在线时，XNU 0047 保留 DP/HDMI 管线、RPMh DDR/MMNoC/ARC 投票、板上电源与 GPU 状态；`x1e-dp0d` 在唤醒 escort 期间将 `EBUSY` 视为借用所有权。GCC 看门狗使用正确的 control/refresh 寄存器（`0x1C840000`/`0x1C850000`），恢复 WCS/WOR 并运行 180 s 唤醒 escort。`sysctl machdep.x1e_sleep` 提供 `ext=`、`rpmh_skip=`、`wdt=`。2026-12-28 在 26C62 实测：4K60 外接显示下 6 h 08 m Idle Sleep、键盘唤醒、无重启。
+- **GPU 空闲 imported-BO 回收与系统睡眠保护**：imported BO 在 fence 完成后取消 pin，空闲 2 s 后清扫（`x1e-gpu-idle-unpin-ms=0` 关闭）；系统睡眠进行中阻止清扫/休眠/时钟门控。IORegistry 计数：`X1EGpuIdleUnpins`、`X1EGpuIdleUnpinMiB`、`X1EGpuSlumberEntries`。
+- **26C62 KC 内置 USB 音频**：`AppleUSBAudio` 与 `IOAudioFamily` 已加入 26C62 `X1E_USB4=1` 保留清单（110 项 fileset），USB Audio Class 设备可绑定原生 CoreAudio 驱动；83ED 物理 USB 采集尚待验证。
+- **R1c DVFS 诊断/保护**：R1c 源码（遥测、SCMI performance 解码、保护链、KC 布局预留、GPU DCVS 策略、DVFS R0 TSV 工具）已合入 `main`，57 项 host tests 通过。仅合入源码、未部署到真机；当前基线仍是外接显示睡眠保护 KC `2060c71f…`。
+
 ## 安全设计
 
 - 内置 NVMe 驱动只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 区间内、并且位于 Apple APFS 或 iSC 分区之内的写入。区间外的写入一律拒绝，找不到符合条件的分区时整块盘保持只读。

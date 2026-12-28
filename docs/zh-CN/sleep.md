@@ -4,6 +4,8 @@
 
 本文记录 Lenovo Yoga Slim 7x Gen 9（Qualcomm `X1E-78-100` / Hamoa）在 macOS 27.3（Build `26C60`）上的原生深度睡眠架构、默认开关、硬件红线与统一 `mWh` 原始标尺的实机测量数据。
 
+> **2026-12-28 更新（26C62）**：26C62 配置已包含此睡眠栈（Phase A `x1e-sleep=1`）。下文的能耗数据除非另行注明，均来自早期 26C60 构建；2026-12-28 的外接显示睡眠实测基于 26C62。
+
 ## 架构概览
 
 1. **全驱动电源树与挂起协同**：
@@ -16,6 +18,8 @@
 5. **权威 `mWh` 电量标尺**：`X1EBattery.h` 直接导出 ADSP 原始 `mWh` 读数（`debug.x1e_batt_raw`，满电 `71,440 mWh`），取代早期 12 分钟 `mAh` 短测估算，避免库仑计短时量化误差。
 
 ## 实机测量数据（统一 `mWh` 原始标尺）
+
+> **历史说明**：下文的合盖能耗表来自早期 26C60 评估构建；外接显示睡眠保护结果基于 26C62 基线。
 
 > 测试机型：Lenovo Yoga Slim 7x Gen 9（`X1E-78-100`，32 GB RAM，Samsung 3K OLED `ATNA45DC02-0`，macOS 27.3 `26C60`，BIOS `Flip to Boot = Disabled`）。所有功耗均以离电 `>= 30 分钟` 的原始 `mWh` 净差值折算。
 
@@ -31,9 +35,16 @@
 
 > **关于 `CXSD / AOSD / DDR LPM` 的边界说明**：R4.0/R4.1 全套新增优化（`rpmh_mask=0x546` 叠加 `mxc.lvl`、`gpu_rscc_sleep=2`、`dispcc_sleep_mode=2`、`timer_park=2`、`psci_ss3=1`）均已通过单变量实测与 68 分钟（136 切片）满血离电实测验收。在当前运行于 Gunyah EL2 之下的 EL1 架构中（与原厂 Ubuntu 6.17 一致），由于 `MDSS_GDSC` 需保留 DPU 9.2 寄存器上下文以及 PCIe / EL1 屏障限制，AOP 侧 `cxsd/aosd/ddr` 计数仍保持为 `0`，`~1.25–1.30 W` 为该架构下的真实硬件功耗地板；继续下探需要剥离 Gunyah 迁往 EL2 与冷重建 DPU，超出当前安全稳定边界。
 
+### 外接显示睡眠保护、GWDT 与 GPU 空闲回收（2026-12-27/28）
+
+- **外接显示睡眠保护（XNU 0047 补丁）**：`X1EExternalDisplay` 报告外接 DP/HDMI 在线时，XNU 跳过原生 `PSCI_CPU_SUSPEND` 与 RPMh DDR/MMNoC/ARC 撤票；板上跳过 GDSC/DISPCC 下电，GPU 跳过空闲清扫、休眠与时钟门控。`x1e-dp0d` 在唤醒 escort 期间将 `EBUSY` 视为借用所有权。`machdep.x1e_sleep` 提供 `ext=`、`rpmh_skip=`、`wdt=` 计数。
+- **GWDT 所有权修复**：GCC 看门狗 control 为 `0x1C840000`、refresh 为 `0x1C850000`，保存/恢复 WCS/WOR，WOR 按 `CNTFRQ` 缩放，唤醒后 escort 线程继续打点 180 s。
+- **GPU imported-BO 空闲回收**：imported BO 在 fence 完成后取消 pin，空闲 2000 ms 后清扫（`x1e-gpu-idle-unpin-ms=0` 关闭）。计数：`X1EGpuIdleUnpins`、`X1EGpuIdleUnpinMiB`、`X1EGpuSlumberEntries`。系统睡眠进行中时跳过全部清扫/休眠/时钟门控路径。
+- **外接显示睡眠实测（2026-12-28，26C62）**：4K60 外接屏在线时 **6 h 08 m Idle Sleep**、键盘唤醒、无重启，`machdep.x1e_sleep` 记录了 `ext/rpmh_skip/wdt`。`debug.x1e_sleep_max=30` 定时自动唤醒测试没有在 30 s 唤醒且出现两次 boottime 变化（无 panic），不要用于验收。
+
 ## 默认开关、启动参数与回退方法
 
-> `config/unixnu.toml` 的启动参数已接近 UniXNU 的 `1023 bytes` 上限（`1009/1023 B`），所有经实机验收的深度睡眠能力均已收口为**代码默认开启**，无需在 `unixnu.toml` 中追加额外参数。
+> `config/unixnu.toml` 的启动参数已接近 UniXNU 的 `1023 bytes` 上限（当前模板上限 `1013/1023 B`），所有经实机验收的深度睡眠能力均已收口为**代码默认开启**，无需在 `unixnu.toml` 中追加额外参数。
 
 * **启用**：在 `unixnu.toml` 对应启动项保持 `x1e-sleep=1 x1e-gpu-slumber=1` 即可开箱启用全部默认配置：
   * 内核默认：`pd_mode=4`、`rpmh_mask=0x546`、`pdc_mode=3`、`timer_park=2`、`psci_ss3=1`、`cpuidle=1`。
@@ -47,6 +58,19 @@
   sysctl -w debug.x1e_gpu_rscc_sleep=0
   ```
 * **引导参数应急回退**：加入 `x1e-sleep-pd=0 x1e-sleep-rpmh-mask=0 x1e-sleep-pdc=0 x1e-edp-pwr-sleep=0`（或直接 `x1e-sleep=0`）；单模块回退亦支持 `x1e-sleep-psci-ss3=0`、`x1e-sleep-timer-park=1`、`x1e-dispcc-sleep-mode=0`、`x1e-gpu-rscc-sleep=0`、`x1e-adsp-smp2p-sleep=0`。
+
+> **当前启动参数预算（2026-12-28）**：`config/unixnu.toml` 模板最长 `1013/1023 B`；实际部署的 TOML 可能不同（当前基线为 `1019/1023 B`）。修改 TOML 后用 `python3 tools/check-bootargs-len.py` 检查。
+
+## 验证与遥测
+
+```bash
+pmset -g log | grep -E 'Sleep|Wake'
+sysctl machdep.x1e_sleep
+sysctl debug.x1e_sleep_enable debug.x1e_sleep_max
+ioreg -l -w 0 | grep -E 'X1EGpuIdleUnpins|X1EGpuIdleUnpinMiB|X1EGpuSlumberEntries'
+```
+
+外接显示在线时应看到 `ext=1` 且 `rpmh_skip` 增长；`wdt=` 反映 GWDT escort 计数；正常合成负载下 GPU 空闲回收计数会增加。仅用于诊断时可在单独启动项加入 `x1e-gpu-idle-unpin-ms=0` 关闭空闲 BO 清扫。
 
 ## 硬件实测红线（严禁开启）
 

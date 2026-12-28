@@ -19,6 +19,7 @@
   <a href="docs/en/benchmarks.md">Benchmarks</a> ·
   <a href="docs/en/architecture.md">How it works</a> ·
   <a href="docs/en/bringup-pitfalls.md">Bring-up pitfalls</a> ·
+  <a href="docs/en/sleep.md">Deep sleep</a> ·
   <a href="CONTRIBUTING.en.md">Contributing</a>
 </p>
 
@@ -55,6 +56,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | --- | :---: | --- |
 | Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
 | Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute, optional [Photos XR / Color LCD compatibility](tools/stage4-native-metal/photos/README.en.md) (`X1E_PHOTOS_XR=1`, off by default; All Photos / Months / Years thumbnails fixed) |
+| GPU idle BO reclaim | ✅ | Imported BOs are unpinned after fence completion; idle imports are swept after 2000 ms (`x1e-gpu-idle-unpin-ms=0` disables) and skipped while system sleep is active (`X1EGpuIdleUnpins`, `X1EGpuIdleUnpinMiB`, `X1EGpuSlumberEntries`) |
 | Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, True Tone, auto-brightness HID; on 26C62 the SNS/ALS stream is disabled until the #31 + ALS probe test (see update notes below) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
@@ -63,6 +65,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Bluetooth | 🟡 | Classic headphones/mice verified; BLE VSC 0xFCE9 701 fix is staged in the 26C62 build and awaits device verification (#40) |
 | AirDrop | 🟡 | Works on the reference build; failed in the 26C62 user test (AWDL/BLE, #33/#40). Fixes are staged and awaiting device verification |
 | Speakers / microphone | ✅ | Four speakers, built-in mic recording |
+| USB Audio (UAC1/UAC2) | 🟡 | `AppleUSBAudio` + `IOAudioFamily` are included in the 26C62 KC so USB sound cards and microphones enumerate as native CoreAudio devices; physical USB capture is not yet verified on 83ED |
 | Battery | 🟡 | Charge, cycles, health, maximum capacity and PowerLog records work. Integrated KC deployed 2026-12-21 includes signed-rate/EMA fallback; new-KC discharge averaged −3.07 A with valid 137–195 min remaining time, charging measured +1.81…+2.00 A (+16.74 W) with rising capacity/time-to-full, and low-power CPU/GPU caps verified; full AC shows `TimeRemaining=0`/`FullyCharged=Yes` (remote #43 still open) |
 | OV02C10 front camera | 🟡 | Optional driver and CMIO extension; `X1E Camera.app` direct recording and privacy shutter verified. `X1E Camera` extension is `[activated enabled]`; `X1E FaceTime HD Camera` is enumerated, CMIO frame capture and Photo Booth preview are clean; TencentMeeting selects/displays it but shows an irregular white-block rendering defect (unresolved, not claimed fixed) |
 | YogaStatus menu bar (optional) | ✅ | Profile-driven `YogaStatus.app` ported from OPP `userland/menubar` (BSD-2-Clause-Patent): CPU clusters, memory, network, battery, GPU clock/temp, 90 Hz refresh and brightness; no boot-switch/rotation control; device snapshot verified, login item staged |
@@ -71,7 +74,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | External display (USB-C DP) | ✅ | Upstream 2026-12-23 test: all three ports at **3840×2400 60 Hz**, and **3840×2400 120 Hz** tested on the upper-left port, with the internal OLED at 90 Hz; the 2560×1600 panel supports mirroring, extension, 60 / 120 / 144 Hz and 10 HiDPI scales. Local 26C62 physical validation: SAC DM72u 3840×2160 mirror/extend, external-head geometry/fetch and cursor mapping. 2-lane HBR2 USB-C docks (DP→HDMI bridge) are identified automatically and extend at the monitor's EDID 60 Hz timing (e.g. 2560×1440 60 Hz). |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
 | Thunderbolt / USB4 | 🔧 | Optional 26C60/26C62 build. Tested all three ports with a **40 Gb/s** NVMe enclosure (PCIe Gen3 x4), hot-plug and DP handoff. ThunderboltIP to a MacBook Pro reached **17.1 Gb/s** in a single-stream test. [Setup](docs/en/install.md#usb4) · [Measurements](docs/en/benchmarks.md#dec23) |
-| Sleep and wake | ⏳ | Not yet verified |
+| Sleep and wake | ✅ | Native s2idle Phase A (PSCI/RPMh/PDC) with the GWDT ownership fix and external-display sleep guard (XNU patch 0047), which preserves the DP/HDMI pipeline, RPMh votes, board power and GPU state while an external display is online. Measured 2026-12-28: **6 h 08 m Idle Sleep** with a 4K60 external display, keyboard wake, no reboot. Do not use the `debug.x1e_sleep_max=30` timer test for acceptance; see [Deep sleep](docs/en/sleep.md) |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 | App Store iOS / iPadOS apps | ⏳ | Community reports download/install succeed, but launch fails with FairPlay `-42004` (not yet working, tracked in [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)) |
 
@@ -105,6 +108,10 @@ The full walkthrough is in the **[install guide](docs/en/install.md)**. In short
 | [tools/stage5-wifi/](tools/stage5-wifi/), [tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / Bluetooth userland components |
 | [tools/perf-suite/](tools/perf-suite/), [tools/frame-pacing/](tools/frame-pacing/) | Benchmark and smoothness suites (required for PRs) |
 | [config/](config/) | Boot menu template and per-machine config template |
+| [boards/yoga-83ed/](boards/yoga-83ed/) | Board facts (`board.toml`) and YogaStatus profile (`status-profile.json5`) |
+| [pins/](pins/) | Pinned upstream inputs and artifact policies |
+| [tests/](tests/) | Host test manifest (`host-tests.toml`) and assets |
+| [LICENSES/](LICENSES/) | SPDX license texts for every license used in the tree |
 | [docs/](docs/) | Documentation in three languages |
 
 ## Contributing
