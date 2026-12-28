@@ -86,6 +86,7 @@ static inline bool detect(PhysCpuNumberFn lookup, Topology &out)
 struct SampleResult {
     bool     ok;
     uint32_t sampledCpus;
+    uint32_t validCpuMask; // logical CPUs successfully read in this sample
     uint32_t maxU[kNumClusters];
     uint32_t sumU[kNumClusters];
     uint32_t avgU[kNumClusters];
@@ -115,6 +116,7 @@ static inline SampleResult sampleClusters(
             continue; // offline or unpopulated CPU slot (e.g. cpu10..11 on 10-core X1P-64-100)
 
         res.sampledCpus++;
+        res.validCpuMask |= 1u << c;
         uint32_t d = map.clusterOf[c];
         if (d >= kNumClusters)
             d = kNumClusters - 1u;

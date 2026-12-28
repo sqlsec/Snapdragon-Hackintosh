@@ -38,10 +38,16 @@ static constexpr uint32_t kChanError       = (1u << 1);
 
 static constexpr uint8_t  kProtoPerf       = 0x13u;
 static constexpr uint8_t  kMsgVersion      = 0x00u;
+static constexpr uint8_t  kMsgProtoAttrs   = 0x01u;
 static constexpr uint8_t  kMsgDomAttrs     = 0x03u;
-static constexpr uint8_t  kMsgDescLevels   = 0x05u;
+// ARM SCMI Performance protocol: 0x04 = DESCRIBE_LEVELS, 0x05 = LIMITS_SET (write!).
+// The old probe encoded enumeration as 0x05; R1a forbids that and enumerates read-only via 0x04.
+static constexpr uint8_t  kMsgDescLevels   = 0x04u;
+static constexpr uint8_t  kMsgLimitsSet    = 0x05u;
+static constexpr uint8_t  kMsgLimitsGet    = 0x06u;
 static constexpr uint8_t  kMsgLevelSet     = 0x07u;
 static constexpr uint8_t  kMsgLevelGet     = 0x08u;
+static constexpr uint32_t kMaxRxDataWords  = 63u; // shmem msg_payload[64] minus status word
 
 static constexpr uint32_t kNumDomains      = 3u;
 
@@ -49,7 +55,10 @@ struct XferResult {
     int rc;             // 0 = OK, negative = transport error, >0 = SCMI error (negated)
     int32_t scmiStatus; // 0 = SCMI_SUCCESS
     uint32_t rxWords;   // payload words excluding status
-    uint32_t rx[32];
+    uint32_t rx[64];
+    uint32_t rxHeader;      // response message header echoed by firmware
+    uint32_t declaredBytes; // declared shmem length (header + payload)
+    bool overflow;          // declared length exceeded receiver capacity (never truncate silently)
 };
 
 static inline uint32_t makeHeader(uint8_t proto, uint8_t msgId, uint16_t token)
@@ -119,15 +128,32 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
 
     __asm__ volatile("dmb sy" ::: "memory");
-    uint32_t len = shm->length;
-    if (len < 8u) {
-        r.rc = -5;
+    r.rxHeader = shm->msg_header;
+    const uint32_t expectedHeader = makeHeader(proto, msgId, token);
+    if (r.rxHeader != expectedHeader) {
+        r.rc = -8; // response header/protocol/message/token mismatch
+        return r;
+    }
+    const uint32_t len = shm->length;
+    r.declaredBytes = len;
+    if ((len & 3u) != 0u || len < 8u) {
+        r.rc = -5; // malformed / misaligned declared length
+        return r;
+    }
+    // shmem max: 4-byte header + 64 payload words = 260 bytes.
+    if (len > 4u + 64u * 4u) {
+        r.overflow = true;
+        r.rc = -7; // declared payload exceeds verified channel capacity: explicit error
         return r;
     }
     r.scmiStatus = static_cast<int32_t>(shm->msg_payload[0]);
-    uint32_t dataBytes = len - 8u;
-    uint32_t words = (dataBytes + 3u) / 4u;
-    if (words > 32u) words = 32u;
+    const uint32_t dataBytes = len - 8u;
+    const uint32_t words = dataBytes / 4u;
+    if (words > kMaxRxDataWords) {
+        r.overflow = true;
+        r.rc = -7;
+        return r;
+    }
     r.rxWords = words;
     for (uint32_t i = 0; i < words; ++i) {
         r.rx[i] = shm->msg_payload[1u + i];
@@ -142,9 +168,15 @@ static inline int perfGetLevel(volatile uint8_t *txBase, volatile uint8_t *shmem
 {
     uint32_t req[1] = { domain };
     auto r = scmiXfer(txBase, shmemBase, kProtoPerf, kMsgLevelGet, req, 1, token, delayUs);
-    if (r.rc == 0 && r.rxWords >= 1u && outLevel)
+    if (r.rc != 0)
+        return r.rc;
+    // A LEVEL_GET reply with zero data words is not a successful level read:
+    // never report a zero-word response as success or leave *outLevel stale.
+    if (r.rxWords < 1u)
+        return -9;
+    if (outLevel)
         *outLevel = r.rx[0];
-    return r.rc;
+    return 0;
 }
 
 static inline int perfSetLevel(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
