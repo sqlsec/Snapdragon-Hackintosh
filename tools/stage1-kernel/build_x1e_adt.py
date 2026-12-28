@@ -21,13 +21,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
     tomllib = None
 
-BOARD_PROFILE_FILE = Path(__file__).resolve().parents[2] / "boards/yoga-83ed.toml"
+BOARD_PROFILE_FILE = Path(__file__).resolve().parents[2] / "boards/yoga-83ed/board.toml"
 
 
 def load_board_profiles(path: Path | None = None) -> dict[str, dict]:
     path = Path(path or BOARD_PROFILE_FILE)
     if tomllib is None:
-        raise SystemExit("Python 3.11+ (tomllib) is required to read boards/yoga-83ed.toml")
+        raise SystemExit("Python 3.11+ (tomllib) is required to read boards/yoga-83ed/board.toml")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     if data.get("schema") != 1 or data.get("board") != "yoga-83ed":
         raise ValueError(f"{path}: unsupported board profile schema/board")
@@ -590,7 +590,7 @@ def main():
     parser.add_argument("--soc", choices=sorted(SOC_PROFILES), default=DEFAULT_SOC,
                         help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
     parser.add_argument("--board-profile", default="",
-                        help="Optional YOGA board memory profile from boards/yoga-83ed.toml (e.g. 83ed-32 or 83ed-16)")
+                        help="Optional YOGA board memory profile from boards/yoga-83ed/board.toml (e.g. 83ed-32 or 83ed-16)")
     parser.add_argument("--ecore-count", type=int, default=None,
                         help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default: profile value)")
     parser.add_argument("--dram-base", type=lambda s: int(s, 0), default=None,

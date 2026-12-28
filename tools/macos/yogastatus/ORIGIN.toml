@@ -9,4 +9,4 @@ copyright = "Copyright (c) 2026 yzddmr6 and contributors"
 
 [adaptation]
 target = "Lenovo YOGA Air 14s 83ED (X1E-78-100)"
-notes = "Renamed ErhaiStatus to YogaStatus; removed the SM8750 boot-switch, auto-rotate control and ARM tablet defaults; added sysctl match/indexed sources for YOGA debug.x1e_* and X1E IOKit properties; profile boards/yoga-83ed.status-profile.json5; local macOS build/signing."
+notes = "Renamed ErhaiStatus to YogaStatus; removed the SM8750 boot-switch, auto-rotate control and ARM tablet defaults; added sysctl match/indexed sources for YOGA debug.x1e_* and X1E IOKit properties; profile boards/yoga-83ed/status-profile.json5; local macOS build/signing."

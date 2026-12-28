@@ -42,7 +42,7 @@ timeout = 60
  id = "board-profile"
  description = "YOGA 83ED 32/16 GiB board profiles and ADT dram-size generation (YGAP-10)"
  paths = [
-   "boards/yoga-83ed.toml",
+   "boards/yoga-83ed/board.toml",
    "tools/stage1-kernel/build_x1e_adt.py",
    "tools/test_board_profile.py",
  ]
@@ -305,7 +305,7 @@ platforms = ["darwin"]
 paths = [
   "tools/macos/build-yogastatus-macos.sh",
   "tools/macos/yogastatus/",
-  "boards/yoga-83ed.status-profile.json5",
+  "boards/yoga-83ed/status-profile.json5",
 ]
 command = "bash tools/macos/build-yogastatus-macos.sh {tmp}/yogastatus"
 timeout = 120
@@ -362,9 +362,9 @@ paths = [
   "tools/macos/yogastatus/SystemMetrics.m",
   "tools/macos/yogastatus/StatusFormat.h",
   "tools/macos/yogastatus/tests/popover_test.m",
-  "boards/yoga-83ed.status-profile.json5",
+  "boards/yoga-83ed/status-profile.json5",
 ]
-command = "mkdir -p {tmp}/yogastatus-popover && xcrun clang -isysroot $(xcrun --show-sdk-path) -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -Itools/macos/yogastatus tools/macos/yogastatus/tests/popover_test.m tools/macos/yogastatus/StatusPopoverView.m tools/macos/yogastatus/Controls.m tools/macos/yogastatus/Prefs.m tools/macos/yogastatus/Profile.m tools/macos/yogastatus/Registry.m tools/macos/yogastatus/SystemMetrics.m -framework AppKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework IOKit -framework ApplicationServices -framework SystemConfiguration -o {tmp}/yogastatus-popover/popover_test && cp -R tools/macos/yogastatus/en.lproj tools/macos/yogastatus/zh-Hans.lproj {tmp}/yogastatus-popover/ && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(en)' -ProfilePath boards/yoga-83ed.status-profile.json5 && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(zh-Hans)' -ProfilePath boards/yoga-83ed.status-profile.json5"
+command = "mkdir -p {tmp}/yogastatus-popover && xcrun clang -isysroot $(xcrun --show-sdk-path) -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -Itools/macos/yogastatus tools/macos/yogastatus/tests/popover_test.m tools/macos/yogastatus/StatusPopoverView.m tools/macos/yogastatus/Controls.m tools/macos/yogastatus/Prefs.m tools/macos/yogastatus/Profile.m tools/macos/yogastatus/Registry.m tools/macos/yogastatus/SystemMetrics.m -framework AppKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework IOKit -framework ApplicationServices -framework SystemConfiguration -o {tmp}/yogastatus-popover/popover_test && cp -R tools/macos/yogastatus/en.lproj tools/macos/yogastatus/zh-Hans.lproj {tmp}/yogastatus-popover/ && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(en)' -ProfilePath boards/yoga-83ed/status-profile.json5 && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(zh-Hans)' -ProfilePath boards/yoga-83ed/status-profile.json5"
 timeout = 120
 
 [[test]]

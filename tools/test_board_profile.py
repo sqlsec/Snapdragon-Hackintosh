@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Host tests for boards/yoga-83ed.toml and build_x1e_adt.py memory profiles (YGAP-10)."""
+"""Host tests for boards/yoga-83ed/board.toml and build_x1e_adt.py memory profiles (YGAP-10)."""
 import importlib.util
 import struct
 from pathlib import Path

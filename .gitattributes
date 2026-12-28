@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# A patch's context markers include blank spaces and spaces before source tabs.
+*.patch -whitespace
+# Independent branches appending kernel patches to series keep both lines on merge.
+patches/xnu-x1e/series merge=union
