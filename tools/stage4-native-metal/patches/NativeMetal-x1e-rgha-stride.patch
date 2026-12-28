@@ -1,0 +1,36 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31778,6 +31778,33 @@
+             bpr = linear;
+         }
+     }
++    // X1E: CoreAnimation's lossless 'RGhA' and '&RhA' (RGBA16Float) drawables use the same 16-line tile-row
++    // accounting as '&BGA': bytes-per-row is 16 rows of 16-pixel-aligned RGBA16F while the allocation holds
++    // the image linearly. Every reader and writer of these surfaces is this driver, so expose a linear
++    // RGBA16F view with pitch = bpr / 16; without this Setup Assistant/WindowServer/NotificationCenter fail
++    // with iosurface_p0_bounds_err (observed fourcc 0x52476841 and 0x26526841, e.g. 352x352 bpr=45056
++    // alloc=999424 and 704x352 bpr=90112 alloc=1998848).
++    if ((surfFourCC == 0x52476841u /* 'RGhA' */ || surfFourCC == 0x26526841u /* '&RhA' */) &&
++        planeCount <= 1u && plane == 0u && bpr >= 16u && (bpr % 16u) == 0u &&
++        rawMtlFmt == (uint64_t)MTLPixelFormatRGBA16Float) {
++        const size_t pw = IOSurfaceGetWidth(iosurface);
++        const size_t linear = bpr / 16u;
++        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
++            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
++        const size_t alignedRow = ((pw + 15u) & ~(size_t)15u) * 8u;
++        if (pw > 0 && linear >= pw * 8u && linear < alignedRow + 256u && planeRel0 < (uint64_t)allocSize &&
++            (uint64_t)linear <= UINT64_MAX / (uint64_t)planeHeight &&
++            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
++            bpr = linear;
++            // Some compressed descriptors report HeightOfPlane in 16-line tiles; the linear view
++            // spans desc.height pixel rows.
++            if (planeHeight < (size_t)desc.height &&
++                (uint64_t)linear <= UINT64_MAX / (uint64_t)desc.height &&
++                (uint64_t)linear * (uint64_t)desc.height <= (uint64_t)allocSize - planeRel0) {
++                planeHeight = (size_t)desc.height;
++            }
++        }
++    }
+     uint64_t nextPlaneRel = (uint64_t)allocSize;
+     uint64_t p1NextPlaneRel = (uint64_t)allocSize;
+     if (surfBase && planeBase && planeCount > 1) {

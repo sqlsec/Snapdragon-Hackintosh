@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# Single source of truth for Lenovo Yoga Slim 7x / YOGA Air 14s 83ED memory layouts.
+# Hardware facts: X1E80100 83ED 32 GiB (measured on the target machine) and the
+# community-measured 16 GiB variant (issues #9). dram-base keeps the same offset
+# (0x880000000); physical DRAM ends at 0x1000000000 (32 GiB) or 0xC00000000 (16 GiB),
+# leaving 2 GiB below base for firmware/EL2, hence 30 GiB / 14 GiB dram-size.
+schema = 1
+board = "yoga-83ed"
+description = "Lenovo Yoga Slim 7x / YOGA Air 14s 83ED (X1E80100)"
+
+[[profile]]
+id = "83ed-32"
+memory_gib = 32
+dram_base = "0x880000000"
+dram_size = "0x780000000"
+dram_end = "0x1000000000"
+darwinboot_window_gib_default = 8
+status = "measured"
+
+[[profile]]
+id = "83ed-16"
+memory_gib = 16
+dram_base = "0x880000000"
+dram_size = "0x380000000"
+dram_end = "0xC00000000"
+darwinboot_window_gib_default = 8
+status = "community-measured-pending-device-validation"

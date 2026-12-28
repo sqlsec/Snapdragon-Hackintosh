@@ -18,6 +18,9 @@ static const char usbKey[] = "debug.x1e_dp_usb";
 static const char adspKey[] = "debug.x1e_adsp_pas";
 static const char touchKey[] = "debug.x1e_dp_touch";
 enum { portActive = 1 << 8, portRateFailed = 1 << 9 };
+/* A DP->HDMI dock can pulse HPD for ~1.5 s while its HDMI output changes mode.
+ * Wait two 1 s polls before treating a missing orientation as a real unplug. */
+static const int kDockGoneTicks = 2;
 static volatile sig_atomic_t stopping;
 
 static void stopService(int reason)
@@ -34,11 +37,17 @@ static int readValue(const char *name)
     return value;
 }
 
+static int writeValueStatus(const char *name, int value)
+{
+    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return 0;
+    const int error = errno;
+    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(error));
+    return error;
+}
+
 static bool writeValue(const char *name, int value)
 {
-    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return true;
-    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(errno));
-    return false;
+    return writeValueStatus(name, value) == 0;
 }
 
 static bool control(int command)
@@ -57,19 +66,38 @@ static bool plugged(int orientation, int policy, int changes)
            readValue(changesKey) == changes;
 }
 
+struct DpAttempt {
+    int rate;
+    int mode;
+};
+
+/* Rate/mode order is deliberate: 144 Hz and 120 Hz are opt-in modes for sinks
+ * that advertise them, while the generic desktop mode (16) is attempted at
+ * HBR2 first, then HBR and RBR. ctrl=16 now chooses the EDID preferred timing
+ * when the TUs fit the trained link (e.g. 3840x2160@60 on HBR2) and otherwise
+ * falls back to 1920x1080@60 for letterboxed mirror output. */
+static const struct DpAttempt kAttempts[] = {
+    {4, 18}, /* HBR2, desktop 144 Hz */
+    {4, 17}, /* HBR2, desktop 120 Hz */
+    {4, 16}, /* HBR2, EDID preferred / fallback */
+    {4, 16}, /* HBR2 retry before dropping to HBR (2-lane dock cold start) */
+    {5, 16}, /* HBR,  EDID preferred / fallback */
+    {6, 16}, /* RBR,  EDID preferred / fallback */
+};
+
 static bool connectDisplay(int orientation, int policy, int changes)
 {
     if (!plugged(orientation, policy, changes) || !control(2)) return false;
     sleep(1);
     usleep(500000);
-    const int rates[] = {4, 4, 4, 5, 4, 5};
-    const int modes[] = {18, 17, 17, 16, 16, 16};
-    for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index < sizeof(rates) / sizeof(rates[0]); ++index) {
+    const size_t first = policy == 3 ? 0u : policy == 2 ? 1u : 2u;
+    for (size_t index = first; index < sizeof(kAttempts) / sizeof(kAttempts[0]); ++index) {
         if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
         if (control(3)) {
             usleep(250000);
-            if (plugged(orientation, policy, changes) && control(rates[index]) && plugged(orientation, policy, changes) &&
-                control(modes[index]) && plugged(orientation, policy, changes) && control(13) &&
+            if (plugged(orientation, policy, changes) && control(kAttempts[index].rate) &&
+                plugged(orientation, policy, changes) && control(kAttempts[index].mode) &&
+                plugged(orientation, policy, changes) && control(13) &&
                 plugged(orientation, policy, changes))
                 return true;
             if (!control(14)) break;
@@ -85,9 +113,15 @@ static bool guardedChange(int orientation, int policy, int changes, bool recover
 {
     if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
     if (!writeValue(heartbeatKey, 20)) return false;
-    bool armed = writeValue(hardwareKey, 1);
+    const int hardwareStatus = writeValueStatus(hardwareKey, 1);
+    const bool armed = hardwareStatus == 0;
+    /* The deep-sleep post-wake escort keeps the same SBSA GWDT armed for up to
+     * 180 s. EBUSY then means the hardware timer is already protecting this
+     * window; the display transition must still run, but we must not disarm a
+     * timer we do not own. */
+    const bool borrowed = hardwareStatus == EBUSY;
     bool passed = false;
-    if (armed && readValue(hardwareKey) == 1) {
+    if ((armed && readValue(hardwareKey) == 1) || borrowed) {
         if (recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");
@@ -112,7 +146,7 @@ int main(void)
     signal(SIGTERM, stopService);
     int candidate = 0, connected = 0, failures = 0, delay = 0;
     int candidateChanges = -1, connectedChanges = -1;
-    int pollCount = 0, recoveries = 0;
+    int pollCount = 0, recoveries = 0, lostTicks = 0;
     bool managed = false;
     int bootWait = 0;
     bool waitForADSP = readValue(touchKey) == 2 && readValue("debug.x1e_boot_wdog") == 1;
@@ -131,6 +165,27 @@ int main(void)
         }
         int orientation = policy ? port & 255 : 0;
         int request = orientation ? (policy << 8) | orientation : 0;
+        if (managed && connected && request == 0) {
+            if (++lostTicks < kDockGoneTicks) continue;
+            if (guardedChange(0, policy, changes, false)) {
+                managed = false;
+                connected = 0;
+                candidate = 0;
+                candidateChanges = connectedChanges = changes;
+                pollCount = recoveries = 0;
+            }
+            lostTicks = 0;
+            continue;
+        }
+        if (lostTicks) {
+            lostTicks = 0;
+            if (request == connected && changes == connectedChanges) {
+                candidate = request;
+                candidateChanges = changes;
+                pollCount = recoveries = 0;
+                continue;
+            }
+        }
         if (request != candidate || changes != candidateChanges) {
             candidate = request;
             candidateChanges = changes;

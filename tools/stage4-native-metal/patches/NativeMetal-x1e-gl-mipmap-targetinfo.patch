@@ -1,0 +1,169 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c9e3750..6049882 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -914,14 +914,6 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
+     return YES;
+ }
+ 
+-static inline BOOL nm_v2_is_compressed_mtl_pixel_format(MTLPixelFormat pf) {
+-    const uint64_t raw = (uint64_t)pf;
+-    return (raw >= 130ULL && raw <= 153ULL) || // BC1..BC7
+-           (raw >= 160ULL && raw <= 167ULL) || // PVRTC
+-           (raw >= 170ULL && raw <= 183ULL) || // EAC / ETC2
+-           (raw >= 186ULL && raw <= 238ULL);   // ASTC
+-}
+-
+ static inline uint64_t nm_v2_block_rows_for_height(uint64_t height, uint32_t blockH) {
+     if (height == 0ULL || blockH == 0u) return 0ULL;
+     if (blockH == 1u) return height;
+@@ -12514,10 +12506,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     }
+ }
+ - (BOOL)canGenerateMipmapLevels {
+-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+-    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
+-            (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
++    // AppleMetalOpenGLRenderer treats YES as "use generateMipmapsWithCPU", whose
++    // macOS 27 arm64e implementation calls abort() from gldGenerateTexMipmaps.
++    // Real IOGPU textures answer NO and take MTLBlitCommandEncoder's
++    // generateMipmapsForTexture: path, which this driver implements for linear
++    // mip layouts. Keep the private selector answered, but match IOGPU's value.
++    (void)_desc;
++    return NO;
+ }
+ - (BOOL)_resolveMipLevel:(NSUInteger)level
+                    slice:(NSUInteger)slice
+@@ -30174,6 +30169,58 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
+     return nm_v2_resolve_ref_instance_method((Class)cls, selector, "IOGPUMetalDevice");
+ }
+ 
++struct MTLTargetDeviceArchVersion {
++    unsigned short major;
++    unsigned char minor;
++    unsigned char update;
++};
++
++@interface NMV2TargetDeviceArchitecture : NSObject
++@end
++@implementation NMV2TargetDeviceArchitecture
++- (uint32_t)cpuType { return 0x01000013u; }
++- (uint32_t)subType { return 0x185u; }
++- (uint64_t)driverVersion { return 0ULL; }
++- (uint32_t)versionCombined { return 0u; }
++- (struct MTLTargetDeviceArchVersion)version {
++    return (struct MTLTargetDeviceArchVersion){0u, 0u, 0u};
++}
++@end
++
++// Metal's MTLLoader call +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]
++// (used by MTLAssetUpgraderD while classifying binary archives) selects a slice from
++// -[device targetDeviceArchitecture]. A nil answer aborts MTLAssetUpgraderD at Metal
++// line 700 on 26C62. Return Metal's own MTLTargetDeviceArchitecture object with a
++// non-Apple GPU subtype (Adreno X1-85) so no Apple archive slice can match; keep
++// targetDeviceInfo hidden (the inherited _MTLDevice implementation needs IOGPU).
++static id nm_v2_target_device_architecture(void)
++{
++    static id sArch = nil;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        Class cls = objc_getClass("MTLTargetDeviceArchitecture");
++        if (cls &&
++            class_respondsToSelector(cls, sel_registerName("setCpuType:")) &&
++            class_respondsToSelector(cls, sel_registerName("setSubType:")) &&
++            class_respondsToSelector(cls, sel_registerName("setDriverVersion:"))) {
++            id arch = [[cls alloc] init];
++            if (arch) {
++                ((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setCpuType:"), 0x01000013u);
++                ((void (*)(id, SEL, uint32_t))objc_msgSend)(arch, sel_registerName("setSubType:"), 0x185u);
++                ((void (*)(id, SEL, uint64_t))objc_msgSend)(arch, sel_registerName("setDriverVersion:"), 0ULL);
++                if (class_respondsToSelector(cls, sel_registerName("setVersion:"))) {
++                    struct MTLTargetDeviceArchVersion version = {0u, 0u, 0u};
++                    ((void (*)(id, SEL, struct MTLTargetDeviceArchVersion))objc_msgSend)(
++                        arch, sel_registerName("setVersion:"), version);
++                }
++                sArch = arch;
++            }
++        }
++        if (!sArch) sArch = [NMV2TargetDeviceArchitecture new];
++    });
++    return sArch;
++}
++
+ static Class nm_v2_metal_device_class(void);
+ static inline Class nm_v2_device_superclass(void) {
+     Class devCls = nm_v2_metal_device_class();
+@@ -30214,6 +30261,9 @@ static inline Class nm_v2_device_superclass(void) {
+         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
+         : @"Qualcomm Adreno 740 (NativeMetal V2)";
+ }
++- (id)targetDeviceArchitecture {
++    return nm_v2_target_device_architecture();
++}
+ - (uint64_t)registryID {
+     NMV2DeviceState *st = nm_v2_state(self);
+     return st ? st->_registryID : (uint64_t)NM_ADRENO740_CHIP_ID;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 514192c..c716737 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -266,6 +266,50 @@ static void test_protocol_selector_coverage(id<MTLDevice> dev) {
+ // Capability getters that `_MTLDevice` / `_MTLDeviceFeatureQueries` answer from a generic feature profile
+ // must report what this driver actually does, and the macOS 27 queries clients call unconditionally must
+ // return usable values.
++static void test_opengl_mipmap_spi_and_archive_target_info(id<MTLDevice> dev) {
++    @autoreleasepool {
++        // AppleMetalOpenGLRenderer calls -[MTLTexture canGenerateMipmapLevels]; on a real
++        // IOGPU texture it returns NO and the renderer uses the blit encoder's
++        // generateMipmapsForTexture:. Returning YES selects its CPU fallback, which aborts
++        // on macOS 27 arm64e (gl_mipmap_test / TencentMeeting gldGenerateTexMipmaps).
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:64 height:64 mipmapped:YES];
++        td.storageMode = MTLStorageModeShared;
++        td.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
++        assert(tex != nil && tex.mipmapLevelCount == 7);
++        SEL canSel = sel_registerName("canGenerateMipmapLevels");
++        assert([tex respondsToSelector:canSel]);
++        const BOOL can = ((BOOL (*)(id, SEL))objc_msgSend)(tex, canSel);
++        assert(can == NO);
++
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        assert(bl != nil);
++        [bl generateMipmapsForTexture:tex];
++        [bl endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status != MTLCommandBufferStatusError);
++
++        // +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] selects a
++        // binary-archive slice from -targetDeviceArchitecture; a nil object aborts
++        // MTLAssetUpgraderD. targetDeviceInfo stays hidden because the inherited
++        // _MTLDevice implementation requires IOGPU.
++        assert(![dev respondsToSelector:sel_registerName("targetDeviceInfo")]);
++        SEL archSel = sel_registerName("targetDeviceArchitecture");
++        assert([dev respondsToSelector:archSel]);
++        id arch = ((id (*)(id, SEL))objc_msgSend)(dev, archSel);
++        assert(arch != nil);
++        const uint32_t cpuType = ((uint32_t (*)(id, SEL))objc_msgSend)(arch, sel_registerName("cpuType"));
++        const uint32_t subType = ((uint32_t (*)(id, SEL))objc_msgSend)(arch, sel_registerName("subType"));
++        const uint64_t driverVersion = ((uint64_t (*)(id, SEL))objc_msgSend)(arch, sel_registerName("driverVersion"));
++        assert(cpuType == 0x01000013u && subType == 0x185u && driverVersion == 0);
++        printf("PASS: OpenGL mipmap SPI uses GPU blit path and targetDeviceArchitecture is unambiguous\n");
++    }
++}
++
+ static void test_device_capability_answers(id<MTLDevice> dev) {
+     unsigned failures = 0;
+ #define NMV2_CAP_CHECK(cond)                                         \
+@@ -4598,6 +4642,7 @@ int main() {
+         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+         NMV2_RUN_TEST(test_device_capability_answers, dev);
++        NMV2_RUN_TEST(test_opengl_mipmap_spi_and_archive_target_info, dev);
+         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
+         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
+         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);

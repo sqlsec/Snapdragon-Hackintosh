@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Stage an on-demand Dynamic Island bundle and trust cache module for 26C60.
+"""Stage an on-demand Dynamic Island bundle and trust cache module for 26C60/26C62.
 
 Only writes under build/. Use a complete System volume as input. See install.md §6.2.
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[2] / 'build/dynamic-island'
 EXECUTABLE = Path('Contents/MacOS/MenuBarAgent')
-# Offsets relative to the start of the 26C60 arm64e slice (__TEXT at 0x100000000).
+# Offsets relative to the start of the 26C60/26C62 arm64e slice (__TEXT at 0x100000000).
 PATCHES = (
     # CenterHUDSensorCoveringViewComponent: skip the physical sensor mask.
     (0x1B7BFC, 0xB0002BA8, 0x14000072),
@@ -29,7 +29,7 @@ PATCHES = (
 
 def patched_binary(data):
     if len(data) != 16_057_024 or struct.unpack_from('>II', data) != (0xCAFEBABE, 2):
-        raise ValueError('expected the original 26C60 two-slice MenuBarAgent')
+        raise ValueError('expected the original 26C60/26C62 two-slice MenuBarAgent')
     # The Yoga runs arm64e. Leave the arm64e.x1 instructions alone.
     slices = {}
     for pos in (8, 28):
@@ -43,7 +43,7 @@ def patched_binary(data):
         raise ValueError('expected arm64e and arm64e.x1')
     base, end = slices[2]
     if base != 0x4000 or end > slices[12][0]:
-        raise ValueError('unexpected 26C60 arm64e layout')
+        raise ValueError('unexpected 26C60/26C62 arm64e layout')
     for offset, original, _ in PATCHES:
         if base + offset + 4 > end or struct.unpack_from('<I', data, base + offset)[0] != original:
             raise ValueError(f'original instruction mismatch at arm64e + {offset:#x}')
@@ -75,26 +75,27 @@ def trust_module(app):
 def prepare(system, check_only, output=OUTPUT):
     core = system / 'System/Library/CoreServices'
     build = plistlib.loads((core / 'SystemVersion.plist').read_bytes())['ProductBuildVersion']
-    if build != '26C60':
-        raise ValueError(f'unsupported system build {build}, expected 26C60')
+    if build not in ('26C60', '26C62'):
+        raise ValueError(f'unsupported system build {build}, expected 26C60 or 26C62')
     source = core / 'MenuBarAgent.app'
     binary = source / EXECUTABLE
     if binary.resolve() != binary.absolute() or not (source / 'Contents/Info.plist').is_file():
         raise ValueError('expected a complete MenuBarAgent.app without executable path symlinks')
     patched = patched_binary(binary.read_bytes())
-    print('26C60 arm64e: all five original instructions match')
+    print(f'{build} arm64e: all five original instructions match')
     if check_only:
         return
     if output.exists() or output.is_symlink():
         raise ValueError(f'move the previous output aside first: {output}')
     verify = ['/usr/bin/codesign', '--verify', '--strict', '--all-architectures']
-    subprocess.run([*verify, source], check=True)
+    preverify = ['/usr/bin/codesign', '--verify', '--strict', '--ignore-resources', '--all-architectures']
+    subprocess.run([*preverify, source], check=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         staged = Path(tmp) / 'staged'
         staged.mkdir()
         app = staged / source.name
-        subprocess.run(['/usr/bin/ditto', source, app], check=True)
+        subprocess.run(['/bin/cp', '-R', str(source), str(app)], check=True)
         (app / EXECUTABLE).write_bytes(patched)
         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
                         '--preserve-metadata=identifier,entitlements', '--generate-entitlement-der',
@@ -107,7 +108,7 @@ def prepare(system, check_only, output=OUTPUT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60 System volume root')
+    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60/26C62 System volume root')
     parser.add_argument('--check', action='store_true', help='only check build, layout and instructions')
     args = parser.parse_args()
     try:

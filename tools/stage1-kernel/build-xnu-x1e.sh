@@ -80,7 +80,7 @@ X_CFLAGS="$ARM64E_FLAGS -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_SOURCE_PTHREAD=0 -DXNU
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   X_CFLAGS+=" -DX1E_ANE_COMPAT=1"
 fi
-if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 ]]; then
+if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 || "${X1E_KC_PROFILE:-legacy}" == 26C62 ]]; then
   X_CFLAGS+=" -DX1E_KC_26C60=1"
 fi
 LDX="-Wl,-no_fixup_chains -Wl,-threaded_starts_section"

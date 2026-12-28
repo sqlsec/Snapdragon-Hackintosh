@@ -16,6 +16,57 @@ import struct
 import zlib
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
+BOARD_PROFILE_FILE = Path(__file__).resolve().parents[2] / "boards/yoga-83ed/board.toml"
+
+
+def load_board_profiles(path: Path | None = None) -> dict[str, dict]:
+    path = Path(path or BOARD_PROFILE_FILE)
+    if tomllib is None:
+        raise SystemExit("Python 3.11+ (tomllib) is required to read boards/yoga-83ed/board.toml")
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema") != 1 or data.get("board") != "yoga-83ed":
+        raise ValueError(f"{path}: unsupported board profile schema/board")
+    profiles = {}
+    for raw in data.get("profile", []):
+        ident = str(raw.get("id", "")).strip()
+        if not ident or ident in profiles:
+            raise ValueError(f"{path}: missing or duplicate profile id: {ident!r}")
+        memory_gib = int(raw["memory_gib"])
+        base = int(str(raw["dram_base"]), 0)
+        size = int(str(raw["dram_size"]), 0)
+        end = int(str(raw["dram_end"]), 0)
+        if memory_gib <= 0 or base <= 0 or size <= 0 or end <= base:
+            raise ValueError(f"{path}: invalid memory profile {ident}")
+        if base + size != end:
+            raise ValueError(f"{path}: {ident}: dram_base + dram_size != dram_end")
+        if size > memory_gib * (1 << 30):
+            raise ValueError(f"{path}: {ident}: dram_size exceeds physical memory_gib")
+        profiles[ident] = {
+            "id": ident,
+            "memory_gib": memory_gib,
+            "dram_base": base,
+            "dram_size": size,
+            "dram_end": end,
+            "window_gib_default": int(raw.get("darwinboot_window_gib_default", 8)),
+            "status": str(raw.get("status", "")),
+        }
+    if not profiles:
+        raise ValueError(f"{path}: no [[profile]] entries")
+    return profiles
+
+
+def load_board_profile(profile_id: str = "83ed-32", path: Path | None = None) -> dict:
+    profiles = load_board_profiles(path)
+    try:
+        return profiles[profile_id]
+    except KeyError as that:
+        raise ValueError(f"unknown YOGA board profile {profile_id!r}; known: {', '.join(sorted(profiles))}") from that
+
 
 def adt_node(name: str, properties=(), children=()) -> bytes:
     props = [("name", name.encode("ascii") + b"\0"), *properties]
@@ -178,8 +229,14 @@ def parse_mpidrs(text: str) -> list[int]:
 def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
               display_gamut: str = "", ecore_count: int = _DEFAULT_PROFILE["ecore_count"], identity: str = "Mac17,9", root_model: str = "",
               dram_base: int = _DEFAULT_PROFILE["dram_base"], dram_size: int = _DEFAULT_PROFILE["dram_size"],
-              mpidrs=_DEFAULT_PROFILE["mpidrs"]) -> bytes:
+              mpidrs=_DEFAULT_PROFILE["mpidrs"], board_profile: str = "") -> bytes:
     ident = IDENTITIES[identity]
+    if board_profile:
+        bp = load_board_profile(board_profile)
+        if dram_base == _DEFAULT_PROFILE["dram_base"]:
+            dram_base = bp["dram_base"]
+        if dram_size == _DEFAULT_PROFILE["dram_size"]:
+            dram_size = bp["dram_size"]
     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
         raise ValueError("DarwinBoot window must be 1..30 GiB")
     if dram_base < MIN_HIGH_DRAM_BASE:
@@ -410,7 +467,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ],
     )
     devices = [intc_node, gpu_node, kbd_node, tpd_node, ts_node, bt_node]
-    if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+    if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control", "26C62", "26C62-control"):
         devices.append(adt_node(
             "ane",
             properties=[
@@ -532,6 +589,8 @@ def main():
     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
     parser.add_argument("--soc", choices=sorted(SOC_PROFILES), default=DEFAULT_SOC,
                         help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
+    parser.add_argument("--board-profile", default="",
+                        help="Optional YOGA board memory profile from boards/yoga-83ed/board.toml (e.g. 83ed-32 or 83ed-16)")
     parser.add_argument("--ecore-count", type=int, default=None,
                         help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default: profile value)")
     parser.add_argument("--dram-base", type=lambda s: int(s, 0), default=None,
@@ -551,10 +610,16 @@ def main():
     dram_base = prof["dram_base"] if args.dram_base is None else args.dram_base
     dram_size = prof["dram_size"] if args.dram_size is None else args.dram_size
     mpidrs = prof["mpidrs"] if args.mpidrs is None else args.mpidrs
+    if args.board_profile:
+        bp = load_board_profile(args.board_profile)
+        if args.dram_base is None:
+            dram_base = bp["dram_base"]
+        if args.dram_size is None:
+            dram_size = bp["dram_size"]
     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
     adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
                           display_gamut=args.display_gamut, ecore_count=ecore_count, identity=args.identity, root_model=args.root_model,
-                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs)
+                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs, board_profile=args.board_profile)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(adt_bytes)
     print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity})")

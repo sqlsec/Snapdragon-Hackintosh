@@ -1,0 +1,18 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31410,6 +31410,12 @@
+ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+     switch (gpuFamily) {
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+         case MTLGPUFamilyCommon3:
++        // X1E: Apple1..Apple3 match OPP fcb6437d: Core Image's CIMetalDeviceIsSupported
++        // needs Apple2 and QuartzCore's batching path assumes Apple3. Apple4+ (imageblock
++        // tile memory / pixel interlock) stay NO; Metal3 remains opt-in below.
++        case MTLGPUFamilyApple1:
++        case MTLGPUFamilyApple2:
++        case MTLGPUFamilyApple3:
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         case MTLGPUFamilyMac1:

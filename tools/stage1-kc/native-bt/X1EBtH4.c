@@ -34,6 +34,7 @@
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS    0x2041u
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE    0x2042u
 #define QCA_OP_EDL_PATCH                 0xFC00u
+#define BCM_OP_LE_META_VSC               0xFCE9u
 #define BCM_OP_CREATE_MULTI_ADV_INST     0xFD48u
 
 // Bluetooth Core Spec v5.4 Vol 4 Part E §7.8.10/§7.8.64:
@@ -206,6 +207,7 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
 {
     clear_vsc_rules_locked(h4);
     h4->vsc_default_action = X1E_BT_VSC_ACT_SYNTH;
+    h4->le_meta_adv_remaining = 0x7Fu;
     // Unknown vendor-specific commands return status=0x01 (Unknown HCI Command) so Apple's
     // Broadcom parsers skip payload reads cleanly and fall back to standard HCI commands.
     h4->vsc_default_status = 0x01u;
@@ -425,6 +427,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->coex_fsm = COEX_FSM_IDLE;
             h4->coex_wait_opcode = 0u;
             h4->coex_hold_tx_len = 0u;
+            h4->le_meta_adv_remaining = 0x7Fu;
         } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             h4->random_addr_set = true;
         } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST && plen >= 7u) {
@@ -490,6 +493,8 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             bool found = false;
             uint8_t def_act = X1E_BT_VSC_ACT_SYNTH;
             uint8_t def_st = 0x00u;
+            uint8_t le_meta_payload[X1E_BT_H4_VSC_PAYLOAD_MAX];
+            size_t le_meta_len = 0u;
 
             h4_lock_rules(h4);
             def_act = h4->vsc_default_action;
@@ -510,9 +515,48 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                     format_hex(frame + 4, plen, 16u, hex, sizeof(hex));
                     h4_trace(h4, "TX VSC op=0x%04x len=%u [%s] PASS\n", opcode, plen, hex);
                 } else {
-                    const uint8_t st = found ? matched.status : def_st;
+                    uint8_t st = found ? matched.status : def_st;
                     const uint8_t *pl = found ? matched.payload : NULL;
-                    const size_t pl_len = found ? matched.payload_len : 0u;
+                    size_t pl_len = found ? matched.payload_len : 0u;
+                    if (!found && opcode == BCM_OP_LE_META_VSC && plen >= 1u) {
+                        const uint8_t sub = frame[4];
+                        st = 0x00u;
+                        le_meta_payload[le_meta_len++] = sub;
+                        switch (sub) {
+                        case 0x01u: /* BD_VSC_LE_META_ENA_FEATURES */
+                        case 0x03u: /* REMV_IRK_FROM_LIST / remove matching rule */
+                            break;
+                        case 0x02u: /* ADD_ADV_MATCHING_RULE / ADD_IRK_TO_LIST */
+                            le_meta_payload[le_meta_len++] = h4->le_meta_adv_remaining;
+                            if (h4->le_meta_adv_remaining)
+                                h4->le_meta_adv_remaining--;
+                            break;
+                        case 0x05u: /* BD_VSC_LE_META_ADV_PCF_FEATURE_SEL */
+                            le_meta_payload[le_meta_len++] = 0x00u;
+                            break;
+                        case 0x07u: /* BD_VSC_LE_META_ADV_PCF_SERVICE_UUID */
+                        case 0x50u:
+                            le_meta_payload[le_meta_len++] = 0x02u;
+                            le_meta_payload[le_meta_len++] = 0x08u;
+                            break;
+                        case 0x1eu: /* BD_VSC_LE_META_RESET_ADV_MATCHING_RULES */
+                            h4->le_meta_adv_remaining = 0x64u;
+                            le_meta_payload[le_meta_len++] = 0x64u;
+                            le_meta_payload[le_meta_len++] = 0x64u;
+                            break;
+                        case 0x20u: /* RESET_ZONE_MONITOR_FEAT */
+                        case 0x35u: /* CONFIG_ADV_MATCHING_ADDRESS_LIST */
+                        case 0x37u: /* ADD_ADV_MATCHING_RULE_ENHANCED */
+                            break;
+                        case 0x32u: /* unsupported on Apple's Broadcom controller */
+                        default:
+                            st = 0x11u; /* Unsupported Feature or Parameter Value */
+                            break;
+                        }
+                        pl = le_meta_payload;
+                        pl_len = le_meta_len;
+                        h4->stats.le_meta_shimmed++;
+                    }
                     h4->stats.vsc_shimmed++;
                     h4->stats.last_vsc_opcode = opcode;
                     char hex[64];
@@ -778,6 +822,7 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_fsm = COEX_FSM_IDLE;
     h4->coex_wait_opcode = 0u;
     h4->coex_hold_tx_len = 0u;
+    h4->le_meta_adv_remaining = 0x7Fu;
 }
 
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)

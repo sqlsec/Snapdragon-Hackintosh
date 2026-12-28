@@ -37,6 +37,26 @@ static void testSpeedBinDecode()
     assert(opp == 11u);
 }
 
+static void testFinalGpuOppClamp()
+{
+    // Boot/wake startup votes must not cross a low thermal/LPM cap.
+    assert(x1e_dcvs::finalGpuOpp(11u, 11u, 2) == 2u);
+    assert(x1e_dcvs::finalGpuOpp(13u, 11u, 2) == 2u);
+    assert(x1e_dcvs::finalGpuOpp(6u, 11u, 2) == 2u);
+    // Requests below the cap are preserved; the safety floor still applies.
+    assert(x1e_dcvs::finalGpuOpp(1u, 11u, 9) == 1u);
+    assert(x1e_dcvs::finalGpuOpp(0u, 11u, 9) == 1u);
+    // The fuse/OC allowed maximum remains an independent upper boundary.
+    assert(x1e_dcvs::finalGpuOpp(13u, 11u, -1) == 11u);
+    assert(x1e_dcvs::finalGpuOpp(13u, 11u, 13) == 11u);
+    assert(x1e_dcvs::finalGpuOpp(12u, 10u, 12) == 10u);
+    // A thermal cap below the safety floor is not raised to the floor.
+    assert(x1e_dcvs::finalGpuOpp(5u, 11u, 0) == 0u);
+    // Out-of-range request/allowed values clamp to the OPP table top.
+    assert(x1e_dcvs::finalGpuOpp(99u, 99u, -1) == 13u);
+    assert(x1e_dcvs::finalGpuOpp(99u, 13u, 13) == 13u);
+}
+
 static void testTlbBatchQueue()
 {
     x1e_gpu::TlbBatchQueue<DummyMd> q{};
@@ -167,6 +187,7 @@ static void testDcvsSwapFloorAllowsDownscaleFromHighOpp()
 int main()
 {
     testSpeedBinDecode();
+    testFinalGpuOppClamp();
     testTlbBatchQueue();
     testDcvsPolicyBounds();
     testDcvsSwapFloorAllowsDownscaleFromHighOpp();

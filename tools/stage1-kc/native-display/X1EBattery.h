@@ -6,10 +6,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "X1EBatteryPolicy.h"
+#include "X1EPld.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -45,6 +47,7 @@ static constexpr uint32_t kNotifBatStatus   = 0x80u;
 static constexpr uint32_t kNotifBatInfo     = 0x81u;
 static constexpr uint32_t kNotifChargeState = 0x83u;
 static constexpr uint32_t kNominalVoltageMv = 7720u;
+static constexpr uint64_t kPackNominalHealthMetric = 1ULL << 10;
 static constexpr uint32_t kOpUcsiRead       = 0x11u;
 static constexpr uint32_t kOpUcsiWrite      = 0x12u;
 static constexpr uint32_t kOpUcsiNotify     = 0x13u;
@@ -200,7 +203,7 @@ struct __attribute__((packed)) BattStatusPayload {
     uint32_t battery_voltage;     // mV
     uint32_t power_state;         // BIT(0)=online, BIT(1)=discharging, BIT(2)=charging
     uint32_t charging_source;     // 1=AC, 2=USB, 3=Wireless
-    uint32_t temperature;         // tenths of Kelvin
+    int32_t  temperature;         // signed hundredths of a degree Celsius
 };
 
 struct BattSnapshot {
@@ -217,7 +220,11 @@ struct BattSnapshot {
     uint32_t voltageMv;
     uint32_t powerState;
     uint32_t chgSource;
-    uint32_t tempDeciK;
+    int32_t tempCentiC;
+    // Latest valid X1E PLD 1000 ms ring sample (mW per x1e_pld::Channel).
+    bool pldValid;
+    uint64_t pldStamp;
+    uint32_t pldPowerMw[x1e_pld::kChannels];
     char model[129];
     char serialNumber[129];
     char batteryType[129];
@@ -251,10 +258,11 @@ struct BattSnapshot {
     bool limitHeld;
 };
 
-static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit)
+static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit, uint32_t designMv = 0u)
 {
+    const uint32_t mv = (designMv >= 5000u) ? designMv : kNominalVoltageMv;
     return powerUnit == 0u
-        ? static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / kNominalVoltageMv)
+        ? static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / mv)
         : value;
 }
 
@@ -284,21 +292,37 @@ static inline bool dictionarySetBool(OSDictionary *dictionary, const char *key, 
 
 static inline OSDictionary *createBatteryData(const BattSnapshot &s)
 {
-    OSDictionary *data = OSDictionary::withCapacity(12);
+    OSDictionary *data = OSDictionary::withCapacity(16);
     if (!data) return nullptr;
-    const uint32_t remaining = capacityMah(s.curCap, s.powerUnit);
-    const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit);
-    const uint32_t design = capacityMah(s.designCap, s.powerUnit);
+    const uint32_t mvNow = (s.voltageMv >= 5000u) ? s.voltageMv :
+                           (s.designMv >= 5000u ? s.designMv : kNominalVoltageMv);
+    // powerUnit==0(mWh) 且 designMv==0 时必须使用固定标称电压换算 mAh，
+    // 禁止用实时电压 mvNow 作分母（防止拔电电压跌落导致 mAh 反向虚涨、低估真实耗电）
+    const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : kNominalVoltageMv;
+    const uint32_t remaining = capacityMah(s.curCap, s.powerUnit, divMv);
+    const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit, divMv);
+    const uint32_t design = capacityMah(s.designCap, s.powerUnit, divMv);
+    const uint32_t toEmptyMin = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
     bool ok = dictionarySetString(data, "Serial", s.stableSerial[0] ? s.stableSerial : "X1E-BATTERY") &&
         dictionarySetNumber(data, "RemainingCapacity", remaining) &&
+        dictionarySetNumber(data, "AppleRawCurrentCapacity", remaining) &&
         dictionarySetNumber(data, "MaxCapacity", maximum) &&
         dictionarySetNumber(data, "AppleRawMaxCapacity", maximum) &&
         dictionarySetNumber(data, "DesignCapacity", design) &&
-        dictionarySetNumber(data, "Voltage", s.voltageMv) &&
-        dictionarySetNumber(data, "AverageCurrent", static_cast<int32_t>(s.amperageMa)) &&
-        dictionarySetNumber(data, "CycleCount", s.cycleCount) &&
         dictionarySetNumber(data, "NominalChargeCapacity", maximum) &&
+        dictionarySetNumber(data, "StateOfCharge", s.percent) &&
+        dictionarySetNumber(data, "Voltage", mvNow) &&
+        dictionarySetNumber(data, "AverageCurrent", static_cast<int32_t>(s.amperageMa)) &&
+        dictionarySetNumber(data, "InstantAmperage", static_cast<int32_t>(s.amperageMa)) &&
+        dictionarySetNumber(data, "CycleCount", s.cycleCount) &&
+        dictionarySetNumber(data, "FullyCharged", s.full ? 1 : 0) &&
+        dictionarySetNumber(data, "AvgTimeToEmpty", toEmptyMin) &&
         dictionarySetNumber(data, "PermanentFailureStatus", 0);
+    if (ok) {
+        int32_t tempCentiC = 0;
+        if (x1e_batt_policy::decodeTempCentiC(s.tempCentiC, &tempCentiC))
+            ok = dictionarySetNumber(data, "Temperature", static_cast<int64_t>(tempCentiC));
+    }
     if (!ok) {
         data->release();
         return nullptr;
@@ -362,9 +386,13 @@ public:
         setFlag("FullyCharged", s.full);
         setFlag("AppleRawExternalConnected", s.external);
         setNum("InstantAmperage", s.amperageMa);
-        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s.powerUnit);
-        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s.powerUnit);
-        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s.powerUnit);
+        const uint32_t mvNow = (s.voltageMv >= 5000u) ? s.voltageMv :
+                               (s.designMv >= 5000u ? s.designMv : x1e_batt::kNominalVoltageMv);
+        const uint32_t divMv = (s.designMv >= 5000u) ? s.designMv : mvNow;
+        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s.powerUnit, divMv);
+        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s.powerUnit, divMv);
+        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s.powerUnit, divMv);
+        setFlag("built-in", true);
         if (rawFullMah > 0) {
             setNum("AppleRawCurrentCapacity", rawCurMah);
             setNum("AppleRawMaxCapacity", rawFullMah);
@@ -373,8 +401,19 @@ public:
         if (rawDesMah > 0) {
             setNum(kIOPMPSDesignCapacityKey, rawDesMah);
         }
-        if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
-            setNum("Temperature", (int64_t)s.tempDeciK * 10);
+        int32_t tempCentiC = 0;
+        if (x1e_batt_policy::decodeTempCentiC(s.tempCentiC, &tempCentiC)) {
+            setNum("Temperature", tempCentiC);
+        }
+        if (rawDesMah > 0u && rawFullMah > 0u) {
+            const bool lowCap = (rawFullMah * 100u) < (rawDesMah * 80u);
+            setNum(kIOPMPSBatteryHealthKey, lowCap ? kIOPMFairValue : kIOPMGoodValue);
+        }
+        clock_sec_t sec = 0;
+        clock_usec_t usec = 0;
+        clock_get_calendar_microtime(&sec, &usec);
+        if (sec > 0) {
+            setNum("UpdateTime", sec);
         }
         const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
         const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
@@ -386,7 +425,13 @@ public:
         setNum("PermanentFailureStatus", 0);
         setNum("FeatureFlags", 1024);
         if (s.stableSerial[0]) setString("Serial", s.stableSerial);
-        if (s.model[0]) setString("DeviceName", s.model);
+        if (s.model[0]) {
+            setString("DeviceName", s.model);
+            setString(kIOPMPSModelKey, s.model);
+        } else {
+            setString("DeviceName", "Yoga Slim 7x");
+            setString(kIOPMPSModelKey, "Yoga Slim 7x");
+        }
         if (s.manufacturer[0]) setString("Manufacturer", s.manufacturer);
         if (s.manufactureDate) setNum("ManufactureDate", s.manufactureDate);
 
@@ -394,6 +439,25 @@ public:
         if (batteryData) {
             setDictionary("BatteryData", batteryData);
             batteryData->release();
+        }
+        if (s.statusValid || s.pldValid) {
+            const x1e_batt_policy::PowerTelemetry t = x1e_batt_policy::computePowerTelemetry(
+                s.external, s.pldValid,
+                s.pldValid ? s.pldPowerMw[x1e_pld::UsbIn] : 0u,
+                s.voltageMv, s.amperageMa);
+            OSDictionary *telemetry = OSDictionary::withCapacity(5);
+            if (telemetry) {
+                const bool ok =
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemVoltageIn", t.systemVoltageInMv, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemCurrentIn", t.systemCurrentInMa, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemPowerIn", static_cast<int64_t>(t.systemPowerInMw), 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "BatteryPower", t.batteryPowerMw, 64u) &&
+                    x1e_batt::dictionarySetNumber(telemetry, "SystemLoad", static_cast<int64_t>(t.systemLoadMw), 64u);
+                if (ok) setDictionary("PowerTelemetryData", telemetry);
+                telemetry->release();
+            }
+        } else {
+            removePSKey("PowerTelemetryData");
         }
         OSDictionary *chargerData = OSDictionary::withCapacity(4);
         if (chargerData) {
@@ -465,7 +529,7 @@ class AppleSmartBatteryPack : public IOService {
 public:
     void publishSnapshot(const x1e_batt::BattSnapshot &s) {
         setProperty("ID", 0ULL, 32u);
-        setProperty("FeatureFlags", 1024ULL, 32u);
+        setProperty("FeatureFlags", x1e_batt::kPackNominalHealthMetric, 64u);
         OSDictionary *batteryData = x1e_batt::createBatteryData(s);
         if (batteryData) {
             setProperty("BatteryData", batteryData);

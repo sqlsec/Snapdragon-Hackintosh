@@ -151,6 +151,21 @@ def populate_build_tree(base: Path, *, tag: bytes = b"v1", with_addon: bool = Tr
     return efi_dir, cfg
 
 
+def test_kc_profile_resolution():
+    efi = Path("/tmp/x1e-efi")
+    assert MOD.resolve_kc_dir(efi, "legacy") == efi
+    for profile in ("26C60", "26C60-control", "26C62", "26C62-control"):
+        assert MOD.resolve_kc_dir(efi, profile) == MOD.ROOT / "build" / "xnu-x1e" / profile / "efi"
+    try:
+        MOD.resolve_kc_dir(efi, "26D1")
+    except MOD.UpdateError as error:
+        assert "26C62" in str(error)
+    else:
+        raise AssertionError("unknown kernel collection profile must be rejected")
+    args = MOD.build_parser().parse_args(["esp", "--esp", str(efi), "--kc-profile", "26C62"])
+    assert args.kc_profile == "26C62"
+
+
 def test_preflight_validators():
     # 1. PE32+ check
     MOD.verify_pe_arm64(make_arm64_pe(), "UniXNU.efi")
@@ -1032,6 +1047,7 @@ def test_darwin_codesign_idempotence():
 
 
 if __name__ == "__main__":
+    test_kc_profile_resolution()
     test_preflight_validators()
     test_esp_readonly_delta_rotation_and_rollback()
     test_interrupted_kc_adt_update_and_retry()

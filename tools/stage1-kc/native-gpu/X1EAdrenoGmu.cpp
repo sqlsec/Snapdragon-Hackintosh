@@ -12,6 +12,8 @@
 #include "X1EGpuDcvsPolicy.h"
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
+#include "X1EProtection.h"
+#include "X1EDvfsTelemetry.h"
 #include "X1EPlatformShared.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -21,11 +23,17 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <stdarg.h>
 
 extern "C" {
 extern const uint8_t x1e_gmu_fw[];
 extern const uint32_t x1e_gmu_fw_size;
 extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+extern volatile uint64_t x1e_cpu_peak_update_ns;
+extern volatile uint32_t x1e_protect_boost_allowed;
+extern volatile uint32_t x1e_protect_experiment_stopped;
+extern volatile uint32_t x1e_protect_generation;
+extern void (*x1e_gpu_dcvs_kick)(void);
 }
 
 namespace {
@@ -50,12 +58,21 @@ static constexpr IOPhysicalAddress kSmmuPhys     = 0x03DA0000ULL;
 static constexpr uint32_t          kSmmuBytes    = 0x40000u;
 static constexpr IOPhysicalAddress kPdcPhys      = 0x0B280000ULL;
 static constexpr uint32_t          kPdcBytes     = 0x10000u;
+static constexpr IOPhysicalAddress kGccGpuPhys   = 0x00171000ULL;
+static constexpr uint32_t          kGccGpuBytes  = 0x1000u;
 
 static constexpr uint32_t kGmuGpuDelta = 0x6A000u; // 0x03d6a000 - 0x03d00000
 static constexpr uint32_t kGmuChipId   = 0x07050001u; // X1-85 (C512v2)
 
-// GPUCC GX GDSCR offset
-static constexpr uint32_t kCcGxGdscr   = 0x905Cu;
+// GPUCC & GCC clock offsets for M3/R4.0 system sleep clock gating
+static constexpr uint32_t kCcDemetCbcr        = 0x900Cu;
+static constexpr uint32_t kCcGxGdscr          = 0x905Cu;
+static constexpr uint32_t kCcCxGdscr          = 0x9108u;
+static constexpr uint32_t kCcCxGmuCbcr        = 0x913Cu;
+static constexpr uint32_t kCcCxoCbcr          = 0x9144u;
+static constexpr uint32_t kCcHubCxIntCbcr     = 0x9148u;
+static constexpr uint32_t kGccMemnocGfxOff    = 0x010u;
+static constexpr uint32_t kGccDdrssGpuAxiOff  = 0x15Cu;
 
 // GPU register dword offsets (relative to 0x03d00000)
 static constexpr uint32_t kRegRbbmStatus   = 0x0210u;
@@ -92,6 +109,8 @@ static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
 static constexpr uint32_t kGmuAoHostIntrClr       = 0x23B04u;
 static constexpr uint32_t kGmuAoHostIntrStatus    = 0x23B05u;
 static constexpr uint32_t kGmuAoHostIntrMask      = 0x23B06u;
+static constexpr uint32_t kGmuRsccControlReq      = 0x23B07u;
+static constexpr uint32_t kGmuRsccControlAck      = 0x23B08u;
 static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
@@ -375,8 +394,19 @@ struct __attribute__((packed)) HfiBwTableMsg {
 
 // Retained global state so GMU SMMU tables and buffers stay pinned for boot lifetime
 struct GmuBringupState {
-    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc;
+    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc, gccGpu;
     volatile uint32_t *gpuccVa = nullptr;
+    bool sleepClksGated = false;
+    bool rsccStopped = false;
+    uint64_t rsccStopOk = 0;
+    uint64_t rsccStopFail = 0;
+    uint64_t rsccStartOk = 0;
+    uint64_t rsccStartFail = 0;
+    uint32_t rsccLastStatus0 = 0;
+    uint32_t rsccLastAck = 0;
+    bool cxGdscHwSet = false;
+    uint32_t cxGdscSaved = 0;
+    uint32_t cxGdscSleepVal = 0;
     PageTableArena pt;
     GmuBuf icache, dummy, debug, log, hfi;
     uint32_t hfiSeq = 0;
@@ -411,6 +441,16 @@ struct GmuBringupState {
     volatile uint32_t fuseSafeMaxOpp = 11u;
 };
 static GmuBringupState gGmu;
+
+// R0 read-only diagnostics for the GMU DCVS thread (single writer = DCVS thread).
+static x1e_diag::SnapshotCell<x1e_diag::GpuDecisionRecord> gGpuDiagCell = {};
+static x1e_diag::GpuDecisionRecord gGpuDiagWork = {};
+static x1e_diag::GpuDiagCounters gGpuDiagCounters = {};
+static x1e_diag::ResidencyTracker gGpuResidency = {};
+static bool gGpuResidencyReady = false;
+static uint32_t gGpuResidencyGen = 0;
+static uint64_t gGpuDiagLastPublishNs = 0;
+static uint64_t gGpuDiagLastNowNs = 0;
 
 // ---------------------------------------------------------------------------
 // Step 1: Program GPU SMMU Bank 1 / ASID 1 / SMR[2] -> GMU SID 5
@@ -1107,8 +1147,8 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     if (!hfiSendAndWaitAck(10u, &hfiStart, sizeof(hfiStart), "START", verbose)) return false;
 
     const uint32_t maxAllowed = computeMaxAllowedOpp();
-    if (gpuOpp < kMinSafeOpp) gpuOpp = kMinSafeOpp;
-    if (gpuOpp > maxAllowed) gpuOpp = maxAllowed;
+    const int32_t thermalCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_ACQUIRE);
+    gpuOpp = x1e_dcvs::finalGpuOpp(gpuOpp, maxAllowed, thermalCap);
     uint32_t bwIdx = bwIndexForOpp(gpuOpp);
     if (verbose) {
         IOLog("[x1e-gpu] Voting GX OPP idx=%u (%u MHz, lvl=%u) BW idx=%u (%u KB/s)\n",
@@ -1162,6 +1202,7 @@ static bool sendHfiStartupAndPowerGx(volatile uint32_t *gpuccVa)
     if (!buildAndCacheHfiTables())
         return false;
     const uint32_t maxAllowed = computeMaxAllowedOpp();
+    const int32_t thermalCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_ACQUIRE);
     uint32_t gpuOpp = (maxAllowed < kMaxSafeOpp) ? maxAllowed : kMaxSafeOpp;
     PE_parse_boot_argn("x1e-gpu-opp", &gpuOpp, sizeof(gpuOpp));
     if (gpuOpp < kMinSafeOpp) {
@@ -1173,6 +1214,12 @@ static bool sendHfiStartupAndPowerGx(volatile uint32_t *gpuccVa)
         IOLog("[x1e-gpu] x1e-gpu-opp=%u clamped to allowed max %u (%u MHz)\n",
               gpuOpp, maxAllowed, kGpuOpps[maxAllowed].khz / 1000u);
         gpuOpp = maxAllowed;
+    }
+    const uint32_t finalBootOpp = x1e_dcvs::finalGpuOpp(gpuOpp, maxAllowed, thermalCap);
+    if (finalBootOpp != gpuOpp) {
+        IOLog("[x1e-gpu] x1e-gpu-opp=%u clamped to thermal/LPM cap %u (%u MHz)\n",
+              gpuOpp, finalBootOpp, kGpuOpps[finalBootOpp].khz / 1000u);
+        gpuOpp = finalBootOpp;
     }
     if (!sendStartupHfiAndOobGx(gGmu.gpuccVa, gpuOpp, true))
         return false;
@@ -1197,12 +1244,16 @@ static uint64_t readGmuBusyTicks()
     return (static_cast<uint64_t>(hi2) << 32) | lo;
 }
 
-static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
+// Final GPU send-time clamp + HFI vote. Re-reads the thermal/LPM ceiling and
+// the fuse/OC maximum in the serialized DCVS caller context; returns the actual
+// level that was sent and acknowledged so cur/statistics never use the
+// pre-clamp request. A failed ACK leaves cur and statistics unchanged.
+static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx,
+                       uint32_t *outOpp, uint32_t *outBw)
 {
     if (!gGmu.hfiReady) return false;
-    const uint32_t maxAllowed = computeMaxAllowedOpp();
-    if (oppIdx < kMinSafeOpp) oppIdx = kMinSafeOpp;
-    if (oppIdx > maxAllowed) oppIdx = maxAllowed;
+    const int32_t thermalCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_ACQUIRE);
+    oppIdx = x1e_dcvs::finalGpuOpp(oppIdx, computeMaxAllowedOpp(), thermalCap);
     uint32_t bwIdx = bwIndexForOpp(oppIdx);
     if (bwIdx < minBwIdx)
         bwIdx = minBwIdx;
@@ -1213,6 +1264,8 @@ static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
         return false;
     __atomic_store_n(&gGmu.curOpp, oppIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, bwIdx, __ATOMIC_RELEASE);
+    if (outOpp) *outOpp = oppIdx;
+    if (outBw) *outBw = bwIdx;
     return true;
 }
 
@@ -1228,6 +1281,13 @@ static void sleepDcvsSliceMs(uint32_t ms)
 static void wakeupDcvsThread()
 {
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)));
+}
+
+// Cross-kext protection kick: X1EGopDisplay calls this exported hook (0037)
+// when a cap tightens so the DCVS loop wakes before its next 10 ms tick.
+static void x1eGpuDcvsKick()
+{
+    wakeupDcvsThread();
 }
 
 static void gpuDcvsThread(void *, wait_result_t)
@@ -1299,30 +1359,44 @@ static void gpuDcvsThread(void *, wait_result_t)
     x1e_dcvs::X1EDcvsState dcvsState = {};
     dcvsState.curOpp = cur;
     dcvsState.idleSinceNs = startNs;
+    uint32_t prevEffMaxOpp = 0u;
 
     for (;;) {
         sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
 
+        const uint64_t loopNow = mach_absolute_time();
+        uint64_t loopNowNs = 0;
+        absolutetime_to_nanoseconds(loopNow, &loopNowNs);
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
-        const bool isSlumbering = x1eGpuIsSlumbering();
         if (isSleeping) {
-            if (isSlumbering)
-                continue;
-            // Ensure slumber during system sleep transitions if not already collapsed
-            if (x1eGpuTryEnterSlumber(true)) {
-                cur = 0u;
-                __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
+            uint64_t sleepDtNs = 0;
+            if (loopNow >= lastT)
+                absolutetime_to_nanoseconds(loopNow - lastT, &sleepDtNs);
+            lastT = loopNow;
+            const uint32_t sleepGen = __atomic_load_n(&x1e_protect_generation, __ATOMIC_ACQUIRE);
+            if (!gGpuResidencyReady) {
+                x1e_diag::residencyInit(gGpuResidency);
+                x1e_diag::residencyBeginGeneration(gGpuResidency, sleepGen + 1u, loopNowNs);
+                gGpuResidencyReady = true;
+                gGpuResidencyGen = sleepGen;
             }
+            // Sleep time is accumulated in the current generation; the new
+            // generation is opened only after wake when awake sampling resumes.
+            x1e_diag::residencySleep(gGpuResidency, loopNowNs, sleepDtNs);
+            gGpuDiagLastNowNs = loopNowNs;
+            /* 系统休眠交接期由 PM 协调线程统一进 Slumber，DCVS 线程禁止抢 gCp.lock */
+            cur = 0u;
+            __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
             continue;
         }
+        const bool isSlumbering = x1eGpuIsSlumbering();
 
         const uint64_t act = __atomic_load_n(&gGmu.activityCount, __ATOMIC_RELAXED);
         const uint64_t swap = __atomic_load_n(&gGmu.swapCount, __ATOMIC_RELAXED);
         const uint64_t compute = __atomic_load_n(&gGmu.computeCount, __ATOMIC_RELAXED);
-        const uint64_t now = mach_absolute_time();
-        uint64_t dtNs = 0, nowNs = 0;
+        const uint64_t now = loopNow;
+        uint64_t dtNs = 0, nowNs = loopNowNs;
         absolutetime_to_nanoseconds(now - lastT, &dtNs);
-        absolutetime_to_nanoseconds(now, &nowNs);
         const uint64_t actDelta = (act >= lastAct) ? (act - lastAct) : 0ULL;
         const uint64_t swapDelta = (swap >= lastSwap) ? (swap - lastSwap) : 0ULL;
         const uint64_t computeDelta = (compute >= lastCompute) ? (compute - lastCompute) : 0ULL;
@@ -1347,6 +1421,15 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (tmCap < static_cast<int32_t>(minOpp)) tmCap = static_cast<int32_t>(minOpp);
         if (tmCap > static_cast<int32_t>(dynMaxOpp)) tmCap = static_cast<int32_t>(dynMaxOpp);
         const uint32_t effMaxOpp = static_cast<uint32_t>(tmCap);
+        // R1b: a tightening thermal cap skips hold and resets down hysteresis.
+        const bool capDropped = (prevEffMaxOpp != 0u && effMaxOpp < prevEffMaxOpp);
+        if (capDropped) {
+            dcvsState.holdAfterUp = 0u;
+            dcvsState.downCount = 0u;
+        }
+        prevEffMaxOpp = effMaxOpp;
+        const bool protectBoostAllowed =
+            __atomic_load_n(&x1e_protect_boost_allowed, __ATOMIC_ACQUIRE) != 0u;
         if (rtLock < 0) rtLock = 0;
         if (rtLock > static_cast<int32_t>(effMaxOpp)) rtLock = static_cast<int32_t>(effMaxOpp);
         if (rtTarget < 10) rtTarget = 10;
@@ -1388,16 +1471,22 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
         const bool animActive = (rtAnimOpp > 0 && swapAnimStreak >= 3u &&
                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
-        if ((inputActive || animActive) && ddrFloor != 0)
-            minBwIdx = 8u;
-        if (ddrFloor != 0 &&
-            ((shared && (__atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u ||
-                         __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
-                         __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u)) ||
-             cur >= 9u)) {
-            if (minBwIdx < 8u)
-                minBwIdx = 8u;
-        }
+        // R0: reason bitmap + overlap/removal attribution; stale CPU peak expires.
+        x1e_diag::GpuBwInput bwIn = {};
+        bwIn.ddrFloor = (ddrFloor != 0);
+        bwIn.allowBoost = protectBoostAllowed;
+        bwIn.inputActive = inputActive;
+        bwIn.animActive = animActive;
+        bwIn.nowNs = nowNs;
+        bwIn.cpuPeakUpdateNs = __atomic_load_n(&x1e_cpu_peak_update_ns, __ATOMIC_ACQUIRE);
+        bwIn.cpuPeakPct = shared ? __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) : 0u;
+        bwIn.vpuCount = shared ? __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) : 0u;
+        bwIn.cdspCount = shared ? __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) : 0u;
+        bwIn.curOpp = cur;
+        bwIn.sampleBusyPct = 0u;
+        bwIn.maxCpuPeakAgeNs = 500000000ULL;
+        x1e_diag::GpuBwResult bwRes = x1e_diag::evaluateGpuBw(bwIn);
+        minBwIdx = bwRes.minBwIdx;
 
         const bool ringBusy = x1eGpuRingBusy();
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
@@ -1432,7 +1521,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                     slumberFails = 0;
                     lastBusy = readGmuBusyTicks();
                     cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
-                    if (cur < minOpp) cur = minOpp;
+                    if (cur >= kNumGpuOpps) cur = kMaxSafeOpp;
                     dcvsState.curOpp = cur;
                     dcvsState.idleSinceNs = nowNs;
                     winBusyNs = 0;
@@ -1475,12 +1564,16 @@ static void gpuDcvsThread(void *, wait_result_t)
         winTotalNs += dtNs;
         __atomic_fetch_add(&gGmu.measuredBusyNs, busyNs, __ATOMIC_RELAXED);
 
+        const uint32_t wakeOppEff = protectBoostAllowed ? wakeOpp : minOpp;
+        // Without a valid protection sample no swap floor/boost may be sent.
+        const uint32_t swapFloorEff =
+            x1e_diag::gatedSwapFloorOpp(static_cast<uint32_t>(rtSwapOpp), protectBoostAllowed);
         x1e_dcvs::X1EDcvsParams params = {
             minOpp,
             effMaxOpp,
-            wakeOpp,
+            wakeOppEff,
             static_cast<uint32_t>(rtTarget),
-            static_cast<uint32_t>(rtSwapOpp),
+            swapFloorEff,
             static_cast<uint32_t>(rtLock),
             120000000ULL, // 120 ms swap hold
             80000000ULL,  // 80 ms idle floor
@@ -1494,12 +1587,15 @@ static void gpuDcvsThread(void *, wait_result_t)
             ringBusy
         };
 
+        const uint32_t oldOppBefore = cur;
+        const uint32_t oldBwBefore = __atomic_load_n(&gGmu.curBwIdx, __ATOMIC_RELAXED);
         dcvsState.curOpp = cur;
         x1e_dcvs::X1EDcvsDecision dec = x1e_dcvs::x1eDcvsStep(oppMHz, kNumGpuOpps, params, dcvsState, sample);
-        if (dec.wakeBoosted)
+        if (dec.wakeBoosted && protectBoostAllowed)
             __atomic_add_fetch(&gGmu.dcvsWakeBoosts, 1ULL, __ATOMIC_RELAXED);
 
         uint32_t want = dec.wantOpp;
+        const uint32_t afterBaseFloor = want;
         const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
         // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
@@ -1509,7 +1605,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             lastComputeNs = nowNs;
             hasLastCompute = true;
         }
-        if (cBoost > 0 && rtLock == 0 &&
+        if (protectBoostAllowed && cBoost > 0 && rtLock == 0 &&
             (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && sampleBusyPct >= 45u))) {
             const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
             if (want < floorOpp) {
@@ -1517,14 +1613,19 @@ static void gpuDcvsThread(void *, wait_result_t)
                 dcvsState.downCount = 0u;
             }
         }
-        if (inputActive && rtLock == 0) {
+        const uint32_t afterComputeFloor = want;
+        bool appliedInputFloor = false;
+        if (protectBoostAllowed && inputActive && rtLock == 0) {
             // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
             const uint32_t inputFloor = effMaxOpp;
             if (want < inputFloor) {
                 want = inputFloor;
                 dcvsState.downCount = 0u;
             }
-        } else if (animActive && rtLock == 0) {
+            appliedInputFloor = true;
+        }
+        const uint32_t afterInputFloor = want;
+        if (!appliedInputFloor && protectBoostAllowed && animActive && rtLock == 0) {
             // 5.36: Sustained UI animation (>=25fps for >=30ms, e.g. inertial scroll / Mission Control / Space switch):
             // keep >= 1100 MHz (or 1250 MHz under heavy blur/compositing >= 30% GPU busy) to prevent 90Hz->45Hz drops.
             const uint32_t animFloor = (sampleBusyPct >= 30u)
@@ -1535,26 +1636,85 @@ static void gpuDcvsThread(void *, wait_result_t)
                 dcvsState.downCount = 0u;
             }
         }
-        if (ddrFloor != 0 && sampleBusyPct >= 55u && minBwIdx < 8u)
-            minBwIdx = 8u;
-
+        const uint32_t afterAnimFloor = want;
         want = x1e_dcvs::clampOpp(want, minOpp, effMaxOpp);
-        uint32_t wantBw = bwIndexForOpp(want);
+        // Nominal BW vote for the requested OPP; marginal reason removal is
+        // measured against max(nominal vote, floor), so a nominal vote of 8
+        // (or higher) has zero floor marginal.
+        const uint32_t nominalBw = bwIndexForOpp(want);
+        bwIn.sampleBusyPct = sampleBusyPct;
+        bwIn.nominalBwIdx = nominalBw;
+        bwRes = x1e_diag::evaluateGpuBw(bwIn);
+        minBwIdx = bwRes.minBwIdx;
+        x1e_diag::noteBwReasons(gGpuDiagCounters.bw, bwRes, dtNs);
+
+        uint32_t wantBw = nominalBw;
         if (wantBw < minBwIdx)
             wantBw = minBwIdx;
         if (wantBw >= kNumBwLevels)
             wantBw = kNumBwLevels - 1u;
 
-        if (want != cur || wantBw != __atomic_load_n(&gGmu.curBwIdx, __ATOMIC_RELAXED)) {
-            if (voteGpuOpp(want, minBwIdx)) {
-                dcvsState.holdAfterUp = (want > cur) ? 1u : 0u;
-                cur = want;
+        gGpuDiagWork = {};
+        gGpuDiagWork.dtNs = dtNs;
+        gGpuDiagWork.busyNs = busyNs;
+        gGpuDiagWork.swapDelta = swapDelta;
+        gGpuDiagWork.computeDelta = computeDelta;
+        gGpuDiagWork.ringBusy = ringBusy;
+        gGpuDiagWork.wakeBoosted = dec.wakeBoosted && protectBoostAllowed;
+        gGpuDiagWork.inputActive = protectBoostAllowed && inputActive;
+        gGpuDiagWork.animActive = protectBoostAllowed && animActive;
+        gGpuDiagWork.cpuPeakFresh = bwRes.cpuPeakFresh;
+        gGpuDiagWork.swapAnimStreak = swapAnimStreak;
+        gGpuDiagWork.oldOpp = oldOppBefore;
+        gGpuDiagWork.baseOpp = afterBaseFloor;
+        gGpuDiagWork.afterComputeFloorOpp = afterComputeFloor;
+        gGpuDiagWork.afterInputFloorOpp = afterInputFloor;
+        gGpuDiagWork.afterAnimFloorOpp = afterAnimFloor;
+        gGpuDiagWork.effMaxOpp = effMaxOpp;
+        gGpuDiagWork.nominalBwIdx = nominalBw;
+        gGpuDiagWork.minVoteBwIdx = minBwIdx;
+        gGpuDiagWork.finalVoteBwIdx = wantBw;
+        gGpuDiagWork.oldBwIdx = oldBwBefore;
+        gGpuDiagWork.newBwIdx = oldBwBefore;
+        gGpuDiagWork.finalOpp = cur;
+        gGpuDiagWork.reasonMask = bwRes.reasonMask;
+        gGpuDiagWork.removalDropsMask = bwRes.removalDropsMask;
+
+        bool voteAttempted = false;
+        bool voteOk = false;
+        bool dcvsPaused = false;
+        uint32_t ackOpp = cur;
+        uint32_t ackBw = oldBwBefore;
+        if (want != cur || wantBw != oldBwBefore) {
+            voteAttempted = true;
+            uint32_t vOpp = want;
+            uint32_t vBw = wantBw;
+            if (voteGpuOpp(want, minBwIdx, &vOpp, &vBw)) {
+                voteOk = true;
+                ackOpp = vOpp;
+                ackBw = vBw;
+                dcvsState.holdAfterUp = (ackOpp > oldOppBefore) ? 1u : 0u;
+                cur = ackOpp;
                 dcvsState.curOpp = cur;
                 dcvsState.downCount = 0u;
                 consecutiveFails = 0;
-                __atomic_add_fetch(&gGmu.dcvsChanges, 1ULL, __ATOMIC_RELAXED);
+                const x1e_diag::GpuVoteKind kind =
+                    x1e_diag::classifyGpuVote(oldOppBefore, oldBwBefore, ackOpp, ackBw);
+                if (kind != x1e_diag::GpuVoteKind::kNone) {
+                    // Changes only counts a vote that moved OPP and/or BW (the
+                    // three split buckets must sum to Changes).
+                    __atomic_add_fetch(&gGmu.dcvsChanges, 1ULL, __ATOMIC_RELAXED);
+                    x1e_diag::noteGpuVoteSuccess(kind, gGpuDiagCounters.votes);
+                }
+                gGpuDiagWork.successKind = kind;
+                gGpuDiagWork.finalOpp = ackOpp;
+                gGpuDiagWork.finalVoteBwIdx = ackBw;
+                gGpuDiagWork.newBwIdx = ackBw;
             } else {
+                voteOk = false;
+                gGpuDiagWork.voteRc = -1;
                 __atomic_add_fetch(&gGmu.dcvsFailedVotes, 1ULL, __ATOMIC_RELAXED);
+                gGpuDiagCounters.votes.failed++;
                 if (want >= 12u) {
                     const uint32_t fallbackOpp = want - 1u;
                     const uint32_t fuseSafe = __atomic_load_n(&gGmu.fuseSafeMaxOpp, __ATOMIC_ACQUIRE);
@@ -1567,10 +1727,67 @@ static void gpuDcvsThread(void *, wait_result_t)
                     IOLog("[x1e-gpu] DCVS paused after 3 consecutive HFI vote failures (holding OPP=%u %u MHz)\n",
                           cur, kGpuOpps[cur].khz / 1000u);
                     __atomic_store_n(&gGmu.dcvsEnabled, false, __ATOMIC_RELEASE);
-                    return;
+                    dcvsPaused = true;
+                    gGpuDiagCounters.pauseCount++;
                 }
             }
         }
+        gGpuDiagWork.voteAttempted = voteAttempted;
+        gGpuDiagWork.voteSuccess = voteAttempted && voteOk;
+        gGpuDiagWork.downCount = dcvsState.downCount;
+        gGpuDiagWork.dcvsPaused = dcvsPaused;
+        gGpuDiagWork.consecutiveFails = consecutiveFails;
+
+        // R0 residency: attribute the interval to the previous successful ACKed
+        // request; only a successful vote updates last levels (no-vote = kNone).
+        {
+            x1e_diag::ResidencyEvent ev = x1e_diag::ResidencyEvent::kNone;
+            x1e_diag::ResidencyLevels lv = {};
+            if (voteAttempted) {
+                if (voteOk) {
+                    ev = x1e_diag::ResidencyEvent::kSuccess;
+                    lv.gpuValid = true;
+                    lv.gpuOpp = ackOpp;
+                    lv.gpuBw = ackBw;
+                } else {
+                    ev = x1e_diag::ResidencyEvent::kFailure;
+                }
+            }
+            const uint32_t gen = __atomic_load_n(&x1e_protect_generation, __ATOMIC_ACQUIRE);
+            const uint64_t baseNs = (nowNs >= dtNs) ? (nowNs - dtNs) : nowNs;
+            if (!gGpuResidencyReady) {
+                x1e_diag::residencyInit(gGpuResidency);
+                x1e_diag::residencyBeginGeneration(gGpuResidency, gen + 1u, baseNs);
+                gGpuResidencyReady = true;
+                gGpuResidencyGen = gen;
+            } else if (gen != gGpuResidencyGen) {
+                x1e_diag::residencyBeginGeneration(gGpuResidency, gen + 1u, baseNs);
+                gGpuResidencyGen = gen;
+            }
+            x1e_diag::residencyTick(gGpuResidency, nowNs, dtNs, 0ULL, ev,
+                                    lv.gpuValid ? &lv : nullptr);
+            gGpuDiagWork.resValid = x1e_diag::residencyRead(
+                gGpuResidency, gGpuResidency.current, 0ULL, &gGpuDiagWork.res);
+            gGpuDiagWork.votes = gGpuDiagCounters.votes;
+            gGpuDiagWork.pauses = gGpuDiagCounters.pauseCount;
+            gGpuDiagWork.bw = gGpuDiagCounters.bw;
+            gGpuDiagLastNowNs = nowNs;
+        }
+
+        if (dcvsPaused || gGpuDiagLastPublishNs == 0u || nowNs < gGpuDiagLastPublishNs ||
+            (nowNs - gGpuDiagLastPublishNs) >= 1000000000ULL) {
+            bool published = gGpuDiagCell.publish(gGpuDiagWork, nowNs);
+            if (dcvsPaused) {
+                // Final pause state must be visible even if a reader pins the
+                // alternate slot for a moment; bounded retries only on abort.
+                for (uint32_t r = 0; r < 8u && !published; ++r)
+                    published = gGpuDiagCell.publish(gGpuDiagWork, nowNs);
+            }
+            if (published)
+                gGpuDiagLastPublishNs = nowNs;
+        }
+        if (dcvsPaused)
+            return;
 
         // Update 2-second rolling busy percentage and IORegistry telemetry
         if (winTotalNs >= 2000000000ULL) {
@@ -1592,8 +1809,10 @@ volatile int32_t gX1EGpuDcvsSwapOpp = 9;
 volatile int32_t gX1EGpuAnimOpp = 10;
 volatile int32_t gX1EGpuComputeBoost = 0;
 volatile int32_t gX1EDdrBwFloor = 1;
-volatile int32_t gX1EGpuSlumberMode = 0;
+volatile int32_t gX1EGpuSlumberMode = 1;
 volatile int32_t gX1EGpuSlumberMs = 500;
+volatile int32_t gX1EGpuSleepClkGate = 1;
+volatile int32_t gX1EGpuRsccSleep = 2; /* R2/R4.0: 默认 2=GPU RSCC PDC_SLEEP 撤票 + CX_GDSC HW_CTRL，可用 x1e-gpu-rscc-sleep=0..2 覆盖 */
 volatile int32_t gX1EGpuOcMaxOpp = 0;
 
 uint32_t x1eGmuGetMaxAllowedOpp()
@@ -1726,6 +1945,11 @@ bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback)
               rd32(gGmu.gpuccVa, kCcGxGdscr));
         return false;
     }
+    const uint32_t ackOpp = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
+    if (ackOpp != wakeOpp && ackOpp < kNumGpuOpps) {
+        IOLog("[x1e-gpu] Slumber wake OPP %u clamped to ACK %u (%u MHz)\n",
+              wakeOpp, ackOpp, kGpuOpps[ackOpp].khz / 1000u);
+    }
     enableGmuBusyCounter();
     return true;
 }
@@ -1740,8 +1964,8 @@ bool x1eGmuIsGxPowered()
 
 void x1eGmuPreSystemSleep()
 {
+    /* 仅标记睡眠状态，不唤醒 DCVS 线程以免与 PM 协调线程竞抢 gCp.lock */
     __atomic_store_n(&gGmu.systemSleeping, true, __ATOMIC_RELEASE);
-    wakeupDcvsThread();
 }
 
 void x1eGmuPostSystemWake()
@@ -1750,13 +1974,174 @@ void x1eGmuPostSystemWake()
     wakeupDcvsThread();
 }
 
+bool x1eGmuSystemSleepGateClocks(bool sleep)
+{
+    if (!gGmu.gpuccVa)
+        return false;
+    if (sleep) {
+        if (__atomic_load_n(&gX1EGpuSleepClkGate, __ATOMIC_ACQUIRE) == 0 || gGmu.sleepClksGated)
+            return true;
+        if (x1eGmuIsGxPowered())
+            return false;
+        /* R2: 关时钟前先执行 Linux a6xx_rpmh_stop 序列，通知 GPU RSCC/PDC 进入 sleep 撤销 GPU RPMh 投票 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) != 0 && !gGmu.rsccStopped &&
+            gGmu.gmuCore.va && gGmu.rscc.va) {
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bool stopped = false;
+            uint32_t st0 = 0u;
+            for (unsigned i = 0u; i < 1000u; i++) {
+                st0 = rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u);
+                if ((st0 & (1u << 16)) != 0u) {
+                    stopped = true;
+                    break;
+                }
+                IODelay(10);
+            }
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            gGmu.rsccLastStatus0 = st0;
+            gGmu.rsccStopped = true;
+            if (stopped) {
+                gGmu.rsccStopOk++;
+                IOLog("[x1e-gpu] RSCC PDC sleep ok (status0=%#x)\n", st0);
+            } else {
+                gGmu.rsccStopFail++;
+                IOLog("[x1e-gpu] RSCC PDC sleep timeout (status0=%#x)\n", st0);
+            }
+        }
+        (void)gGmu.gccGpu.open(kGccGpuPhys, kGccGpuBytes);
+        auto clrBit0 = [](volatile uint32_t *base, uint32_t off) {
+            if (!base) return;
+            uint32_t v = rd32(base, off);
+            if (v != 0xFFFFFFFFu && (v & 1u) != 0u)
+                wr32(base, off, v & ~1u);
+        };
+        /* M3: GX 断电且 CM3 复位后关闭非保留时钟分支与 DDR/MEMNOC 投票时钟（保留 CX_GDSC 与 SMMU CB0） */
+        clrBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
+        clrBit0(gGmu.gpuccVa, kCcDemetCbcr);
+        clrBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
+        clrBit0(gGmu.gpuccVa, kCcCxoCbcr);
+        if (gGmu.gccGpu.va) {
+            clrBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
+            clrBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
+        }
+        /* R4.0: mode>=2 时将 GPU_CC CX_GDSC (0x9108) 切入 HW_CTRL 允许硬件随 CX 自动塌陷 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) >= 2 && !gGmu.cxGdscHwSet) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu) {
+                gGmu.cxGdscSaved = cxv;
+                wr32(gGmu.gpuccVa, kCcCxGdscr, cxv | (1u << 1));
+                gGmu.cxGdscSleepVal = rd32(gGmu.gpuccVa, kCcCxGdscr);
+                gGmu.cxGdscHwSet = true;
+            }
+        }
+        gGmu.sleepClksGated = true;
+        return true;
+    }
+
+    if (!gGmu.sleepClksGated)
+        return true;
+    if (gGmu.cxGdscHwSet) {
+        wr32(gGmu.gpuccVa, kCcCxGdscr, gGmu.cxGdscSaved);
+        for (unsigned w = 0u; w < 500u; w++) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu && (cxv & 0x80000000u) != 0u)
+                break;
+            IODelay(2);
+        }
+        gGmu.cxGdscHwSet = false;
+    }
+    auto setBit0 = [](volatile uint32_t *base, uint32_t off) {
+        if (!base) return;
+        uint32_t v = rd32(base, off);
+        if (v != 0xFFFFFFFFu && (v & 1u) == 0u)
+            wr32(base, off, v | 1u);
+    };
+    if (gGmu.gccGpu.va) {
+        setBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
+        setBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
+    }
+    setBit0(gGmu.gpuccVa, kCcCxoCbcr);
+    setBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
+    setBit0(gGmu.gpuccVa, kCcDemetCbcr);
+    setBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
+    for (unsigned w = 0u; w < 500u; w++) {
+        uint32_t cbcr = rd32(gGmu.gpuccVa, kCcCxGmuCbcr);
+        if (cbcr != 0xFFFFFFFFu && (cbcr & 0x80000000u) == 0u)
+            break;
+        IODelay(1);
+    }
+    gGmu.sleepClksGated = false;
+    /* R2: 恢复时钟后执行 Linux a6xx_rpmh_start 序列，将 GPU RSCC/PDC 唤醒回运行态 */
+    if (gGmu.rsccStopped && gGmu.gmuCore.va && gGmu.rscc.va) {
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u << 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        uint32_t ack = 0u;
+        for (unsigned i = 0u; i < 1000u; i++) {
+            ack = gmuRd(gGmu.gmuCore.va, kGmuRsccControlAck);
+            if ((ack & (1u << 1)) != 0u) {
+                acked = true;
+                break;
+            }
+            IODelay(10);
+        }
+        bool idle = false;
+        if (acked) {
+            for (unsigned i = 0u; i < 1000u; i++) {
+                if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u) {
+                    idle = true;
+                    break;
+                }
+                IODelay(10);
+            }
+        }
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        gGmu.rsccLastAck = ack;
+        gGmu.rsccStopped = false;
+        if (acked && idle) {
+            gGmu.rsccStartOk++;
+            IOLog("[x1e-gpu] RSCC PDC wake ok (ack=%#x)\n", ack);
+        } else {
+            gGmu.rsccStartFail++;
+            IOLog("[x1e-gpu] RSCC PDC wake timeout (ack=%#x idle=%d)\n", ack, idle ? 1 : 0);
+        }
+    }
+    return true;
+}
+
+void x1eGmuFormatRsccStats(char *buf, size_t len)
+{
+    if (!buf || len == 0u)
+        return;
+    snprintf(buf, len,
+             "mode=%d stopped=%d stop_ok=%llu stop_fail=%llu start_ok=%llu start_fail=%llu status0=%#x ack=%#x cx_gdsc=%#x(slp=%#x)",
+             __atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE),
+             gGmu.rsccStopped ? 1 : 0,
+             static_cast<unsigned long long>(gGmu.rsccStopOk),
+             static_cast<unsigned long long>(gGmu.rsccStopFail),
+             static_cast<unsigned long long>(gGmu.rsccStartOk),
+             static_cast<unsigned long long>(gGmu.rsccStartFail),
+             gGmu.rsccLastStatus0, gGmu.rsccLastAck,
+             gGmu.gpuccVa ? rd32(gGmu.gpuccVa, kCcCxGdscr) : 0u,
+             gGmu.cxGdscSleepVal);
+}
+
 void x1eGmuStartDcvs()
 {
     uint32_t wantDcvs = 0u;
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
-    uint32_t slumberArg = 0u;
+    uint32_t slumberArg = 1u; /* M3: 实机已验证稳定，默认开启 GX Slumber，可用 x1e-gpu-slumber=0 关闭 */
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
     __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t sleepClkArg = 1u;
+    PE_parse_boot_argn("x1e-gpu-sleep-clk", &sleepClkArg, sizeof(sleepClkArg));
+    __atomic_store_n(&gX1EGpuSleepClkGate, sleepClkArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t rsccSleepArg = 2u;
+    if (PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg)) && rsccSleepArg <= 2u)
+        __atomic_store_n(&gX1EGpuRsccSleep, static_cast<int32_t>(rsccSleepArg), __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;
     if (PE_parse_boot_argn("x1e-gpu-slumber-ms", &slumberMsArg, sizeof(slumberMsArg))) {
         __atomic_store_n(&gX1EGpuSlumberMs,
@@ -1786,6 +2171,8 @@ void x1eGmuStartDcvs()
         IOLog("[x1e-gpu] GPU DCVS skipped (HFI not ready)\n");
         return;
     }
+    // Register the protection kick hook for X1EGopDisplay (kernel-exported).
+    __atomic_store_n(&x1e_gpu_dcvs_kick, x1eGpuDcvsKick, __ATOMIC_RELEASE);
     thread_t thr = nullptr;
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
@@ -1847,4 +2234,136 @@ uint32_t x1eGmuGetCurMHz()
     if (opp > maxAllowed)
         opp = maxAllowed;
     return kGpuOpps[opp].khz / 1000u;
+}
+
+struct X1EGmuDiagOut {
+    char *base;
+    size_t size;
+    size_t len;
+    bool truncated;
+};
+
+__attribute__((format(printf, 2, 3)))
+static void x1eGmuDiagAppend(X1EGmuDiagOut &w, const char *fmt, ...)
+{
+    if (w.truncated || !w.base || w.size == 0u)
+        return;
+    const size_t rem = w.size - w.len;
+    if (rem == 0u) {
+        w.truncated = true;
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(w.base + w.len, rem, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        w.truncated = true;
+        w.base[w.len] = '\0';
+        return;
+    }
+    const size_t nlen = static_cast<size_t>(n);
+    if (nlen >= rem) {
+        w.truncated = true;
+        w.len = w.size - 1u;
+        return;
+    }
+    w.len += nlen;
+}
+
+static void x1eGmuDiagFinish(X1EGmuDiagOut &w)
+{
+    if (!w.base || w.size == 0u)
+        return;
+    if (w.truncated) {
+        static const char kMark[] = "...TRUNCATED";
+        const size_t markLen = sizeof(kMark) - 1u;
+        if (w.size > markLen + 1u) {
+            if (w.len + markLen >= w.size)
+                w.len = w.size - markLen - 1u;
+            for (size_t i = 0; i < markLen; ++i)
+                w.base[w.len + i] = kMark[i];
+            w.len += markLen;
+        } else if (w.size > 1u) {
+            const size_t maxCopy = w.size - 1u;
+            for (size_t i = 0; i < maxCopy && i < markLen; ++i)
+                w.base[i] = kMark[i];
+            w.len = maxCopy;
+        } else {
+            w.len = 0u;
+        }
+    }
+    w.base[w.len] = '\0';
+}
+
+bool x1eGmuFormatDiag(char *out, size_t sz)
+{
+    if (!out || sz == 0u)
+        return false;
+    x1e_diag::GpuDecisionRecord d = {};
+    const bool have = gGpuDiagCell.read(&d);
+    const x1e_diag::GpuVoteCounters vc = have ? d.votes : x1e_diag::GpuVoteCounters{};
+    const x1e_diag::BwReasonStats bw = have ? d.bw : x1e_diag::BwReasonStats{};
+    const x1e_diag::GenResidency res = have ? d.res : x1e_diag::GenResidency{};
+    const bool resHave = have && d.resValid;
+    const uint64_t pauses = have ? d.pauses : 0ULL;
+    X1EGmuDiagOut w = { out, sz, 0u, false };
+    x1eGmuDiagAppend(w,
+        "gpu have=%u hdrVer=%u hdrLen=%u seq=%llu time_ns=%llu dropped=%llu "
+        "dt_ns=%llu busy_ns=%llu ring=%u swap=%llu compute=%llu wake=%u "
+        "streak=%u old=%u base=%u cboost=%u input=%u anim=%u effMax=%u "
+        "nominalBw=%u oldBw=%u newBw=%u minBw=%u finalBw=%u "
+        "finalOpp=%u down=%u reasons=%#x remove=%#x cpuFresh=%u kind=%u voteTry=%u voteOk=%u "
+        "paused=%u rc=%d consecFail=%u "
+        "votes(opp=%llu,bw=%llu,both=%llu,fail=%llu,changes=%llu,sumOk=%u) pauses=%llu "
+        "res(have=%u valid=%u awake=%llu sleep=%llu first=%llu failure=%llu resident=%llu) ",
+        have ? 1u : 0u, d.header.version, d.header.length,
+        static_cast<unsigned long long>(d.header.seq),
+        static_cast<unsigned long long>(d.header.timeNs),
+        static_cast<unsigned long long>(d.header.dropped),
+        static_cast<unsigned long long>(d.dtNs),
+        static_cast<unsigned long long>(d.busyNs),
+        d.ringBusy ? 1u : 0u,
+        static_cast<unsigned long long>(d.swapDelta),
+        static_cast<unsigned long long>(d.computeDelta),
+        d.wakeBoosted ? 1u : 0u, d.swapAnimStreak, d.oldOpp, d.baseOpp,
+        d.afterComputeFloorOpp, d.afterInputFloorOpp, d.afterAnimFloorOpp,
+        d.effMaxOpp, d.nominalBwIdx, d.oldBwIdx, d.newBwIdx,
+        d.minVoteBwIdx, d.finalVoteBwIdx, d.finalOpp, d.downCount,
+        d.reasonMask, d.removalDropsMask, d.cpuPeakFresh ? 1u : 0u,
+        static_cast<uint32_t>(d.successKind), d.voteAttempted ? 1u : 0u,
+        d.voteSuccess ? 1u : 0u, d.dcvsPaused ? 1u : 0u, d.voteRc, d.consecutiveFails,
+        static_cast<unsigned long long>(vc.oppOnly),
+        static_cast<unsigned long long>(vc.bwOnly),
+        static_cast<unsigned long long>(vc.both),
+        static_cast<unsigned long long>(vc.failed),
+        static_cast<unsigned long long>(vc.changes),
+        x1e_diag::gpuVoteSumMatchesChanges(vc) ? 1u : 0u,
+        static_cast<unsigned long long>(pauses),
+        resHave ? 1u : 0u,
+        resHave ? (x1e_diag::residencyValid(res) ? 1u : 0u) : 0u,
+        static_cast<unsigned long long>(res.awakeNs),
+        static_cast<unsigned long long>(res.sleepNs),
+        static_cast<unsigned long long>(res.firstUnknownNs),
+        static_cast<unsigned long long>(res.failureUnknownNs),
+        static_cast<unsigned long long>(res.residentNs));
+    x1eGmuDiagAppend(w, "oppNs=[");
+    for (uint32_t i = 0; i < x1e_diag::kResidencyGpuOpps; ++i)
+        x1eGmuDiagAppend(w, "%s%llu", i ? "," : "",
+                         static_cast<unsigned long long>(res.gpuOppNs[i]));
+    x1eGmuDiagAppend(w, "] bwNs=[");
+    for (uint32_t i = 0; i < x1e_diag::kResidencyGpuBwLevels; ++i)
+        x1eGmuDiagAppend(w, "%s%llu", i ? "," : "",
+                         static_cast<unsigned long long>(res.gpuBwNs[i]));
+    x1eGmuDiagAppend(w, "] bwOverlap=[");
+    for (uint32_t i = 0; i < x1e_diag::kBwReasonCount; ++i)
+        x1eGmuDiagAppend(w, "%s%llu", i ? "," : "",
+                         static_cast<unsigned long long>(bw.overlapNs[i]));
+    x1eGmuDiagAppend(w, "] bwMarginal=[");
+    for (uint32_t i = 0; i < x1e_diag::kBwReasonCount; ++i)
+        x1eGmuDiagAppend(w, "%s%llu", i ? "," : "",
+                         static_cast<unsigned long long>(bw.removalLowersNs[i]));
+    x1eGmuDiagAppend(w, "] bwSamples=%llu", static_cast<unsigned long long>(bw.samples));
+    x1eGmuDiagFinish(w);
+    return have;
 }

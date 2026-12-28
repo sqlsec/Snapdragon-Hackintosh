@@ -20,12 +20,12 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 #undef sysctlbyname
 #undef main
 
-enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
+enum Scenario { replug, disconnect, pulse, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, hardwareBusy };
 static struct {
     enum Scenario scenario;
-    int tick, policy, port, changes, armed, heartbeat;
+    int tick, policy, port, changes, armed, heartbeat, externalWatchdog;
     int starts, releases, probes, attempts, activations, retrains, mode;
     int recoveries;
 } sim;
@@ -33,7 +33,7 @@ static struct {
 static unsigned simulatedSleep(unsigned seconds)
 {
     assert(seconds == 1);
-    if (sim.armed) return 0;
+    if (sim.armed || (sim.externalWatchdog && sim.heartbeat == 20)) return 0;
     assert(sim.heartbeat == 0 || sim.scenario == otherOwner);
     ++sim.tick;
     if (sim.scenario == bootADSP && sim.tick == 10) {
@@ -45,7 +45,7 @@ static unsigned simulatedSleep(unsigned seconds)
         ++sim.changes;
     }
     if (sim.tick == 5) {
-        if (sim.scenario == replug) sim.changes += 2;
+        if (sim.scenario == replug || sim.scenario == hardwareBusy) sim.changes += 2;
         if (sim.scenario == disconnect) {
             ++sim.changes;
             sim.port &= 256;
@@ -54,6 +54,14 @@ static unsigned simulatedSleep(unsigned seconds)
             ++sim.changes;
             sim.port |= 512;
         }
+    }
+    if (sim.scenario == pulse && sim.tick == 5) {
+        sim.port &= 256;                 /* dock drops HPD while its HDMI output changes mode */
+        sim.changes += 2;
+    }
+    if (sim.scenario == pulse && sim.tick == 6) {
+        sim.port |= 1;                   /* same orientation returns inside the 1.5 s settle window */
+        sim.changes += 2;
     }
     if (sim.scenario == moveCable && (sim.tick == 5 || sim.tick == 10)) {
         sim.port = (sim.port & 256) | (sim.tick == 5 ? 4 : 5);
@@ -65,7 +73,7 @@ static unsigned simulatedSleep(unsigned seconds)
 
 static int simulatedDelay(unsigned microseconds)
 {
-    assert(sim.armed && sim.heartbeat == 20 && microseconds > 0);
+    assert((sim.armed || sim.externalWatchdog) && sim.heartbeat == 20 && microseconds > 0);
     return 0;
 }
 
@@ -90,7 +98,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
         return 0;
     }
     if (!strcmp(name, "debug.x1e_dp0_ctrl")) {
-        assert(in && size == sizeof(int) && sim.armed && sim.heartbeat == 20);
+        assert(in && size == sizeof(int) && (sim.armed || sim.externalWatchdog) && sim.heartbeat == 20);
         switch (*(int *)in) {
         case 2:
             if (sim.scenario == bootADSP) assert(sim.tick >= 14 && sim.port == 6);
@@ -150,7 +158,14 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
     assert(slot);
     if (in) {
         assert(size == sizeof(int));
-        if (slot == &sim.armed) assert(sim.heartbeat == 20);
+        if (slot == &sim.armed) {
+            assert(sim.heartbeat == 20);
+            if (sim.scenario == hardwareBusy) {
+                assert(*(int *)in == 1);
+                errno = EBUSY;
+                return -1;
+            }
+        }
         if (slot == &sim.heartbeat && !*(int *)in) assert(!sim.armed);
         *slot = *(int *)in;
     } else {
@@ -166,6 +181,7 @@ static void simulate(enum Scenario scenario)
     sim.scenario = scenario;
     sim.policy = scenario == manual ? 0 : 2;
     sim.heartbeat = scenario == otherOwner ? 135 : 0;
+    sim.externalWatchdog = scenario == hardwareBusy;
     sim.port = 1;
     if (scenario == fastest || scenario == noExtension || scenario == stalledUSB || scenario == overcurrentUSB ||
         scenario == bootADSP || scenario == bootNoADSP ||
@@ -191,8 +207,10 @@ int main(void)
     assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 2 && sim.mode == 17);
     simulate(disconnect);
     assert(sim.starts == 1 && sim.releases == 1 && sim.port == 0);
+    simulate(pulse);
+    assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 2 && sim.mode == 17 && sim.port == 257);
     simulate(failTraining);
-    assert(sim.attempts == 2 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
+    assert(sim.attempts == 3 && sim.retrains == 1 && sim.mode == 16 && sim.activations == 1);
     simulate(failAux);
     assert(sim.starts == 3 && sim.probes == 15 && sim.releases == 3 && !sim.activations);
     simulate(changeDuringTraining);
@@ -225,6 +243,9 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 1);
     simulate(overcurrentUSB);
     assert(sim.recoveries == 0 && sim.activations == 1);
+    simulate(hardwareBusy);
+    assert(sim.externalWatchdog == 1 && sim.armed == 0 && sim.heartbeat == 0);
+    assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 2 && sim.mode == 17);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

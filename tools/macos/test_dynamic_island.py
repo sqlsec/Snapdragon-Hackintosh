@@ -67,8 +67,10 @@ class DynamicIslandTests(unittest.TestCase):
 
     def test_preflight_and_wrong_build(self):
         self.binary.write_bytes(fixture())
-        island.prepare(self.root, True, self.output)
-        (self.core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26C62'}))
+        for build in ('26C60', '26C62'):
+            (self.core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': build}))
+            island.prepare(self.root, True, self.output)
+        (self.core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26C61'}))
         with self.assertRaisesRegex(ValueError, 'unsupported'):
             island.prepare(self.root, False, self.output)
         self.assertFalse(self.output.exists())
@@ -77,12 +79,12 @@ class DynamicIslandTests(unittest.TestCase):
     @patch('subprocess.run')
     def test_stage_and_verify_module(self, run, _):
         def simulate(cmd, check):
-            if cmd[0] == '/usr/bin/ditto':
-                shutil.copytree(cmd[1], cmd[2])
-            else:
-                self.assertEqual(cmd[-1].name, 'MenuBarAgent.app')
-                if '--sign' in cmd:
-                    self.assertNotEqual(cmd[-1], self.app)
+            if cmd[0] == '/bin/cp':
+                shutil.copytree(cmd[2], cmd[3])
+                return
+            self.assertEqual(cmd[-1].name, 'MenuBarAgent.app')
+            if '--sign' in cmd:
+                self.assertNotEqual(cmd[-1], self.app)
         run.side_effect = simulate
         data = fixture()
         self.binary.write_bytes(data)
@@ -109,9 +111,10 @@ class DynamicIslandTests(unittest.TestCase):
         self.binary.write_bytes(fixture())
 
         def simulate(cmd, check):
-            if cmd[0] == '/usr/bin/ditto':
-                shutil.copytree(cmd[1], cmd[2])
-            elif '--sign' in cmd:
+            if cmd[0] == '/bin/cp':
+                shutil.copytree(cmd[2], cmd[3])
+                return
+            if '--sign' in cmd:
                 raise subprocess.CalledProcessError(1, cmd)
 
         run.side_effect = simulate

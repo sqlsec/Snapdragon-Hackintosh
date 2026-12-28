@@ -77,16 +77,8 @@ static inline int sheng_wifi_scan_multiple_parse(const uint8_t *req, size_t size
     return 0;
 }
 
-// What the radio probes for (nw_wifi_scan takes one name or none): every network when the request has the wildcard or no name, the one
-// name when it asks for exactly that one. Several names without the wildcard: every network too, which finds those that broadcast; a
-// hidden one answers only a probe with its name, which takes probing for each name (not done).
-static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_multiple *s, const uint8_t **ssid, uint32_t *length)
-{
-    if (s->named == 1 && !s->wildcard) {*ssid = s->ssid[0]; *length = s->length[0]; return;}
-    *ssid = NULL;
-    *length = 0;
-}
-
+// The names the request carries stay in sheng_wifi_scan_multiple (zero-length entries are the wildcard).  X1EApple80211.cpp
+// passes every name the held list does not advertise to the radio's named active scan; see WifiNameScan.h.
 
 // The channels a scan asks for (both requests, as __getScanData fills them): request 10 has their count at 0x44 and the list from
 // 0x48, request 86 at 0x210 and from 0x214; 12 bytes each {version, channel, flags}, flags 0x8 2.4 GHz and 0x10 5 GHz (WifiNet.cpp

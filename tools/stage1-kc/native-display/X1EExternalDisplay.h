@@ -97,9 +97,16 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     if (!display->fPanel) return kIOReturnBadArgument;
     if (!link) {
         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
+        x1e_sleep_set_external_display_active(0u);
+        __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
         display->setExternalVsync(false);
         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
         display->fDpuPll = false;
+        display->fExternalWidth = display->fExternalHeight = 0u;
+        display->fDpuScaledW = display->fDpuScaledH = 0u;
+        display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
+        display->fExternalId = {};
+        display->setProperty("X1EExternalGeometry", "detached");
         display->hotPlug_notify(0);
         display->setProperty("X1EExternalOnline", false);
         display->setProperty("X1EExternalFetch", false);
@@ -108,7 +115,14 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
     if (!total || !x1e_typec_dp::externalModeFits(mode, link->linkMbps, link->linkLanes) ||
-        !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
+        !(link->activeOptions & (x1e_typec_dp::kMirOptDualFetch | x1e_typec_dp::kMirOptScale)))
+        return kIOReturnBadArgument;
+    __atomic_fetch_and(&gX1EDp0Mirror, ~x1e_typec_dp::kIndependentFetch, __ATOMIC_RELEASE);
+    display->fExternalWidth = display->fExternalHeight = 0u;
+    display->fDpuScaledW = display->fDpuScaledH = 0u;
+    display->fHwGlyphSrcW = display->fHwGlyphSrcH = 0u;
+    display->fExternalId = {};
+    display->setProperty("X1EExternalGeometry", "pending");
     display->fDpuIntfOff = link->hardware().intfBase();
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
@@ -119,6 +133,7 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setProperty("IODisplayEDID", link->edid, link->edidLen);
     display->setProperty("X1EExternalOnline", true);
     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
+    x1e_sleep_set_external_display_active(1u);
     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
     display->setExternalVsync(true);
     display->scheduleNextVBL();
@@ -165,7 +180,8 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained &&
+               externalLinkRateAllowed(link->linkMbps, link->linkLanes) &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
@@ -179,11 +195,18 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         IOLockUnlock(link->lock);
         return kIOReturnBusy;
     }
-    const bool ownTimer = !__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE);
-    if (ownTimer && x1eSetHardwareWatchdogLocked(1)) {
-        IOLockUnlock(gX1EWdogLock);
-        IOLockUnlock(link->lock);
-        return kIOReturnNotReady;
+    bool ownTimer = !__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE);
+    if (ownTimer) {
+        const int watchdogError = x1eSetHardwareWatchdogLocked(1);
+        if (watchdogError == EBUSY) {
+            /* The deep-sleep post-wake escort can own GWDT for up to 180 s. It is
+             * already guarding this transition, so proceed without claiming it. */
+            ownTimer = false;
+        } else if (watchdogError) {
+            IOLockUnlock(gX1EWdogLock);
+            IOLockUnlock(link->lock);
+            return kIOReturnNotReady;
+        }
     }
     const auto &hardware = link->hardware();
     const uint32_t previous = fRefreshHz;
@@ -207,7 +230,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
             dp0PrepDpuSourceLocked(link, clock, sizeof(clock), link->activeOptions) || !connected()) return false;
         dp0WriteStateCtrl(hardware, kDpStateSendVideo);
         IOLockLock(fDpuCtlLock);
-        if (link->linkMbps == 8100u) dpuExternalDither(fDpuMdp, link->bpp == 18u);
+        dpuExternalDither(fDpuMdp, link->bpp == 18u);
         dpuRetiming(fDpuMdp, link->mode, hardware);
         __asm__ volatile("dsb sy" ::: "memory");
         IOLockUnlock(fDpuCtlLock);
@@ -221,7 +244,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         const uint32_t frames = fDpuMdp[counter] - startFrame;
         uint64_t elapsed = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
-        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware);
+        const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware, link->bridge);
         const uint32_t underrun = fDpuMdp[kMdpIntrStatus / 4u] & hardware.underrun;
         const uint32_t flush = fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] & (kCtlFlushIntf | kCtlFlushPeriph);
         const bool pixels = fDpuMdp[(fDpuIntfOff + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u;
@@ -274,21 +297,43 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
 {
     using namespace x1e_typec_dp;
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
+    if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) ||
+        !fPanel->fDpuSmmuReady || !fDpuMdp)
         return false;
-    if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
+    const uint32_t outW = static_cast<uint32_t>(fVideo.v_width);
+    const uint32_t outH = static_cast<uint32_t>(fVideo.v_height);
+    const bool independent = (options & kIndependentFetch) != 0u;
+    const int setting = __atomic_load_n(&gX1EExternalSingleVig, __ATOMIC_ACQUIRE);
+    const bool singleVig = externalUseSingleVig(setting, width, height, outW, outH);
+    const bool wasSingleVig = (options & kSingleVigActive) != 0u;
+    uint32_t flush = mirrorPipeFlush(options);
+    if (!independent || width != fExternalWidth || height != fExternalHeight || singleVig != wasSingleVig) {
         if (__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) &&
             !dpuFastSourceFits(width, height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))) return false;
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height, uint32_t(fVideo.v_width),
-                                 uint32_t(fVideo.v_height))) return false;
+        x1e_display_geometry::Geometry geo{};
+        if (!dpuExternalGeometry(fDpuMdp, options, width, height, outW, outH, &geo, singleVig)) {
+            setProperty("X1EExternalGeometry", "rejected");
+            return false;
+        }
+        if (singleVig != wasSingleVig) flush |= dpuExternalStageVideo(fDpuMdp, singleVig);
         fExternalWidth = width;
         fExternalHeight = height;
-        dpuExternalCursorLayer(fDpuMdp, options, false);
+        flush |= dpuExternalStageCursor(fDpuMdp, options, false);
+        char geoBuf[160];
+        snprintf(geoBuf, sizeof(geoBuf),
+                 "src=%ux%u dst=%ux%u+%u+%u out=%ux%u %s%s%s",
+                 width, height, geo.dst.w, geo.dst.h, geo.dst.x, geo.dst.y, outW, outH,
+                 geo.scaled ? "scaled" : "1:1",
+                 geo.letterbox ? " letterbox" : "",
+                 singleVig ? " single-vig" : ((options & kMirOptDualFetch) ? " dual" : " single"));
+        setProperty("X1EExternalGeometry", geoBuf);
     }
     programVig01LinearLocked(iova, stride, fmt, unpack);
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] = mirrorPipeFlush(options);
+    const uint32_t control = mirrorCtl(options);
+    fDpuMdp[(control + kCtlFlush) / 4u] = flush;
     __asm__ volatile("dsb sy" ::: "memory");
-    __atomic_store_n(&gX1EDp0Mirror, options | kIndependentFetch, __ATOMIC_RELEASE);
+    const uint32_t active = singleVig ? (options | kSingleVigActive) : (options & ~kSingleVigActive);
+    __atomic_store_n(&gX1EDp0Mirror, active | kIndependentFetch, __ATOMIC_RELEASE);
     return true;
 }

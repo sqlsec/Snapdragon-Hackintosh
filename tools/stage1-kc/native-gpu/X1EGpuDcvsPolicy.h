@@ -61,6 +61,26 @@ static inline uint32_t clampOpp(uint32_t opp, uint32_t lo, uint32_t hi)
     return opp;
 }
 
+// Final send-time GPU OPP clamp shared by every HFI GX vote path (startup,
+// wake and DCVS). The fuse/OC allowed maximum and the thermal/LPM cap (already
+// folded by protection) are both upper bounds; a thermal cap below the safety
+// floor is not raised. The returned level is the one actually requested.
+static inline uint32_t finalGpuOpp(uint32_t requestedOpp, uint32_t maxAllowedOpp,
+                                   int32_t thermalCapOpp)
+{
+    uint32_t cap = maxAllowedOpp;
+    if (thermalCapOpp >= 0 && static_cast<uint32_t>(thermalCapOpp) < cap)
+        cap = static_cast<uint32_t>(thermalCapOpp);
+    if (cap >= kNumOpps)
+        cap = kNumOpps - 1u;
+    const uint32_t lower = (cap < kMinSafeOpp) ? cap : kMinSafeOpp;
+    if (requestedOpp > cap)
+        requestedOpp = cap;
+    if (requestedOpp < lower)
+        requestedOpp = lower;
+    return requestedOpp;
+}
+
 static inline uint32_t tableMaxOpp(uint32_t oppCount)
 {
     if (oppCount <= kMinSafeOpp)

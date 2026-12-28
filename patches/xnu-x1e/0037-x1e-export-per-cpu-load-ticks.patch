@@ -1,15 +1,17 @@
 From: X1E Hackintosh <x1e@local>
 Subject: [PATCH 0037] x1e: export per-CPU busy/idle recount ticks and thermal GPU cap
 
-Export x1e_get_cpu_busy_idle(cpu_id, busy_mach, idle_mach) and x1e_gpu_thermal_max_opp
-from osfmk/kern/processor.c so X1EGopDisplay can drive per-cluster 13-OPP DVFS (gov=3)
-with TSENS v2 thermal protection synced to X1EAdrenoGmu.
+Export x1e_get_cpu_busy_idle(cpu_id, busy_mach, idle_mach), x1e_gpu_thermal_max_opp and
+the R0/R1 protection/diagnostic scalars (x1e_cpu_peak_update_ns, x1e_protect_boost_allowed,
+x1e_protect_experiment_stopped, x1e_protect_generation, x1e_gpu_dcvs_kick) from
+osfmk/kern/processor.c so X1EGopDisplay can drive per-cluster 13-OPP DVFS (gov=3) with
+TSENS v2 thermal protection synced to X1EAdrenoGmu.
 ---
 diff --git i/osfmk/kern/processor.c w/osfmk/kern/processor.c
 index 3e35085..4427f00 100644
 --- i/osfmk/kern/processor.c
 +++ w/osfmk/kern/processor.c
-@@ -865,6 +865,27 @@ processor_cpu_load_info(processor_t processor,
+@@ -865,6 +865,31 @@ processor_cpu_load_info(processor_t processor,
  	ticks[CPU_STATE_IDLE] += (uint32_t)(idle_time / hz_tick_interval);
  }
  
@@ -31,8 +33,12 @@ index 3e35085..4427f00 100644
 +	*idle_mach = idle_time;
 +	return 0;
 +}
-+
 +volatile int32_t x1e_gpu_thermal_max_opp = 11;
++volatile uint64_t x1e_cpu_peak_update_ns = 0;
++volatile uint32_t x1e_protect_boost_allowed = 0;
++volatile uint32_t x1e_protect_experiment_stopped = 0;
++volatile uint32_t x1e_protect_generation = 0;
++void (*x1e_gpu_dcvs_kick)(void) = 0;
 +
  kern_return_t
  processor_info(

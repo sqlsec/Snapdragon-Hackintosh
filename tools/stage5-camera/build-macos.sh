@@ -2,18 +2,23 @@
 # Cross-compile the camera user-space tools (arm64, macOS 15+ ABI) -> build/stage5-camera/
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SDK="${MACOS_SDK:-$HOME/Documents/Github/xnulinux-dvm/toolchains/sdks/MacOSX26.1.sdk}"
+if [[ "$(uname -s)" == Darwin ]]; then
+  SDK="${MACOS_SDK:-$(xcrun --show-sdk-path)}"
+else
+  SDK="${MACOS_SDK:-$HOME/Documents/Github/xnulinux-dvm/toolchains/sdks/MacOSX26.1.sdk}"
+fi
 OUT="$ROOT/build/stage5-camera"
 mkdir -p "$OUT"
-/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK" -fuse-ld=lld -O2 -Wall -Wextra -Werror \
-  -I"$ROOT/tools/stage5-camera" -o "$OUT/x1e-camsnap" "$ROOT/tools/stage5-camera/x1e-camsnap.c"
+CC=(/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK")
+if [[ "$(uname -s)" != Darwin ]]; then CC+=(-fuse-ld=lld); fi
+CC+=(-O2 -Wall -Wextra -Werror)
+"${CC[@]}" -I"$ROOT/tools/stage5-camera" -o "$OUT/x1e-camsnap" "$ROOT/tools/stage5-camera/x1e-camsnap.c"
 file "$OUT/x1e-camsnap"
 
 # X1E Camera.app: the live preview window
 APP="$OUT/X1E Camera.app"
 mkdir -p "$APP/Contents/MacOS"
-/usr/bin/clang -target arm64-apple-macos15.0 -isysroot "$SDK" -fuse-ld=lld -O2 -Wall -Wextra -Werror -fobjc-arc \
-  -Wno-deprecated-declarations -I"$ROOT/tools/stage5-camera" -framework AppKit -framework QuartzCore -framework ImageIO \
+"${CC[@]}" -fobjc-arc -Wno-deprecated-declarations -I"$ROOT/tools/stage5-camera" -framework AppKit -framework QuartzCore -framework ImageIO \
   -framework CoreGraphics -o "$APP/Contents/MacOS/X1ECamera" "$ROOT/tools/stage5-camera/X1ECameraViewer.m"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

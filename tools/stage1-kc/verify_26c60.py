@@ -1,4 +1,4 @@
-"""离线核对 26C60 桌面 KC 中实际加载的内核、驱动和配套文件。"""
+"""离线核对 27.3（26C60/26C62）桌面 KC 中实际加载的内核、驱动和配套文件。"""
 import argparse
 import os
 import plistlib
@@ -120,7 +120,7 @@ def main():
     if args.usb4_u1:
         name = "com.x1e.driver.Usb4"
         if args.control or name not in kc.entries or name not in versions:
-            fail("Expected USB4 U1 in 26C60 KC and prelink info")
+            fail("Expected USB4 U1 in 26C60/26C62 KC and prelink info")
         print(f"[OK] {name} present, version={versions[name]}")
     if args.apple_kc:
         verify_apple_members(kc, Kernelcache(args.apple_kc.read_bytes()))

@@ -57,6 +57,7 @@ struct x1e_bt_h4_stats {
     uint64_t ibs_wake_ind_tx;
     uint64_t edl_blocked;
     uint64_t vsc_shimmed;
+    uint64_t le_meta_shimmed;
     uint64_t lemask_patched;
     uint64_t tx_resyncs;
     uint64_t rx_resyncs;
@@ -113,6 +114,7 @@ struct x1e_bt_h4 {
 
     uint8_t vsc_default_action;
     uint8_t vsc_default_status;
+    uint8_t le_meta_adv_remaining;
     struct x1e_bt_h4_vsc_rule vsc_rules[X1E_BT_H4_VSC_RULES_MAX];
 
     struct x1e_bt_h4_stats stats;

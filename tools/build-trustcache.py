@@ -11,8 +11,8 @@ unpacked directory), strips the IMG4 / IM4P wrapper and writes the multi-module 
 Each module is the raw trust cache payload as Apple ships it (version 2). The output is Apple data: keep it in build/,
 never commit or share it.
 
-    tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw
-    tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --extra my-patched-binaries.module
+    tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw
+    tools/build-trustcache.py --ipsw UniversalMac_27.3_26C62_Restore.ipsw --extra my-patched-binaries.module
 
 --extra prepends raw trust cache modules of binaries you re-signed yourself (the maintainer's build adds one with the
 CDHashes of a patched MenuBarAgent; that module is optional and not needed for a working desktop).

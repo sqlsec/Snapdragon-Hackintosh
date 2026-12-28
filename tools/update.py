@@ -851,9 +851,12 @@ def detect_esp_mount() -> Optional[Path]:
 def resolve_kc_dir(efi_dir: Path, profile: str) -> Path:
     if profile == "legacy":
         return efi_dir
-    if profile in ("26C60", "26C60-control"):
+    if profile in ("26C60", "26C60-control", "26C62", "26C62-control"):
         return ROOT / "build" / "xnu-x1e" / profile / "efi"
-    raise UpdateError(f"unknown --kc-profile {profile!r} (expected legacy, 26C60, or 26C60-control)")
+    raise UpdateError(
+        f"unknown --kc-profile {profile!r} "
+        "(expected legacy, 26C60, 26C60-control, 26C62, or 26C62-control)"
+    )
 
 
 def coherent_kernel_set_exists(payload_dir: Path) -> bool:
@@ -2560,7 +2563,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_esp.add_argument(
         "--kc-profile",
         default="legacy",
-        choices=("legacy", "26C60", "26C60-control"),
+        choices=("legacy", "26C60", "26C60-control", "26C62", "26C62-control"),
         help="Kernel collection profile (default: legacy)",
     )
     p_esp.add_argument("--efi-dir", type=Path, default=ROOT / "build" / "efi")

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: MIT -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.x1e.lowpowerd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/x1e-lowpowerd</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/x1e-lowpowerd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/x1e-lowpowerd.log</string>
+</dict>
+</plist>

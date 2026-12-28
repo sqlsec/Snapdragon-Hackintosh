@@ -7,7 +7,7 @@ labels: bug
 <!-- 请删掉日志里的序列号、MLB、UUID · 請刪除序號與 UUID · Remove serials and UUIDs from logs -->
 
 **机型 · Model**: Yoga Slim 7x 83ED / RAM:
-**macOS**: 27.3 (26C60)
+**macOS**: 27.3 (26C62)
 **本项目提交 · Commit**:
 **启动项与参数 · Boot entry & args**:
 

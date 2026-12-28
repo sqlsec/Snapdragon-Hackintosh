@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>在骁龙 X Elite 笔记本上，从 UEFI 直接启动 macOS 27</b><br>
-  联想 Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  联想 Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C62）
 </p>
 
 <p align="center">
@@ -19,6 +19,7 @@
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
   <a href="docs/zh-CN/architecture.md">工作原理</a> ·
   <a href="docs/zh-CN/bringup-pitfalls.md">踩坑记录</a> ·
+  <a href="docs/zh-CN/sleep.md">深度睡眠</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
@@ -35,7 +36,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 原厂 Insyde UEFI → UniXNU 引导菜单 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驱动
 ```
 
-内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。见[12 月 19 日实机进展](docs/zh-CN/benchmarks.md#dec19)（历史：[12 月 18 日](docs/zh-CN/benchmarks.md#dec18)、[12 月 16 日](docs/zh-CN/benchmarks.md#dec16)）。
+内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C62` 使用同版 27.3 驱动，`26C62-control` 用 27.2 驱动做对照。见[12 月 19 日实机进展](docs/zh-CN/benchmarks.md#dec19)（历史：[12 月 18 日](docs/zh-CN/benchmarks.md#dec18)、[12 月 16 日](docs/zh-CN/benchmarks.md#dec16)）。
 
 ## 跑分（Geekbench 7 历史最高，同一台 Yoga Slim 7x 32 GB）
 
@@ -55,26 +56,29 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | --- | :---: | --- |
 | Oryon CPU（3 簇 12 核） | ✅ | 全核 SMP，按簇调频，TSENS 温控 |
 | Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算，可选 [Photos XR / Color LCD 兼容补丁](tools/stage4-native-metal/photos/README.md)（`X1E_PHOTOS_XR=1`，默认关闭；已修复“所有照片/月/年”三视图缩略图） |
-| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island)（可选），[压低菜单栏、保留灵动岛](docs/zh-CN/install.md#compact-menubar)（可选） |
+| GPU 空闲 BO 回收 | ✅ | imported BO 在 fence 完成后取消 pin，空闲 2000 ms 后清扫（`x1e-gpu-idle-unpin-ms=0` 关闭）；系统睡眠期间跳过清扫/休眠/门控（`X1EGpuIdleUnpins`、`X1EGpuIdleUnpinMiB`、`X1EGpuSlumberEntries`） |
+| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，原彩显示，自动亮度 HID；26C62 上 SNS/ALS 流需先完成 #31 + ALS 探针测试才启用（见下方说明） |
 | NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
 | 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
 | USB（xHCI） | ✅ | USB 2/3 外设 |
 | Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，菜单栏选网，开机自动连接 |
-| 蓝牙 | ✅ | 耳机、鼠标等外设 |
-| 隔空投送 | ✅ | 与 Mac 双向高速传输 |
+| 蓝牙 | 🟡 | 经典耳机/鼠标已验证；BLE VSC 0xFCE9 701 修复已合入 26C62 候选构建，待真机验证（#40） |
+| 隔空投送 | 🟡 | 参考构建可用；26C62 用户实测失败（AWDL/BLE，#33/#40），修复已暂存待真机验证 |
 | 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
-| 电池 | ✅ | 电量、循环、健康度、最大容量和 PowerLog 记录。冷启动后恢复 80% 充电上限 |
-| OV02C10 前置摄像头 | ✅ | 可选驱动和 CMIO 扩展，Photo Booth 与 FaceTime 取流，物理开关控制传感器供电 |
+| USB 音频（UAC1/UAC2） | 🟡 | 26C62 KC 已保留 `AppleUSBAudio` + `IOAudioFamily`，USB 声卡/麦克风可枚举为原生 CoreAudio 设备；83ED 物理 USB 采集尚未验证 |
+| 电池 | 🟡 | 电量、循环、健康度、最大容量和 PowerLog 记录正常；2026-12-21 部署的新 KC 包含带符号电流/EMA 回退；新 KC 拔电平均 −3.07 A、剩余时间 137–195 分钟有效，充电 +1.81…+2.00 A（+16.74 W）、容量与充满时间上升，低电量 CPU/GPU 上限已验证；满电 `TimeRemaining=0`/`FullyCharged=Yes`（远程 #43 仍开放） |
+| OV02C10 前置摄像头 | 🟡 | 可选驱动和 CMIO 扩展；`X1E Camera.app` 直连录像与隐私开关已验证。`X1E Camera` 扩展已是 `[activated enabled]`；`X1E FaceTime HD Camera` 已枚举，CMIO 抓帧与 Photo Booth 预览干净；腾讯会议可选到并显示该相机，但预览出现不规则白色块渲染缺陷（未解决，不宣称修复） |
+| YogaStatus 状态栏（可选） | ✅ | 从 OPP `userland/menubar` 移植的 profile 驱动 `YogaStatus.app`（BSD-2-Clause-Patent）：显示 CPU 三簇、内存、网络、电池、GPU 频率/温度、90 Hz 刷新率与亮度；省略无硬件 boot-switch/旋转控制；真机快照已验证，登录项已暂存 |
 | [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
-| 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
-| 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。 |
+| 4K 视频硬件加速 | 🟡 | 硬件 H.264/HEVC 编码与常规解码可用；4K HEVC 半虚拟化解码仍失败（`decOpen failed`，#41）；`x1e-vtpv-dec-disabled` 软件回退开关已实测，不宣称硬件 4K HEVC 已修复 |
+| 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。2-lane HBR2 USB-C 扩展坞（DP→HDMI 桥片）自动识别，按显示器 EDID 选 60 Hz 时序扩展（如 2560×1440 60 Hz）。 |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 | 🔧 | 26C60 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
-| 睡眠与唤醒 | ⏳ | 待验证 |
+| 雷电 / USB4 | 🔧 | 26C60/26C62 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
+| 睡眠与唤醒 | ✅ | 原生 s2idle Phase A（PSCI/RPMh/PDC）+ GWDT 所有权修复 + 外接显示睡眠保护（XNU 0047 补丁）：外接 DP/HDMI 在线时保留显示管线、RPMh 投票、板上电源与 GPU 状态。2026-12-28 实测：4K60 外接显示下 **6 h 08 m Idle Sleep**、键盘唤醒、无重启。`debug.x1e_sleep_max=30` 定时自动唤醒测试异常，不要用于验收；见[深度睡眠](docs/zh-CN/sleep.md) |
 | iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
 | App Store iOS / iPadOS 应用 | ⏳ | 社区实测可下载安装，启动阶段因 FairPlay `-42004` 失败（尚未验证可用，跟踪在 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
 
-✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。表中结果来自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。可选配置 `X1E_SOC=x1p-64-100-16g` 面向 10 核 X1P-64-100，社区实测使用了另含本地修复的构建。[安装教程](docs/zh-CN/install.md) · [社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
+✅ 已在实机验证 · 🟡 已验证但有保留条件，或修复已暂存待真机验证 · 🔧 调试中 · ⏳ 待验证。表中结果来自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。可选配置 `X1E_SOC=x1p-64-100-16g` 面向 10 核 X1P-64-100，社区实测使用了另含本地修复的构建。[安装教程](docs/zh-CN/install.md) · [社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## 快速开始
 
@@ -104,6 +108,10 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | [tools/stage5-wifi/](tools/stage5-wifi/)、[tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / 蓝牙用户态组件 |
 | [tools/perf-suite/](tools/perf-suite/)、[tools/frame-pacing/](tools/frame-pacing/) | 跑分与流畅度测试套件（提交 PR 时必须用） |
 | [config/](config/) | 引导菜单模板、本机配置模板 |
+| [boards/yoga-83ed/](boards/yoga-83ed/) | 板型事实（`board.toml`）与 YogaStatus 配置（`status-profile.json5`） |
+| [pins/](pins/) | 固定上游输入与制品策略 |
+| [tests/](tests/) | 宿主测试清单（`host-tests.toml`）与资源 |
+| [LICENSES/](LICENSES/) | 树中使用的各许可证 SPDX 文本 |
 | [docs/](docs/) | 三语文档 |
 
 ## 参与贡献

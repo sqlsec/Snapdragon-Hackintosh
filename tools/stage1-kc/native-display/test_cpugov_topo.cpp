@@ -84,14 +84,14 @@ static void testDefault12CoreMap()
     uint64_t prevB[x1e_cputopo::kMaxCpus] = {};
     uint64_t prevI[x1e_cputopo::kMaxCpus] = {};
     auto r0 = x1e_cputopo::sampleClusters(t.map, mockRead, prevB, prevI, false);
-    assert(r0.ok && r0.sampledCpus == 12u);
+    assert(r0.ok && r0.sampledCpus == 12u && r0.validCpuMask == 0xfffu);
 
     for (uint32_t c = 0; c < 12u; ++c) {
         gMock.busy[c] += (c < 4u) ? 100ULL : ((c < 8u) ? 500ULL : 900ULL);
         gMock.idle[c] += (c < 4u) ? 900ULL : ((c < 8u) ? 500ULL : 100ULL);
     }
     auto r1 = x1e_cputopo::sampleClusters(t.map, mockRead, prevB, prevI, true);
-    assert(r1.ok && r1.sampledCpus == 12u);
+    assert(r1.ok && r1.sampledCpus == 12u && r1.validCpuMask == 0xfffu);
     assert(r1.activeInCluster[0] == 4u && r1.avgU[0] == 10u && r1.maxU[0] == 10u);
     assert(r1.activeInCluster[1] == 4u && r1.avgU[1] == 50u && r1.maxU[1] == 50u);
     assert(r1.activeInCluster[2] == 4u && r1.avgU[2] == 90u && r1.maxU[2] == 90u);
@@ -133,7 +133,7 @@ static void test10CoreSampling()
     uint64_t prevI[x1e_cputopo::kMaxCpus] = {};
 
     auto r0 = x1e_cputopo::sampleClusters(t10.map, mockRead, prevB, prevI, false);
-    assert(r0.ok && r0.sampledCpus == 10u);
+    assert(r0.ok && r0.sampledCpus == 10u && r0.validCpuMask == 0x3ffu);
 
     // cluster 0: 4x 10%, cluster 1: 3x 60%, cluster 2: 3x 90%
     for (uint32_t c = 0; c < 4u; ++c)  { gMock.busy[c] += 100ULL; gMock.idle[c] += 900ULL; }
@@ -141,7 +141,7 @@ static void test10CoreSampling()
     for (uint32_t c = 7u; c < 10u; ++c){ gMock.busy[c] += 900ULL; gMock.idle[c] += 100ULL; }
 
     auto r1 = x1e_cputopo::sampleClusters(t10.map, mockRead, prevB, prevI, true);
-    assert(r1.ok && r1.sampledCpus == 10u);
+    assert(r1.ok && r1.sampledCpus == 10u && r1.validCpuMask == 0x3ffu);
     assert(r1.activeInCluster[0] == 4u && r1.avgU[0] == 10u && r1.maxU[0] == 10u);
     assert(r1.activeInCluster[1] == 3u && r1.avgU[1] == 60u && r1.maxU[1] == 60u);
     assert(r1.activeInCluster[2] == 3u && r1.avgU[2] == 90u && r1.maxU[2] == 90u);
@@ -157,7 +157,7 @@ static void testOfflineSkipAndWrap()
     for (uint32_t c = 0; c < 10u; ++c) { gMock.busy[c] = 1000ULL; gMock.idle[c] = 1000ULL; }
 
     auto initRes = x1e_cputopo::sampleClusters(x1e_cputopo::kDefaultMap, mockRead, prevB, prevI, false);
-    assert(initRes.ok && initRes.sampledCpus == 10u);
+    assert(initRes.ok && initRes.sampledCpus == 10u && initRes.validCpuMask == 0x3ffu);
 
     for (uint32_t c = 0; c < 4u; ++c) { gMock.busy[c] += 500ULL; gMock.idle[c] += 500ULL; }
     for (uint32_t c = 4u; c < 8u; ++c) { gMock.busy[c] += 250ULL; gMock.idle[c] += 750ULL; }
@@ -165,19 +165,19 @@ static void testOfflineSkipAndWrap()
     gMock.busy[9] += 600ULL; gMock.idle[9] += 400ULL;
 
     auto res = x1e_cputopo::sampleClusters(x1e_cputopo::kDefaultMap, mockRead, prevB, prevI, true);
-    assert(res.ok && res.sampledCpus == 10u);
+    assert(res.ok && res.sampledCpus == 10u && res.validCpuMask == 0x3ffu);
     assert(res.activeInCluster[2] == 2u && res.avgU[2] == 70u && res.maxU[2] == 80u);
 
     // All CPUs offline -> not ok; counter decrease clamps to 0.
     gMock = MockCpus{};
     gMock.onlineCount = 0u;
     auto empty = x1e_cputopo::sampleClusters(x1e_cputopo::kDefaultMap, mockRead, prevB, prevI, true);
-    assert(!empty.ok && empty.sampledCpus == 0u);
+    assert(!empty.ok && empty.sampledCpus == 0u && empty.validCpuMask == 0u);
 
     gMock.onlineCount = 4u;
     for (uint32_t c = 0; c < 4u; ++c) { prevB[c] = 5000ULL; prevI[c] = 5000ULL; gMock.busy[c] = 100ULL; gMock.idle[c] = 100ULL; }
     auto wrapped = x1e_cputopo::sampleClusters(x1e_cputopo::kDefaultMap, mockRead, prevB, prevI, true);
-    assert(wrapped.ok && wrapped.sampledCpus == 4u);
+    assert(wrapped.ok && wrapped.sampledCpus == 4u && wrapped.validCpuMask == 0x0fu);
     assert(wrapped.avgU[0] == 0u && wrapped.activeInCluster[1] == 0u && wrapped.avgU[1] == 0u);
 }
 

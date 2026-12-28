@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: MIT
+# Path -> host test manifest for YOGA 83ED. Run with tools/run-host-tests.py.
+# Platform values: darwin, linux; omit to run on every host.
+schema = 1
+
+[[test]]
+id = "typec-dp"
+description = "DP/EDID/mirror fit + external-head capability (issue #36)"
+paths = [
+  "tools/stage1-kc/native-display/X1EDisplayGeometry.h",
+  "tools/stage1-kc/native-display/X1ETypecDp.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/X1EExternalDisplay.h",
+  "tools/stage1-kc/native-display/test_typec_dp.cpp",
+  "tools/stage1-kc/native-display/x1e-dp0d.c",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_typec_dp.cpp -o {tmp}/test_typec_dp && {tmp}/test_typec_dp"
+timeout = 120
+
+[[test]]
+id = "dp0d"
+description = "x1e-dp0d daemon state machine and attempt sequence"
+paths = [
+  "tools/stage1-kc/native-display/test_dp0d.c",
+  "tools/stage1-kc/native-display/x1e-dp0d.c",
+  "tools/stage1-kc/native-display/X1ETypecDp.h",
+]
+command = "clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_dp0d.c -o {tmp}/test_dp0d && {tmp}/test_dp0d"
+timeout = 60
+
+[[test]]
+id = "touch-native"
+description = "Goodix slot router and touch-native descriptor (issue #39)"
+paths = [
+  "tools/stage1-kc/native-input/touch-native.h",
+  "tools/stage1-kc/native-input/test_touch_native.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-input/test_touch_native.cpp -o {tmp}/test_touch_native && {tmp}/test_touch_native"
+timeout = 60
+
+ [[test]]
+ id = "board-profile"
+ description = "YOGA 83ED 32/16 GiB board profiles and ADT dram-size generation (YGAP-10)"
+ paths = [
+   "boards/yoga-83ed/board.toml",
+   "tools/stage1-kernel/build_x1e_adt.py",
+   "tools/test_board_profile.py",
+ ]
+ command = "python3 tools/test_board_profile.py"
+ timeout = 60
+
+ [[test]]
+ id = "lowpower-policy"
+ description = "CPU/GPU low-power ceiling policy with TSENS preservation (YGAP-05)"
+ paths = [
+   "tools/stage1-kc/native-display/X1ELowPower.h",
+   "tools/stage1-kc/native-display/test_lowpower_policy.cpp",
+ ]
+ command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_lowpower_policy.cpp -o {tmp}/test_lowpower_policy && {tmp}/test_lowpower_policy"
+ timeout = 60
+
+[[test]]
+id = "lowpowerd-compile"
+description = "Compile macOS Low Power Mode mirror daemon (YGAP-05)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/x1e-lowpowerd.m",
+  "tools/macos/build-lowpowerd-macos.sh",
+  "tools/macos/org.x1e.lowpowerd.plist",
+]
+command = "clang -O2 -fobjc-arc -framework Foundation tools/macos/x1e-lowpowerd.m -o {tmp}/x1e-lowpowerd"
+timeout = 60
+
+ [[test]]
+ id = "sensors-als"
+ description = "QMI_SNS_CLIENT ALS event decoder and fixed-point conversion (YGAP-04)"
+ paths = [
+   "tools/stage1-kc/native-display/X1ESensors.h",
+   "tools/stage1-kc/native-display/QcomQrtr.c",
+   "tools/stage1-kc/native-display/test_sensors_als.cpp",
+ ]
+ command = "clang -std=c11 -O1 -g -c tools/stage1-kc/native-display/QcomQrtr.c -o {tmp}/QcomQrtr.o && clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_sensors_als.cpp {tmp}/QcomQrtr.o -o {tmp}/test_sensors_als && {tmp}/test_sensors_als"
+ timeout = 60
+
+[[test]]
+id = "bt-vsc"
+description = "Apple/Broadcom LE-meta VSC 0xFCE9 replay (issue #40)"
+paths = [
+  "tools/stage1-kc/native-bt/X1EBtH4.c",
+  "tools/stage1-kc/native-bt/X1EBtH4.h",
+  "tools/stage5-bt/test_bt_h4_vsc.c",
+]
+command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-bt tools/stage5-bt/test_bt_h4_vsc.c tools/stage1-kc/native-bt/X1EBtH4.c -o {tmp}/test_bt_h4_vsc && {tmp}/test_bt_h4_vsc"
+timeout = 60
+
+[[test]]
+id = "bt-coex"
+description = "2.4 GHz BLE scan duty-cycle and single-credit coexistence host test (issue #40)"
+paths = [
+  "tools/stage1-kc/native-bt/X1EBtH4.c",
+  "tools/stage1-kc/native-bt/X1EBtH4.h",
+  "tools/stage5-wifi/test_bt_h4_coex.c",
+]
+command = "cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-bt tools/stage5-wifi/test_bt_h4_coex.c tools/stage1-kc/native-bt/X1EBtH4.c -o {tmp}/test_bt_h4_coex && {tmp}/test_bt_h4_coex"
+timeout = 60
+
+[[test]]
+id = "sensor-snapshot"
+description = "FastRPC sensor firmware snapshot bounds and failure paths (issue #31)"
+paths = [
+  "tools/stage1-kc/native-display/X1ESensorSnapshot.h",
+  "tools/stage1-kc/native-display/test_sensor_snapshot.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_sensor_snapshot.cpp -o {tmp}/test_sensor_snapshot && {tmp}/test_sensor_snapshot"
+timeout = 60
+
+[[test]]
+id = "dynamic-island"
+description = "Dynamic Island MenuBarAgent patch/trust-module tests"
+paths = [
+  "tools/macos/dynamic_island.py",
+  "tools/macos/test_dynamic_island.py",
+]
+command = "python3 -m unittest tools/macos/test_dynamic_island.py -v"
+timeout = 60
+
+[[test]]
+id = "menubar-logo"
+description = "Menu bar Apple glyph replacement (SFNS.ttf U+F8FF) tool tests"
+paths = [
+  "tools/macos/menubar_logo.py",
+  "tools/macos/test_menubar_logo.py",
+]
+command = "python3 -m unittest tools/macos/test_menubar_logo.py -v"
+timeout = 60
+
+ [[test]]
+ id = "bootargs-len"
+ description = "UniXNU boot-args fit 1023-byte XNU BOOT_LINE_LENGTH limit (PR #26 / UX-17)"
+ paths = [
+   "config/unixnu.toml",
+   "tools/check-bootargs-len.py",
+   "tools/test_check_bootargs_len.py",
+ ]
+ command = "python3 tools/test_check_bootargs_len.py"
+ timeout = 30
+
+[[test]]
+id = "update-toolkit"
+description = "YGAP-01/02/03/11 update, upgrade, backup and trust toolkit"
+paths = [
+  "tools/update/**",
+  "tools/x1e-update.py",
+  "tests/test_update.py",
+]
+command = "python3 -m unittest discover -s tests -p 'test_update.py' -v"
+timeout = 120
+
+[[test]]
+id = "update-incremental"
+description = "Upstream transactional ESP/userland incremental updater and rollback"
+paths = [
+  "tools/update.py",
+  "tools/test_update.py",
+  "tools/check-bootargs-len.py",
+]
+command = "python3 tools/test_update.py"
+timeout = 180
+
+[[test]]
+id = "cdsp-proxy"
+description = "PR #47 CDSP proxy release retains shared MXC vote for VPU33 (#41)"
+paths = [
+  "tools/stage1-kc/native-cdsp/X1ECdspPas.h",
+  "tools/stage1-kc/native-cdsp/test_cdsp_proxy.py",
+  "tools/stage1-kc/native-display/QcomRpmh.c",
+  "tools/stage1-kc/native-display/QcomRpmh.h",
+]
+command = "python3 tools/stage1-kc/native-cdsp/test_cdsp_proxy.py"
+timeout = 120
+
+[[test]]
+id = "triage"
+description = "Read-only log/evidence triage and redaction (YGAP-13)"
+paths = [
+  "tools/perf-suite/x1e-triage.py",
+  "tests/test_triage.py",
+]
+command = "python3 -m unittest tests/test_triage.py -v"
+timeout = 60
+
+[[test]]
+id = "vt-dfin-policy"
+description = "VT decoder dfin (FinishDelayedFrames) state table policy (UX-39)"
+paths = [
+  "tools/stage1-kc/native-video/daemon/X1EVtDfinPolicy.h",
+  "tools/stage1-kc/native-video/daemon/X1EVtDecoder.h",
+  "tools/stage1-kc/native-video/daemon/test_vt_dfin_policy.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-video/daemon/test_vt_dfin_policy.cpp -o {tmp}/test_vt_dfin_policy && {tmp}/test_vt_dfin_policy"
+timeout = 60
+
+[[test]]
+id = "pins-audit"
+description = "Pins, license and distribution manifest audit"
+paths = [
+  "pins/**",
+  "tools/update/pins_audit.py",
+]
+command = "python3 tools/update/pins_audit.py --json"
+timeout = 60
+
+[[test]]
+id = "camera-isp"
+description = "X1E ISP BT.709 420v conversion (UX-33 camera output)"
+paths = [
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage5-camera/test_isp_420v.c",
+]
+command = "cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage5-camera tools/stage5-camera/test_isp_420v.c -lm -o {tmp}/test_isp_420v && {tmp}/test_isp_420v"
+timeout = 60
+
+[[test]]
+id = "camera-cmio"
+description = "CMIO format table, BT.709 420v/BGRA pools and Metal-compatible textures (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/X1ECameraFormats.h",
+  "tools/stage5-camera/cmio/X1ECameraExtension.m",
+  "tools/stage5-camera/cmio/test_cmio_host.m",
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage5-camera/cmio/build.sh",
+]
+command = "clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -framework Foundation -framework CoreMedia -framework CoreVideo -framework Accelerate -framework Metal -framework IOSurface -Itools/stage5-camera/cmio tools/stage5-camera/cmio/test_cmio_host.m -o {tmp}/test_cmio_host && {tmp}/test_cmio_host"
+timeout = 120
+
+[[test]]
+id = "camera-420v-probe-compile"
+description = "Compile the real-frame camera ISP/420v probe on a macOS host (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/camera_420v_probe.c",
+  "tools/stage5-camera/x1e_isp.h",
+  "tools/stage1-kc/native-camera/X1ECameraABI.h",
+]
+command = "clang -O2 -Wall -Wextra -Werror -Itools/stage5-camera -Itools/stage1-kc/native-camera tools/stage5-camera/cmio/camera_420v_probe.c -lm -o {tmp}/camera_420v_probe"
+timeout = 60
+
+[[test]]
+id = "cmio-metal-probe"
+description = "CMIO pool IOSurface to Metal texture/render probe on a macOS host (UX-33)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage5-camera/cmio/cmio_metal_probe.m",
+  "tools/stage5-camera/cmio/X1ECameraFormats.h",
+  "tools/stage5-camera/x1e_isp.h",
+]
+command = "clang -fobjc-arc -O2 -framework Foundation -framework CoreMedia -framework CoreVideo -framework Accelerate -framework Metal -framework IOSurface -Itools/stage5-camera/cmio tools/stage5-camera/cmio/cmio_metal_probe.m -o {tmp}/cmio_metal_probe && {tmp}/cmio_metal_probe"
+timeout = 120
+
+[[test]]
+id = "photos-xr-policy"
+description = "Photos/Weather XR policy selection, receipts, pixel conversion and store tests"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/photos/",
+]
+command = "bash tools/stage4-native-metal/photos/test.sh"
+timeout = 120
+
+[[test]]
+id = "metal-caps-probe"
+description = "Metal capability/CoreImage probe host compile and run (UX-34/UX-35/UX-15)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/metal_caps_probe.m",
+]
+command = "clang -fobjc-arc -O2 -framework Foundation -framework Metal -framework QuartzCore -framework CoreImage -framework CoreVideo tools/stage4-native-metal/probes/metal_caps_probe.m -o {tmp}/metal_caps_probe && {tmp}/metal_caps_probe"
+timeout = 60
+
+[[test]]
+id = "ycbcr-format-probe"
+description = "Private YCbCr format probe against frozen Apple GPU expectations (UX-36/UX-37/UX-38)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/ycbcr_format_probe.mm",
+]
+command = "clang++ -std=c++17 -O2 -fobjc-arc -framework Foundation -framework Metal -framework CoreVideo -framework IOSurface tools/stage4-native-metal/probes/ycbcr_format_probe.mm -o {tmp}/ycbcr_format_probe && {tmp}/ycbcr_format_probe"
+timeout = 120
+
+[[test]]
+id = "ycbcr-direct-policy"
+description = "Pure 540/543 direct bi-planar YCbCr bind predicate and channel order (UX-36)"
+paths = [
+  "tools/stage4-native-metal/ycbcr/YcbcrDirectPolicy.h",
+  "tools/stage4-native-metal/test_ycbcr_direct_policy.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage4-native-metal/ycbcr tools/stage4-native-metal/test_ycbcr_direct_policy.cpp -o {tmp}/test_ycbcr_direct_policy && {tmp}/test_ycbcr_direct_policy"
+timeout = 60
+
+[[test]]
+id = "yogastatus-build"
+description = "Build and ad-hoc sign YogaStatus.app on a macOS host (Phase N4)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/build-yogastatus-macos.sh",
+  "tools/macos/yogastatus/",
+  "boards/yoga-83ed/status-profile.json5",
+]
+command = "bash tools/macos/build-yogastatus-macos.sh {tmp}/yogastatus"
+timeout = 120
+
+[[test]]
+id = "yogastatus-format"
+description = "YogaStatus status format host unit tests (Phase N4)"
+platforms = ["darwin", "linux"]
+paths = [
+  "tools/macos/yogastatus/StatusFormat.h",
+  "tools/macos/yogastatus/tests/format_test.c",
+]
+command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/macos/yogastatus tools/macos/yogastatus/tests/format_test.c -lm -o {tmp}/westatus_format && {tmp}/westatus_format"
+timeout = 60
+
+[[test]]
+id = "yogastatus-version"
+description = "YogaStatus release version parser host unit tests (Phase N4)"
+platforms = ["darwin", "linux"]
+paths = [
+  "tools/macos/yogastatus/YogaVersion.h",
+  "tools/macos/yogastatus/tests/version_test.c",
+]
+command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/macos/yogastatus tools/macos/yogastatus/tests/version_test.c -o {tmp}/westatus_version && {tmp}/westatus_version"
+timeout = 60
+
+[[test]]
+id = "yogastatus-localization"
+description = "YogaStatus en/zh-Hans localization key parity (Phase N4)"
+paths = [
+  "tools/macos/yogastatus/en.lproj/Localizable.strings",
+  "tools/macos/yogastatus/zh-Hans.lproj/Localizable.strings",
+  "tools/macos/yogastatus/tests/localization_test.py",
+]
+command = "python3 tools/macos/yogastatus/tests/localization_test.py"
+timeout = 30
+
+[[test]]
+id = "yogastatus-popover"
+description = "YogaStatus panel layout/truncation tests against the 83ED profile (Phase N4)"
+platforms = ["darwin"]
+paths = [
+  "tools/macos/yogastatus/StatusPopoverView.h",
+  "tools/macos/yogastatus/StatusPopoverView.m",
+  "tools/macos/yogastatus/Controls.h",
+  "tools/macos/yogastatus/Controls.m",
+  "tools/macos/yogastatus/Prefs.h",
+  "tools/macos/yogastatus/Prefs.m",
+  "tools/macos/yogastatus/Profile.h",
+  "tools/macos/yogastatus/Profile.m",
+  "tools/macos/yogastatus/Registry.h",
+  "tools/macos/yogastatus/Registry.m",
+  "tools/macos/yogastatus/SystemMetrics.h",
+  "tools/macos/yogastatus/SystemMetrics.m",
+  "tools/macos/yogastatus/StatusFormat.h",
+  "tools/macos/yogastatus/tests/popover_test.m",
+  "boards/yoga-83ed/status-profile.json5",
+]
+command = "mkdir -p {tmp}/yogastatus-popover && xcrun clang -isysroot $(xcrun --show-sdk-path) -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -Itools/macos/yogastatus tools/macos/yogastatus/tests/popover_test.m tools/macos/yogastatus/StatusPopoverView.m tools/macos/yogastatus/Controls.m tools/macos/yogastatus/Prefs.m tools/macos/yogastatus/Profile.m tools/macos/yogastatus/Registry.m tools/macos/yogastatus/SystemMetrics.m -framework AppKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework IOKit -framework ApplicationServices -framework SystemConfiguration -o {tmp}/yogastatus-popover/popover_test && cp -R tools/macos/yogastatus/en.lproj tools/macos/yogastatus/zh-Hans.lproj {tmp}/yogastatus-popover/ && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(en)' -ProfilePath boards/yoga-83ed/status-profile.json5 && {tmp}/yogastatus-popover/popover_test -AppleLanguages '(zh-Hans)' -ProfilePath boards/yoga-83ed/status-profile.json5"
+timeout = 120
+
+[[test]]
+id = "metal-probe-compile"
+description = "Compile the Metal mipmap/archive probe on a macOS host (issue #37/#38)"
+platforms = ["darwin"]
+paths = [
+  "tools/stage4-native-metal/probes/probe_mipmap_archive.m",
+]
+command = "clang -fobjc-arc -framework Foundation -framework Metal tools/stage4-native-metal/probes/probe_mipmap_archive.m -o {tmp}/probe_mipmap_archive"
+timeout = 60
+
+[[test]]
+id = "battery-policy"
+description = "Signed battery rate decoding and EMA time-to-empty/full policy (issue #43)"
+paths = [
+  "tools/stage1-kc/native-display/X1EBatteryPolicy.h",
+  "tools/stage1-kc/native-display/X1EPld.h",
+  "tools/stage1-kc/native-display/X1EBattery.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/test_battery_policy.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tools/stage1-kc/native-display/test_battery_policy.cpp -o {tmp}/test_battery_policy && {tmp}/test_battery_policy"
+timeout = 60
+
+[[test]]
+id = "shell-syntax"
+description = "Syntax-check modified deployment/update shell helpers"
+paths = [
+  "tools/deploy-esp.sh",
+  "tools/stage4-native-metal/prepare-sources-on-mac.sh",
+  "tools/stage4-native-metal/build-bundle-on-mac.sh",
+  "tools/stage4-absentd/build.sh",
+  "tools/stage5-bt/build-bluetool-macos.sh",
+  "tools/macos/build-lowpowerd-macos.sh",
+  "tools/perf-suite/als-diag.sh",
+  "tools/perf-suite/audio-coldstart-diag.sh",
+  "tools/perf-suite/touch-cursor-diag.sh",
+  "tools/perf-suite/video-decode-diag.sh",
+  "tools/perf-suite/battery-power-diag.sh",
+  "tools/perf-suite/display-dp-diag.sh",
+  "tools/stage5-camera/cmio/build.sh",
+]
+ command = "bash -n tools/deploy-esp.sh tools/stage4-native-metal/prepare-sources-on-mac.sh tools/stage4-native-metal/build-bundle-on-mac.sh tools/stage4-absentd/build.sh tools/stage5-bt/build-bluetool-macos.sh tools/macos/build-lowpowerd-macos.sh tools/perf-suite/als-diag.sh tools/perf-suite/audio-coldstart-diag.sh tools/perf-suite/touch-cursor-diag.sh tools/perf-suite/video-decode-diag.sh tools/perf-suite/battery-power-diag.sh tools/perf-suite/display-dp-diag.sh tools/stage5-camera/cmio/build.sh"
+timeout = 30
+
+[[test]]
+id = "usb4-r1"
+description = "USB4 host router R1 runtime: TLMM/QMP/MCU, rings, root discovery, XDomain and ThunderboltIP"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_r1.cpp -o {tmp}/test_usb4_r1 && {tmp}/test_usb4_r1"
+timeout = 120
+
+[[test]]
+id = "usb4-r3"
+description = "USB4 downstream router, PCIe/NVMe tunnel and block-device bounds"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_r3.cpp -o {tmp}/test_usb4_r3 && {tmp}/test_usb4_r3"
+timeout = 120
+
+[[test]]
+id = "usb4-lab"
+description = "USB4 lab access stays inside one port's own registers (X1E_USB4_LAB opt-in)"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_lab.cpp -o {tmp}/test_usb4_lab && {tmp}/test_usb4_lab"
+timeout = 60
+
+[[test]]
+id = "usb4-off"
+description = "USB4 port stop never touches the router without its clocks"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_off.cpp -o {tmp}/test_usb4_off && {tmp}/test_usb4_off"
+timeout = 60
+
+[[test]]
+id = "usb4-handback"
+description = "USB4 handback restores PHY and sideband state for USB3/DP"
+paths = [
+  "tools/stage1-kc/native-usb4/**",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_usb4_handback.cpp -o {tmp}/test_usb4_handback && {tmp}/test_usb4_handback"
+timeout = 60
+
+[[test]]
+id = "usb4-panel"
+description = "Thunderbolt IORegistry/System Information panel checker"
+paths = [
+  "tools/usb4/check_panel.py",
+  "tools/usb4/test_panel.py",
+]
+command = "python3 -m unittest discover -s tools/usb4 -p 'test_panel.py'"
+timeout = 60
+
+[[test]]
+id = "cpugov-topo"
+description = "CPU topology detection: 12-core default and 10-core X1P-64-100 masks"
+paths = [
+  "tools/stage1-kc/native-display/X1ECpuTopology.h",
+  "tools/stage1-kc/native-display/test_cpugov_topo.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_cpugov_topo.cpp -o {tmp}/test_cpugov_topo && {tmp}/test_cpugov_topo"
+timeout = 60
+
+[[test]]
+id = "memlat"
+description = "CPuCP MEMLAT SCMI 0x80 wire protocol and topology masks"
+paths = [
+  "tools/stage1-kc/native-display/X1EMemlat.h",
+  "tools/stage1-kc/native-display/X1ECpuFreq.h",
+  "tools/stage1-kc/native-display/test_memlat.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_memlat.cpp -o {tmp}/test_memlat && {tmp}/test_memlat"
+timeout = 60
+
+[[test]]
+id = "usb-poll"
+description = "USB poll timeout helper state machine"
+paths = [
+  "tools/stage1-kc/native-usb/X1EUsbPoll.h",
+  "tools/stage1-kc/native-usb/test_usb_poll.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb tools/stage1-kc/native-usb/test_usb_poll.cpp -o {tmp}/test_usb_poll && {tmp}/test_usb_poll"
+timeout = 60
+
+[[test]]
+id = "usb-rx"
+description = "DWC3.1 bulk IN receiver and queue state"
+paths = [
+  "tools/stage1-kc/native-usb/X1EUsbRx.h",
+  "tools/stage1-kc/native-usb/test_usb_rx.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb tools/stage1-kc/native-usb/test_usb_rx.cpp -o {tmp}/test_usb_rx && {tmp}/test_usb_rx"
+timeout = 60
+
+[[test]]
+id = "usb4-p0-orientation"
+description = "USB4/DP P0 orientation, handback and retimer ownership model"
+paths = [
+  "tools/stage1-kc/native-usb4/test_p0_orientation.cpp",
+  "tools/stage1-kc/native-usb4/X1EP0Orientation.inc",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-usb4 -Itools/stage1-kc/native-display tools/stage1-kc/native-usb4/test_p0_orientation.cpp -o {tmp}/test_p0_orientation && {tmp}/test_p0_orientation"
+timeout = 60
+
+[[test]]
+id = "usb4-asm-nvme"
+description = "ASM246x late NVMe enumeration and cable generation guard"
+paths = [
+  "tools/stage1-kc/native-usb4/test_asm_nvme/**",
+  "tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h",
+  "tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h",
+]
+command = "python3 tools/stage1-kc/native-usb4/test_asm_nvme/run.py"
+timeout = 120
+
+[[test]]
+id = "wifi-quality"
+description = "Wi-Fi RSSI/link-quality sysctl calculation"
+paths = [
+  "tools/stage1-kc/native-wifi/X1EWifiQuality.h",
+  "tools/stage1-kc/native-wifi/test_wifi_quality.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-wifi tools/stage1-kc/native-wifi/test_wifi_quality.cpp -o {tmp}/test_wifi_quality && {tmp}/test_wifi_quality"
+timeout = 60
+
+[[test]]
+id = "wifi-name-scan"
+description = "Hidden-network named scan request parsing, held-list filtering and 5/2.4 GHz probe channels"
+paths = [
+  "tools/stage1-kc/native-wifi/WifiScan.h",
+  "tools/stage1-kc/native-wifi/WifiNameScan.h",
+  "tools/stage1-kc/native-wifi/test_wifi_name_scan.cpp",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-wifi tools/stage1-kc/native-wifi/test_wifi_name_scan.cpp -o {tmp}/test_wifi_name_scan && {tmp}/test_wifi_name_scan"
+timeout = 60
+
+[[test]]
+id = "metal-free-wakeup"
+description = "Free-wakeup display link refresh policy"
+paths = [
+  "tools/stage4-native-metal/X1EFreeWakeup.hpp",
+  "tools/stage4-native-metal/test_free_wakeup.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage4-native-metal tools/stage4-native-metal/test_free_wakeup.cpp -o {tmp}/test_free_wakeup && {tmp}/test_free_wakeup"
+timeout = 60
+
+[[test]]
+id = "sleep-board-power"
+description = "Deep-sleep board power policy: GCC GDSC tiers, DWC3 sleep gate, PCIe ASPM, eDP D3/retrain"
+paths = [
+  "tools/stage1-kc/native-display/X1EBoardPower.h",
+  "tools/stage1-kc/native-display/X1EEdpLink.h",
+  "tools/stage1-kc/native-display/test_sleep_board_power.cpp",
+  "tools/stage1-kc/native-nvme/x1e_nvme_pm_policy.h",
+]
+command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_sleep_board_power.cpp -o {tmp}/test_sleep_board_power && {tmp}/test_sleep_board_power"
+timeout = 120
+
+[[test]]
+id = "gpu-route2"
+description = "GPU speed-bin fuse decode, TLB batch queue and DCVS policy state machine"
+paths = [
+  "tools/stage1-kc/native-gpu/X1EGpuDcvsPolicy.h",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-gpu/test_gpu_route2.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-gpu tools/stage1-kc/native-gpu/test_gpu_route2.cpp -o {tmp}/test_gpu_route2 && {tmp}/test_gpu_route2"
+timeout = 60
+
+[[test]]
+id = "perf-proto"
+description = "R1a SCMI Perf response decoder and read-only candidate-table probe (no SET)"
+paths = [
+  "tools/stage1-kc/native-display/X1EPerfProtocol.h",
+  "tools/stage1-kc/native-display/X1ECpuFreq.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/test_perf_protocol.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_perf_protocol.cpp -o {tmp}/test_perf_protocol && {tmp}/test_perf_protocol"
+timeout = 60
+
+[[test]]
+id = "protection-chain"
+description = "R1b TSENS protection hysteresis, LPM/sleep, failure fallback and final demand cap"
+paths = [
+  "tools/stage1-kc/native-display/X1EProtection.h",
+  "tools/stage1-kc/native-display/X1ELowPower.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-display/test_protection_chain.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_protection_chain.cpp -o {tmp}/test_protection_chain && {tmp}/test_protection_chain"
+timeout = 60
+
+[[test]]
+id = "dvfs-telemetry"
+description = "R0 DVFS residency invariant, seqlock snapshots, CPU/GPU vote split and BW reasons"
+paths = [
+  "tools/stage1-kc/native-display/X1EDvfsTelemetry.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoService.cpp",
+  "tools/stage1-kc/native-display/test_dvfs_telemetry.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_dvfs_telemetry.cpp -o {tmp}/test_dvfs_telemetry && {tmp}/test_dvfs_telemetry"
+timeout = 60
+
+[[test]]
+id = "dvfs-r0-tsv"
+description = "R0 strict 11-column Phase-0 TSV parser, synthetic S1/S2/S3 regressions and run metadata"
+paths = [
+  "tools/perf-suite/dvfs_r0_tsv.py",
+  "tools/perf-suite/dvfs-r0-parse.py",
+  "tools/perf-suite/test_dvfs_r0_tsv.py",
+]
+command = "uv run --offline python -m unittest tools/perf-suite/test_dvfs_r0_tsv.py -v"
+timeout = 60
+
+[[test]]
+id = "kc-layout-x1e"
+description = "26C62 DEVELOPMENT USB4=1 __PRELINK_DATA reservation rewrite gate, pure helper and regression boundaries"
+paths = [
+  "tools/stage1-kc/kc_layout_x1e.py",
+  "tools/stage1-kc/test_kc_layout_x1e.py",
+]
+command = "python3 -m unittest tools/stage1-kc/test_kc_layout_x1e.py -v"
+timeout = 60

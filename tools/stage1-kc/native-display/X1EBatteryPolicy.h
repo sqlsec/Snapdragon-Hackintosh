@@ -13,6 +13,52 @@ static constexpr uint32_t kMaxSeconds = kMaxMinutes * 60u;
 static constexpr uint32_t kMinValidVoltageMv = 3000u;
 static constexpr uint32_t kEmaWindow = 8u;
 
+// BAT_STATUS temperature is signed hundredths of a degree Celsius (the same unit
+// as Apple IOPMPowerSource Temperature); reject impossible battery readings.
+static inline bool decodeTempCentiC(int32_t centiCInput, int32_t *centiC)
+{
+    if (centiCInput < -4000 || centiCInput > 12000) return false;
+    if (centiC) *centiC = centiCInput;
+    return true;
+}
+
+static inline int64_t divideRoundSigned(int64_t numerator, int64_t denominator)
+{
+    return numerator >= 0 ? (numerator + denominator / 2) / denominator
+                          : (numerator - denominator / 2) / denominator;
+}
+
+// Apple PowerTelemetryData: SystemPowerIn (mW) comes from the X1E PLD USB input
+// channel (firmware-measured power, not a nominal adapter rating); BatteryPower
+// (mW, charging positive, discharging negative) comes from the gauge;
+// SystemLoad = input - battery, clamped at 0. Voltage/current keys remain 0
+// because the PLD reports power only.
+struct PowerTelemetry {
+    uint32_t systemVoltageInMv = 0;
+    uint32_t systemCurrentInMa = 0;
+    uint64_t systemPowerInMw = 0;
+    int64_t batteryPowerMw = 0;
+    uint64_t systemLoadMw = 0;
+};
+
+static inline int64_t batteryPowerMw(uint32_t voltageMv, int32_t amperageMa)
+{
+    if (voltageMv == 0xFFFFFFFFu || voltageMv > 100000u || amperageMa == INT32_MIN) return 0;
+    return divideRoundSigned(static_cast<int64_t>(voltageMv) * amperageMa, 1000);
+}
+
+static inline PowerTelemetry computePowerTelemetry(bool external, bool pldValid,
+                                                   uint32_t pldUsbInMw,
+                                                   uint32_t batteryVoltageMv, int32_t batteryAmperageMa)
+{
+    PowerTelemetry out;
+    if (external && pldValid && pldUsbInMw <= 1000000u) out.systemPowerInMw = pldUsbInMw;
+    out.batteryPowerMw = batteryPowerMw(batteryVoltageMv, batteryAmperageMa);
+    const int64_t load = static_cast<int64_t>(out.systemPowerInMw) - out.batteryPowerMw;
+    out.systemLoadMw = load > 0 ? static_cast<uint64_t>(load) : 0ULL;
+    return out;
+}
+
 struct RateSample {
     bool valid = false;
     bool negative = false;
