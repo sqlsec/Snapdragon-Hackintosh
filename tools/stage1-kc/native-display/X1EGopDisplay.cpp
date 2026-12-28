@@ -49,6 +49,9 @@
 #include "X1ECpuTopology.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
+#include "X1EPerfProtocol.h"
+#include "X1EProtection.h"
+#include "X1EDvfsTelemetry.h"
 #include "X1EYogaEC.h"
 #include "X1EAdspSurvey.h"
 #include "X1EBattery.h"
@@ -76,6 +79,12 @@ extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
 extern "C" int ml_get_cpu_number(uint32_t phys_id);
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
+extern "C" volatile uint64_t x1e_cpu_peak_update_ns;
+extern "C" volatile uint32_t x1e_protect_boost_allowed;
+extern "C" volatile uint32_t x1e_protect_experiment_stopped;
+extern "C" volatile uint32_t x1e_protect_generation;
+// Optional GPU DCVS wake hook registered by X1EAdrenoProbe via the 0037 exports.
+extern "C" void (*x1e_gpu_dcvs_kick)(void);
 #include "X1EDisplayPacing.h"
 #include "X1EDpuSlotMap.h"
 #include "../native-gpu/X1EScanoutUbwc.h"
@@ -102,6 +111,7 @@ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
+#include <stdarg.h>
 
 extern "C" void proc_selfname(char *, int);
 
@@ -2209,8 +2219,6 @@ static IOMemoryMap *gX1EScmiShmemMap = nullptr;
 static volatile uint8_t *gX1ECpucpTxBase = nullptr;
 static volatile uint8_t *gX1EScmiShmemBase = nullptr;
 static uint16_t gX1EScmiToken = 1u;
-static uint32_t gX1ECpuLevels[32] = {};
-static uint32_t gX1ECpuLevelCount = 0u;
 static uint32_t gX1ECpuCurKhz = 2976000u;
 static uint32_t gX1ECpuMinKhz = 710400u;
 static uint32_t gX1ECpuMaxKhz = 3417600u;
@@ -2246,6 +2254,53 @@ static volatile int32_t gX1EThermalLimitC = 95;
 static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(806MHz+GPU390)
 static volatile uint32_t gX1EThermalMaxLvl = 12u;
 static volatile int32_t gX1ELowPowerMode = 0; // debug.x1e_lowpower (mirrors macOS Low Power Mode; default off)
+
+// R0/R1 diagnostics and protection state (no shared-struct ABI change).
+struct X1ETsensCachedState {
+    x1e_diag::SnapHeader header;
+    x1e_tsens::Snapshot snap;
+    uint32_t validFlag;
+    uint32_t sensorState;
+    uint32_t thermalState;
+    uint32_t thermalCpuCap;
+    int32_t thermalGpuCap;
+    uint32_t finalCpuCap;
+    int32_t finalGpuCap;
+    uint32_t boostAllowed;
+    uint32_t experimentStopped;
+    uint32_t alertLatched;
+    uint32_t generation;
+};
+static x1e_perf::CandidateTable gX1ECpuCand = {};
+static x1e_protect::ProtectionState gX1EProtState = {};
+static volatile uint32_t gX1EProtGeneration = 0u;
+static x1e_diag::SnapshotCell<X1ETsensCachedState> gX1ETsensCacheCell = {};
+static X1ETsensCachedState gX1ETsensCacheWork = {};
+static x1e_diag::SnapshotCell<x1e_diag::CpuDecisionRecord> gX1ECpuDiagCell = {};
+static x1e_diag::CpuDecisionRecord gX1ECpuDiagWork = {};
+static x1e_diag::ResidencyTracker gX1ECpuResidency = {};
+static int32_t gX1ECpuLastSetRc[3] = { 0, 0, 0 }; // per-domain last SET rc
+static bool gX1ECpuResidencyReady = false;
+static uint64_t gX1ECpuDiagLastPublishNs = 0;
+static uint64_t gX1ECpuDiagLastTickNs = 0;
+static uint32_t gX1ECpuDiagGeneration = 0;
+static uint64_t gX1EDiagLastGetNs = 0;
+static int32_t gX1EDiagLastGetRc = 0;
+static uint64_t gX1EDiagGetFailures = 0;
+static uint64_t gX1EProbeLastGetNs = 0;
+static int32_t gX1EProbeLastGetRc = -1;
+static int32_t gX1EDiagLastSetRc = 0;
+static thread_call_t gX1ETsensCall = nullptr;
+static volatile uint32_t gX1ETsensTimerRun = 0u;
+static volatile uint32_t gX1ETsensTimerInited = 0u;
+static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t);
+static void x1eWakeCpuGovAsync(void);
+static void x1eTsensEnsureInit(void);
+static void x1eNotifyGpuProtection(void);
+// Deferred CPU sleep/wake accounting: only the governor executor writes the
+// residency ledger; sleep/wake handlers publish timestamps here.
+static volatile uint64_t gX1ECpuPendingSleepStartNs = 0;
+static volatile uint64_t gX1ECpuPendingWakeNs = 0;
 
 static bool x1eCpuFreqEnsureMappedLocked()
 {
@@ -2308,154 +2363,347 @@ static uint32_t x1eCpuKhzToNearestLevel(uint32_t wantKhz)
     return bestLvl;
 }
 
-static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
-{
-    if (!x1eCpuFreqEnsureMappedLocked())
-        return ENOMEM;
+struct X1EPerfProbeCtx {
+    volatile uint8_t *tx;
+    volatile uint8_t *shm;
+    int32_t lastTransportRc;
+    uint64_t lastGetNs;
+    int32_t lastGetRc;
+};
 
+// Runtime adapter: forwards only whitelisted read-only messages through scmiXfer.
+// readOnlyProbe rejects LIMITS_SET/LEVEL_SET before this adapter is called.
+static int32_t x1ePerfProbeExchange(void *ctx, uint8_t msgId, const uint32_t *in,
+                                    uint32_t inWords, uint16_t token,
+                                    x1e_perf::WireResponse *out)
+{
+    auto *c = static_cast<X1EPerfProbeCtx *>(ctx);
+    auto r = x1e_cpufreq::scmiXfer(c->tx, c->shm, x1e_cpufreq::kProtoPerf, msgId,
+                                   in, inWords, token, x1eAuxDelayUs);
+    c->lastTransportRc = r.rc;
+    if (msgId == x1e_perf::kMsgLevelGet) {
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        c->lastGetNs = nowNs;
+        c->lastGetRc = r.rc;
+    }
+    if (r.rc != 0 && r.rc != -6)
+        return r.rc; // busy/timeout/header/length/overflow: explicit transport failure
+    out->header = r.rxHeader;
+    out->lengthBytes = r.declaredBytes;
+    out->payload[0] = static_cast<uint32_t>(r.scmiStatus);
+    const uint32_t words = r.rxWords;
+    for (uint32_t i = 0; i < words && (i + 1u) < x1e_perf::kWirePayloadWords; ++i)
+        out->payload[1u + i] = r.rx[i];
+    out->payloadWords = 1u + words;
+    return 0;
+}
+
+// Independent legacy GET baseline. Read-only VERSION/DOMAIN_ATTRS(0) and
+// LEVEL_GET on the three CPU domains; never sends LIMITS_SET (0x05), never
+// consumes the candidate table and never touches thermal/protection state.
+struct X1EBaselineResult {
+    uint32_t versionRaw;
+    int32_t versionRc;
+    uint32_t sustainedKhz;
+    uint32_t sustainedLvl;
+    bool hasAttrs;
+    uint64_t lastGetNs;
+    int32_t rcGet[3];
+    uint32_t rawGet[3];
+    uint32_t lvlGet[3];
+    uint32_t khzGet[3];
+};
+
+static void x1eCpuFreqBaselineGetLocked(X1EBaselineResult *out)
+{
+    X1EBaselineResult r = {};
+    for (uint32_t d = 0; d < 3u; ++d) r.rcGet[d] = -1;
     auto rv = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                     x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgVersion,
                                     nullptr, 0, gX1EScmiToken++, x1eAuxDelayUs);
-    uint32_t ver = (rv.rc == 0 && rv.rxWords >= 1u) ? rv.rx[0] : 0u;
-
+    r.versionRc = rv.rc;
+    if (rv.rc == 0 && rv.rxWords >= 1u)
+        r.versionRaw = rv.rx[0];
     uint32_t dom0 = 0u;
     auto ra = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                     x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDomAttrs,
                                     &dom0, 1, gX1EScmiToken++, x1eAuxDelayUs);
     if (ra.rc == 0 && ra.rxWords >= 4u) {
-        gX1ECpuSustainedKhz = ra.rx[2];
-        gX1ECpuSustainedLvl = ra.rx[3];
+        r.hasAttrs = true;
+        r.sustainedKhz = ra.rx[2];
+        r.sustainedLvl = ra.rx[3];
     }
-
-    // Enumerate OPPs for domain 0
-    gX1ECpuLevelCount = 0u;
-    uint32_t idx = 0u;
-    for (int page = 0; page < 4 && gX1ECpuLevelCount < 32u; ++page) {
-        uint32_t req[2] = { 0u, idx };
-        auto rl = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                        x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDescLevels,
-                                        req, 2, gX1EScmiToken++, x1eAuxDelayUs);
-        if (rl.rc != 0 || rl.rxWords < 1u)
-            break;
-        uint32_t numRet = rl.rx[0] & 0xFFFu;
-        uint32_t numRem = (rl.rx[0] >> 16) & 0xFFFFu;
-        // Each level entry is 3 words (12 bytes): perf_level, power_cost, attrs
-        // In SCMI v3.2 (>= 0x40000), entry is 6 words (24 bytes); detect from rxWords!
-        uint32_t stride = (numRet > 0u && ((rl.rxWords - 1u) / numRet) >= 6u) ? 6u : 3u;
-        for (uint32_t j = 0; j < numRet && gX1ECpuLevelCount < 32u; ++j) {
-            uint32_t wOff = 1u + j * stride;
-            if (wOff < rl.rxWords) {
-                gX1ECpuLevels[gX1ECpuLevelCount++] = rl.rx[wOff];
-            }
-        }
-        idx += numRet;
-        if (numRem == 0u || numRet == 0u)
-            break;
-    }
-
-    if (gX1ECpuLevelCount > 0u) {
-        gX1ECpuMinKhz = x1eCpuLevelToKhz(gX1ECpuLevels[0]);
-        gX1ECpuMaxKhz = x1eCpuLevelToKhz(gX1ECpuLevels[gX1ECpuLevelCount - 1u]);
-    }
-
-    uint32_t cur[3] = { 0, 0, 0 };
-    int rcGet[3] = { -1, -1, -1 };
     for (uint32_t d = 0; d < 3u; ++d) {
-        rcGet[d] = x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                             d, &cur[d], gX1EScmiToken++, x1eAuxDelayUs);
+        uint32_t raw = 0u;
+        r.rcGet[d] = x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                               d, &raw, gX1EScmiToken++, x1eAuxDelayUs);
+        r.rawGet[d] = raw;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &r.lastGetNs);
     }
-    if (rcGet[0] == 0) {
-        for (uint32_t d = 0; d < 3u; ++d) {
-            uint32_t l = (rcGet[d] == 0 && cur[d] <= 12u) ? cur[d] : 12u;
-            gX1EClusterHwLvl[d] = l;
-            __atomic_store_n(&gX1EClusterCurKhz[d], x1eCpuLevelToKhz(l), __ATOMIC_RELEASE);
-        }
-        gX1ECpuCurKhz = x1eCpuLevelToKhz(cur[0]);
+    // Apply to shared frequency caches only for successful requests; any failure
+    // leaves the existing cache and protection state untouched.
+    if (r.hasAttrs) {
+        gX1ECpuSustainedKhz = r.sustainedKhz;
+        gX1ECpuSustainedLvl = r.sustainedLvl;
+    }
+    for (uint32_t d = 0; d < 3u; ++d) {
+        if (r.rcGet[d] != 0) continue;
+        const uint32_t raw = r.rawGet[d];
+        const uint32_t lvl = (raw <= 12u) ? raw : 12u;
+        r.lvlGet[d] = lvl;
+        r.khzGet[d] = x1eCpuLevelToKhz(lvl);
+        gX1EClusterHwLvl[d] = lvl;
+        __atomic_store_n(&gX1EClusterCurKhz[d], r.khzGet[d], __ATOMIC_RELEASE);
+    }
+    if (r.rcGet[0] == 0) {
+        gX1ECpuCurKhz = r.khzGet[0];
         gX1ECpuFreqReady = true;
     }
-
-    if (outBuf && outSize > 0) {
-        snprintf(outBuf, outSize,
-            "ver=0x%x(rc=%d) sust=%ukHz/lvl=%u nOpp=%u min=%u max=%u cur=[%u(%ukHz),%u(%ukHz),%u(%ukHz)] rc=[%d,%d,%d]",
-            ver, rv.rc, gX1ECpuSustainedKhz, gX1ECpuSustainedLvl, gX1ECpuLevelCount,
-            gX1ECpuMinKhz, gX1ECpuMaxKhz,
-            cur[0], x1eCpuLevelToKhz(cur[0]),
-            cur[1], x1eCpuLevelToKhz(cur[1]),
-            cur[2], x1eCpuLevelToKhz(cur[2]),
-            rcGet[0], rcGet[1], rcGet[2]);
-    }
-    return (rv.rc == 0 && rcGet[0] == 0) ? 0 : EIO;
+    if (out) *out = r;
 }
 
-static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz)
+// R1a read-only probe: uses DESCRIBE_LEVELS (0x04), never sends LIMITS_SET (0x05)
+// or LEVEL_SET (0x07), validates every response and publishes only a complete
+// candidate table into gX1ECpuCand for diagnostics. The candidate table never
+// writes the frequency baseline/cache or any protection state.
+static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
+{
+    if (!x1eCpuFreqEnsureMappedLocked())
+        return ENOMEM;
+
+    X1EPerfProbeCtx ctx = { gX1ECpucpTxBase, gX1EScmiShmemBase, 0, 0, -1 };
+    const uint16_t startTok = static_cast<uint16_t>((gX1EScmiToken & 0x3FFu) ? gX1EScmiToken : 1u);
+    gX1EScmiToken = static_cast<uint16_t>((startTok + 64u) & 0x3FFu);
+    gX1ECpuCand = {};
+    const int32_t candRc = x1e_perf::readOnlyProbe(x1ePerfProbeExchange, &ctx, startTok,
+                                                   gX1ECpuCand);
+    const x1e_perf::CandidateTable &cand = gX1ECpuCand;
+
+    X1EBaselineResult base = {};
+    x1eCpuFreqBaselineGetLocked(&base);
+    __atomic_store_n(&gX1EProbeLastGetNs, base.lastGetNs, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EProbeLastGetRc, base.rcGet[0], __ATOMIC_RELEASE);
+
+    if (outBuf && outSize > 0) {
+        const uint32_t c0key = (gX1ECpuCand.domainCount > 0u && gX1ECpuCand.domains[0].valid &&
+                                gX1ECpuCand.domains[0].currentKey >= 0)
+            ? static_cast<uint32_t>(gX1ECpuCand.domains[0].currentKey) : 0u;
+        const uint32_t c0khz = (gX1ECpuCand.domainCount > 0u && gX1ECpuCand.domains[0].valid)
+            ? gX1ECpuCand.domains[0].currentKhz : 0u;
+        snprintf(outBuf, outSize,
+            "ver=0x%x(rc=%d) sust=%ukHz/lvl=%u nOpp=%u min=%u max=%u "
+            "cur=[%u(%ukHz),%u(%ukHz),%u(%ukHz)] rc=[%d,%d,%d] "
+            "candValid=%u candRc=%d candErr=%s candDomains=%u/%u candCur0=%u(%ukHz)",
+            base.versionRaw, base.versionRc, gX1ECpuSustainedKhz, gX1ECpuSustainedLvl,
+            (cand.valid && cand.domainCount > 0u) ? cand.domains[0].count : 0u,
+            gX1ECpuMinKhz, gX1ECpuMaxKhz,
+            base.rawGet[0], base.khzGet[0], base.rawGet[1], base.khzGet[1],
+            base.rawGet[2], base.khzGet[2], base.rcGet[0], base.rcGet[1], base.rcGet[2],
+            cand.valid ? 1u : 0u, candRc, x1e_perf::errorName(cand.error),
+            cand.domainCount, cand.reportedDomainCount, c0key, c0khz);
+    }
+    return (base.rcGet[0] == 0) ? 0 : EIO;
+}
+
+struct X1ECpuSendResult {
+    uint32_t sentMask;   // domains for which a SET was actually issued
+    uint32_t okMask;     // domains whose SET returned success
+    uint32_t applied[3]; // last successfully applied level per domain
+    int32_t rc[3];
+};
+
+// Allocation failure protection: never enter the mailbox unlocked.
+static bool x1eCpuFreqLockEnsure(void)
 {
     if (!gX1ECpuFreqLock)
         gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock)
-        IOLockLock(gX1ECpuFreqLock);
+    if (!gX1ECpuFreqLock)
+        return false;
+    IOLockLock(gX1ECpuFreqLock);
+    return true;
+}
 
+static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz, X1ECpuSendResult *out = nullptr)
+{
+    X1ECpuSendResult res = {};
+    for (uint32_t d = 0; d < 3u; ++d) {
+        res.applied[d] = gX1EClusterHwLvl[d];
+        res.rc[d] = 0;
+    }
+    if (!x1eCpuFreqLockEnsure()) {
+        if (out) *out = res;
+        return ENOMEM;
+    }
     if (!gX1ECpuFreqReady) {
         char tmp[256];
         if (x1eCpuFreqProbeLocked(tmp, sizeof(tmp)) != 0) {
-            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+            IOLockUnlock(gX1ECpuFreqLock);
+            if (out) *out = res;
             return EIO;
         }
     }
 
-    uint32_t lvl = x1eCpuKhzToNearestLevel(wantKhz);
+    const uint32_t baseLvl = x1eCpuKhzToNearestLevel(wantKhz);
+    const uint32_t genStart = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    uint32_t prevCap = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+    const bool lpStart = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t startEffCap = x1e_protect::effectiveCpuCap(12u, prevCap, lpStart);
+    uint32_t lastEffCap = startEffCap;
+    bool capTightenedDuring = false;
+    bool genChangedDuring = false;
     int rc = 0;
+    uint32_t lastLvl = baseLvl;
     for (uint32_t d = 0; d < 3u; ++d) {
+        // Final send-time cap re-read per domain in this serialized path.
+        const uint32_t capNow = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+        const bool lpNow = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+        const uint32_t genNow = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+        const uint32_t effNow = x1e_protect::effectiveCpuCap(12u, capNow, lpNow);
+        if (effNow < lastEffCap || capNow < prevCap)
+            capTightenedDuring = true;
+        if (genNow != genStart)
+            genChangedDuring = true;
+        lastEffCap = effNow;
+        x1e_protect::FinalDemandInput fd = {};
+        fd.raw[d] = baseLvl;
+        fd.floor[d] = baseLvl;
+        fd.hwMaxLvl = 12u;
+        fd.thermalCapLvl = capNow;
+        fd.lowPower = lpNow;
+        fd.generation = genNow;
+        fd.expectedGeneration = genStart;
+        fd.prevCapLvl = prevCap;
+        fd.newCapLvl = capNow;
+        const x1e_protect::FinalDemand finite = x1e_protect::enforceFinalDemand(fd);
+        const uint32_t lvl = finite.lvl[d];
+        lastLvl = lvl;
+        prevCap = capNow;
+        res.sentMask |= (1u << d);
         int r = x1e_cpufreq::perfSetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                           d, lvl, gX1EScmiToken++, x1eAuxDelayUs);
-        if (r != 0) rc = r;
+        res.rc[d] = r;
+        __atomic_store_n(&gX1EDiagLastSetRc, r, __ATOMIC_RELAXED);
+        if (r == 0) {
+            res.okMask |= (1u << d);
+            res.applied[d] = lvl;
+            gX1EClusterHwLvl[d] = lvl;
+            __atomic_store_n(&gX1EClusterCurKhz[d], x1eCpuLevelToKhz(lvl), __ATOMIC_RELEASE);
+        } else {
+            rc = r;
+        }
     }
     uint32_t rb = 0;
     (void)x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                         0u, &rb, gX1EScmiToken++, x1eAuxDelayUs);
-    uint32_t actualKhz = x1eCpuLevelToKhz(lvl);
-    if (rc == 0) {
+                                    0u, &rb, gX1EScmiToken++, x1eAuxDelayUs);
+    uint32_t maxKhz = 0u;
+    if (res.okMask != 0u) {
         for (uint32_t d = 0; d < 3u; ++d) {
-            gX1EClusterHwLvl[d] = lvl;
-            __atomic_store_n(&gX1EClusterCurKhz[d], actualKhz, __ATOMIC_RELEASE);
+            const uint32_t k = x1eCpuLevelToKhz(res.applied[d]);
+            if (k > maxKhz) maxKhz = k;
         }
-        gX1ECpuCurKhz = actualKhz;
+        if (res.okMask & 1u)
+            gX1ECpuCurKhz = x1eCpuLevelToKhz(res.applied[0]);
+        else if (maxKhz)
+            gX1ECpuCurKhz = maxKhz;
     }
+    const uint32_t capEnd = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+    const bool lpEnd = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t effEnd = x1e_protect::effectiveCpuCap(12u, capEnd, lpEnd);
+    const uint32_t genEnd = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    if (capEnd < prevCap || effEnd < lastEffCap)
+        capTightenedDuring = true;
+    x1e_protect::FinalSendAudit audit = {};
+    audit.startEffectiveCap = startEffCap;
+    audit.endEffectiveCap = effEnd;
+    audit.startGeneration = genStart;
+    audit.endGeneration = genEnd;
+    audit.capTightenedDuring = capTightenedDuring;
+    audit.generationChangedDuring = genChangedDuring;
+    for (uint32_t d = 0; d < 3u; ++d)
+        audit.appliedLvl[d] = res.applied[d];
+    const bool needReschedule = x1e_protect::finalSendNeedsReschedule(audit);
+    const uint32_t actualKhz = x1eCpuLevelToKhz(lastLvl);
 
-    if (gX1ECpuFreqLock)
-        IOLockUnlock(gX1ECpuFreqLock);
+    IOLockUnlock(gX1ECpuFreqLock);
+    if (needReschedule)
+        x1eWakeCpuGovAsync();
 
     if (gX1EDisplay) {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "want=%u lvl=%u rb=%u actual=%ukHz rc=%d",
-                 wantKhz, lvl, rb, actualKhz, rc);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "want=%u lvl=%u rb=%u actual=%ukHz rc=%d okMask=%#x sent=%#x",
+                 wantKhz, lastLvl, rb, actualKhz, rc, res.okMask, res.sentMask);
         gX1EDisplay->setProperty("X1ECpuFreqState", buf);
     }
+    if (out) *out = res;
     return rc == 0 ? 0 : EIO;
 }
 
-static int x1eCpuFreqSetClusterLevels(const uint32_t wantLvls[3], bool force)
+static int x1eCpuFreqSetClusterLevels(const uint32_t wantLvls[3], bool force,
+                                      X1ECpuSendResult *out = nullptr)
 {
-    if (!gX1ECpuFreqLock)
-        gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock)
-        IOLockLock(gX1ECpuFreqLock);
-
+    X1ECpuSendResult res = {};
+    for (uint32_t d = 0; d < 3u; ++d) {
+        res.applied[d] = gX1EClusterHwLvl[d];
+        res.rc[d] = 0;
+    }
+    if (!x1eCpuFreqLockEnsure()) {
+        if (out) *out = res;
+        return ENOMEM;
+    }
     if (!gX1ECpuFreqReady) {
         char tmp[256];
         if (x1eCpuFreqProbeLocked(tmp, sizeof(tmp)) != 0) {
-            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+            IOLockUnlock(gX1ECpuFreqLock);
+            if (out) *out = res;
             return EIO;
         }
     }
 
     int rc = 0;
     uint32_t maxKhz = 0u;
+    uint32_t prevCap = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+    const bool lpStart = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t startEffCap = x1e_protect::effectiveCpuCap(12u, prevCap, lpStart);
+    uint32_t lastEffCap = startEffCap;
+    bool capTightenedDuring = false;
+    bool genChangedDuring = false;
+    const uint32_t genStart = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
     for (uint32_t d = 0; d < 3u; ++d) {
-        uint32_t lvl = (wantLvls[d] <= 12u) ? wantLvls[d] : 12u;
-        if (force || lvl != gX1EClusterHwLvl[d]) {
+        // Final send-time check per domain in this serialized context: re-read the
+        // thermal/LPM/hardware cap; a generation change during send forces
+        // immediate recomputation (never hold).
+        const uint32_t capNow = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+        const bool lpNow = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+        const uint32_t genNow = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+        const uint32_t effNow = x1e_protect::effectiveCpuCap(12u, capNow, lpNow);
+        if (effNow < lastEffCap || capNow < prevCap)
+            capTightenedDuring = true;
+        if (genNow != genStart)
+            genChangedDuring = true;
+        lastEffCap = effNow;
+        x1e_protect::FinalDemandInput fd = {};
+        fd.raw[d] = wantLvls[d];
+        fd.floor[d] = wantLvls[d]; // policy floors already folded into wantLvls
+        fd.hwMaxLvl = 12u;
+        fd.thermalCapLvl = capNow;
+        fd.lowPower = lpNow;
+        fd.generation = genNow;
+        fd.expectedGeneration = genStart;
+        fd.prevCapLvl = prevCap;
+        fd.newCapLvl = capNow;
+        const x1e_protect::FinalDemand finite = x1e_protect::enforceFinalDemand(fd);
+        const uint32_t lvl = finite.lvl[d];
+        prevCap = capNow;
+        if (force || finite.recompute || lvl != gX1EClusterHwLvl[d]) {
+            res.sentMask |= (1u << d);
             int r = x1e_cpufreq::perfSetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                               d, lvl, gX1EScmiToken++, x1eAuxDelayUs);
+            res.rc[d] = r;
+            __atomic_store_n(&gX1EDiagLastSetRc, r, __ATOMIC_RELAXED);
             if (r == 0) {
+                res.okMask |= (1u << d);
+                res.applied[d] = lvl;
                 gX1EClusterHwLvl[d] = lvl;
                 __atomic_store_n(&gX1EClusterCurKhz[d], x1eCpuLevelToKhz(lvl), __ATOMIC_RELEASE);
             } else {
@@ -2469,8 +2717,27 @@ static int x1eCpuFreqSetClusterLevels(const uint32_t wantLvls[3], bool force)
     if (maxKhz > 0u)
         __atomic_store_n(&gX1ECpuCurKhz, maxKhz, __ATOMIC_RELEASE);
 
-    if (gX1ECpuFreqLock)
-        IOLockUnlock(gX1ECpuFreqLock);
+    const uint32_t capEnd = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+    const bool lpEnd = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t effEnd = x1e_protect::effectiveCpuCap(12u, capEnd, lpEnd);
+    const uint32_t genEnd = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    if (capEnd < prevCap || effEnd < lastEffCap)
+        capTightenedDuring = true;
+    x1e_protect::FinalSendAudit audit = {};
+    audit.startEffectiveCap = startEffCap;
+    audit.endEffectiveCap = effEnd;
+    audit.startGeneration = genStart;
+    audit.endGeneration = genEnd;
+    audit.capTightenedDuring = capTightenedDuring;
+    audit.generationChangedDuring = genChangedDuring;
+    for (uint32_t d = 0; d < 3u; ++d)
+        audit.appliedLvl[d] = res.applied[d];
+    const bool needReschedule = x1e_protect::finalSendNeedsReschedule(audit);
+
+    IOLockUnlock(gX1ECpuFreqLock);
+    if (needReschedule)
+        x1eWakeCpuGovAsync();
+    if (out) *out = res;
     return rc == 0 ? 0 : EIO;
 }
 
@@ -2480,11 +2747,10 @@ static int x1eCpuFreqProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     int val = gX1ECpuFreqReady ? 1 : 0;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    if (!x1eCpuFreqLockEnsure()) return ENOMEM;
     char buf[384] = {};
     int rc = x1eCpuFreqProbeLocked(buf, sizeof(buf));
-    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    IOLockUnlock(gX1ECpuFreqLock);
     if (gX1EDisplay) gX1EDisplay->setProperty("X1ECpuFreqProbe", buf);
     IOLog("X1ECpuFreq: probe rc=%d %s\n", rc, buf);
     return rc;
@@ -2513,12 +2779,121 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | 
 extern "C" uint32_t avenrun[3];
 extern "C" uint32_t sched_load_average;
 
+static void x1eNotifyGpuProtection(void)
+{
+    auto kick = __atomic_load_n(&x1e_gpu_dcvs_kick, __ATOMIC_ACQUIRE);
+    if (kick)
+        kick();
+}
+
+// Apply a protection update to the exported scalars and read-only cache.
+// Caller holds gX1ETsensLock (unless allocation failed). Returns true when the
+// CPU executor and GPU DCVS thread should be woken outside the TSENS lock.
+static bool x1eApplyProtectionLocked(const x1e_protect::ProtectionUpdate &upd,
+                                     const x1e_tsens::Snapshot &snap, uint32_t validFlag,
+                                     uint64_t nowNs, uint32_t generation, int32_t limitC)
+{
+    const int32_t prevState = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
+    const int32_t nextState = static_cast<int32_t>(upd.thermal);
+    if (nextState != prevState) {
+        const int32_t mc = snap.overallMaxMc;
+        int32_t whole = mc / 1000;
+        int32_t frac = (mc >= 0 ? mc : -mc) % 1000 / 100;
+        IOLog("[X1E-TSENS] thermal state %d -> %d (max=%d.%dC limit=%dC sensor=%s)\n",
+              prevState, nextState, whole, frac, x1e_protect::clampLimitC(limitC),
+              x1e_protect::sensorStateName(upd.sensor));
+        __atomic_store_n(&gX1EThermalState, nextState, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gX1EThermalMaxLvl, upd.thermalCpuCap, __ATOMIC_RELEASE);
+
+    static int32_t sLoggedGpuThermalOpp = 13;
+    if (upd.thermalGpuCap != sLoggedGpuThermalOpp) {
+        if (upd.thermalGpuCap <= 12 || sLoggedGpuThermalOpp <= 12) {
+            const int32_t mc = snap.overallMaxMc;
+            int32_t whole = mc / 1000;
+            int32_t frac = (mc >= 0 ? mc : -mc) % 1000 / 100;
+            IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (max=%d.%dC)\n",
+                  sLoggedGpuThermalOpp, upd.thermalGpuCap, whole, frac);
+        }
+        sLoggedGpuThermalOpp = upd.thermalGpuCap;
+    }
+    __atomic_store_n(&x1e_gpu_thermal_max_opp, upd.finalGpuCap, __ATOMIC_RELEASE);
+    __atomic_store_n(&x1e_protect_boost_allowed, upd.boostAllowed ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&x1e_protect_experiment_stopped, upd.experimentStopped ? 1u : 0u, __ATOMIC_RELEASE);
+
+    if (upd.alert) {
+        IOLog("[x1e-protect] ALERT sensor=%s thermal=%u cpuCap=%u gpuCap=%d — stopping experiment\n",
+              x1e_protect::sensorStateName(upd.sensor), static_cast<uint32_t>(upd.thermal),
+              upd.thermalCpuCap, upd.thermalGpuCap);
+    }
+
+    gX1ETsensCacheWork.snap = snap;
+    gX1ETsensCacheWork.validFlag = validFlag;
+    gX1ETsensCacheWork.sensorState = static_cast<uint32_t>(upd.sensor);
+    gX1ETsensCacheWork.thermalState = static_cast<uint32_t>(upd.thermal);
+    gX1ETsensCacheWork.thermalCpuCap = upd.thermalCpuCap;
+    gX1ETsensCacheWork.thermalGpuCap = upd.thermalGpuCap;
+    gX1ETsensCacheWork.finalCpuCap = upd.finalCpuCap;
+    gX1ETsensCacheWork.finalGpuCap = upd.finalGpuCap;
+    gX1ETsensCacheWork.boostAllowed = upd.boostAllowed ? 1u : 0u;
+    gX1ETsensCacheWork.experimentStopped = upd.experimentStopped ? 1u : 0u;
+    gX1ETsensCacheWork.alertLatched = gX1EProtState.alertLatched ? 1u : 0u;
+    gX1ETsensCacheWork.generation = generation;
+    gX1ETsensCacheCell.publish(gX1ETsensCacheWork, nowNs);
+    return (upd.capTightened || upd.alert || upd.generationChanged);
+}
+
+// Allocation/lock failure protection: never leave protection disarmed.
+// Enters the conservative gear (invalid sample path), alerts and stops boost.
+static void x1eProtectionFailSafe(const char *reason)
+{
+    IOLog("[x1e-protect] FAIL-SAFE (%s): entering conservative gear\n", reason);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+    const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t generation = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&x1e_protect_generation, generation, __ATOMIC_RELEASE);
+    if (gX1ETsensLock)
+        IOLockLock(gX1ETsensLock);
+    // Force the sustained-failure classification immediately (do not wait for
+    // three invalid samples): allocation failure is itself an unrecoverable
+    // protection fault for this boot.
+    if (gX1EProtState.invalidStreak < x1e_protect::kInvalidStreakForFailed)
+        gX1EProtState.invalidStreak = x1e_protect::kInvalidStreakForFailed;
+    x1e_protect::SensorSample none = {};
+    const x1e_protect::ProtectionUpdate upd =
+        x1e_protect::updateProtection(gX1EProtState, none, nowNs, limitC, lowPower, generation);
+    (void)x1eApplyProtectionLocked(upd, gX1ETsensLastSnap, 0u, nowNs, generation, limitC);
+    if (gX1ETsensLock)
+        IOLockUnlock(gX1ETsensLock);
+    if (!gX1ECpuGovCall && gX1ECpuFreqReady) {
+        // No async executor could be allocated: apply the conservative cap
+        // synchronously in this non-TSENS-lock context.
+        const uint32_t cap = x1e_protect::effectiveCpuCap(12u, upd.thermalCpuCap,
+                                                           lowPower);
+        X1ECpuSendResult sr = {};
+        (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[cap], &sr);
+    }
+    x1eWakeCpuGovAsync();
+    x1eNotifyGpuProtection();
+}
+
+// Single TSENS sampler owner. Readers use the published cache below; only
+// startup, wake and the 200 ms protection timer call this sampler.
 static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
 {
     if (!gX1ETsensLock)
         gX1ETsensLock = IOLockAlloc();
-    if (gX1ETsensLock)
-        IOLockLock(gX1ETsensLock);
+    if (!gX1ETsensLock) {
+        // Cannot safely serialize TSENS access: fail safe without MMIO.
+        if (!gX1ETsensMapFailed) {
+            gX1ETsensMapFailed = true;
+            x1eProtectionFailSafe("tsens-lock-alloc");
+        }
+        return gX1ETsensLastSnap;
+    }
+    IOLockLock(gX1ETsensLock);
 
     bool ready = (gX1ETsensBases[0] != nullptr);
     if (!ready && !gX1ETsensMapFailed) {
@@ -2549,72 +2924,119 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
         }
     }
 
-    x1e_tsens::Snapshot snap = x1e_tsens::sampleAll(gX1ETsensBases);
-    if (snap.valid) {
+    const x1e_tsens::Snapshot snap = x1e_tsens::sampleAll(gX1ETsensBases);
+    if (snap.valid)
         gX1ETsensLastSnap = snap;
-        int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
-        if (limitC < 70) limitC = 70;
-        if (limitC > 105) limitC = 105;
-        int32_t prev = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
-        int32_t next = prev;
-        if (snap.overallMaxMc >= (limitC + 5) * 1000) {
-            next = 2;
-        } else if (snap.overallMaxMc >= limitC * 1000) {
-            next = (prev == 2) ? 1 : 1;
-        } else if (snap.overallMaxMc <= (limitC - 5) * 1000) {
-            next = 0;
-        } else if (prev == 2) {
-            next = 1;
-        }
-        if (next != prev) {
-            int32_t whole = snap.overallMaxMc / 1000;
-            int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-            IOLog("[X1E-TSENS] thermal state %d -> %d (max=%d.%dC limit=%dC)\n",
-                  prev, next, whole, frac, limitC);
-            __atomic_store_n(&gX1EThermalState, next, __ATOMIC_RELEASE);
-        }
-        uint32_t maxLvl = (next == 2) ? 1u : (next == 1 ? 8u : 12u);
-        __atomic_store_n(&gX1EThermalMaxLvl, maxLvl, __ATOMIC_RELEASE);
 
-        // Route 2: 5-tier GPU thermal ceiling with hysteresis so sustained OC never overheats:
-        //   next==2 (overtemp) -> OPP 2 (390 MHz)
-        //   next==1 (>=limitC) -> OPP 9 (1100 MHz)
-        //   >=86 C             -> OPP 11 (1250 MHz stock ceiling)
-        //   >=80 C             -> OPP 12 (1375 MHz)
-        //   <76 C              -> OPP 13 (1500 MHz)
-        static int32_t sGpuThermalOpp = 13;
-        int32_t gpuThermalOpp = sGpuThermalOpp;
-        if (next == 2) {
-            gpuThermalOpp = 2;
-        } else if (next == 1) {
-            gpuThermalOpp = 9;
-        } else if (snap.overallMaxMc >= 86000) {
-            gpuThermalOpp = 11;
-        } else if (snap.overallMaxMc >= 80000) {
-            gpuThermalOpp = (sGpuThermalOpp <= 11) ? 11 : 12;
-        } else if (snap.overallMaxMc >= 76000) {
-            gpuThermalOpp = (sGpuThermalOpp < 12) ? 12 : sGpuThermalOpp;
-        } else {
-            gpuThermalOpp = 13;
-        }
-        if (gpuThermalOpp != sGpuThermalOpp) {
-            if (gpuThermalOpp <= 12 || sGpuThermalOpp <= 12) {
-                int32_t whole = snap.overallMaxMc / 1000;
-                int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-                IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (max=%d.%dC)\n",
-                      sGpuThermalOpp, gpuThermalOpp, whole, frac);
-            }
-            sGpuThermalOpp = gpuThermalOpp;
-        }
-        const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
-        const int32_t effectiveGpuOpp = x1e_lowpower::clampGpu(gpuThermalOpp, lowPower);
-        __atomic_store_n(&x1e_gpu_thermal_max_opp, effectiveGpuOpp, __ATOMIC_RELEASE);
+    x1e_protect::SensorSample ss = {};
+    uint32_t validMask = 0u;
+    for (uint32_t c = 0; c < 3u; ++c) {
+        if (snap.clusterMaxMc[c] > -90000)
+            validMask |= (1u << c);
     }
+    if (snap.gpuMaxMc > -90000) validMask |= (1u << 3);
+    if (snap.nspMaxMc > -90000) validMask |= (1u << 4);
+    ss.anyValid = snap.valid && validMask != 0u;
+    ss.validMask = validMask;
+    ss.overallMc = snap.overallMaxMc;
+    for (uint32_t c = 0; c < 3u; ++c) ss.clusterMaxMc[c] = snap.clusterMaxMc[c];
+    ss.gpuMaxMc = snap.gpuMaxMc;
+    ss.nspMaxMc = snap.nspMaxMc;
 
+    const int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+    const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t generation = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&x1e_protect_generation, generation, __ATOMIC_RELEASE);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+
+    const x1e_protect::ProtectionUpdate upd =
+        x1e_protect::updateProtection(gX1EProtState, ss, nowNs, limitC, lowPower, generation);
+
+    const x1e_tsens::Snapshot cacheSnap = snap.valid ? snap : gX1ETsensLastSnap;
+    const bool wake = x1eApplyProtectionLocked(upd, cacheSnap, snap.valid ? 1u : 0u,
+                                               nowNs, generation, limitC);
     x1e_tsens::Snapshot copy = gX1ETsensLastSnap;
-    if (gX1ETsensLock)
-        IOLockUnlock(gX1ETsensLock);
+    IOLockUnlock(gX1ETsensLock);
+    if (wake) {
+        // Wake the serialized CPU executor even when no load sample arrived,
+        // and kick the GPU DCVS loop on a cap tightening.
+        x1eWakeCpuGovAsync();
+        x1eNotifyGpuProtection();
+    }
     return copy;
+}
+
+// Observer-effect control: read the last sampler snapshot without touching TSENS
+// MMIO or taking the TSENS lock.
+static bool x1eTsensReadCached(X1ETsensCachedState *out)
+{
+    return gX1ETsensCacheCell.read(out);
+}
+
+static void x1eTsensTimerTick(thread_call_param_t, thread_call_param_t)
+{
+    if (!__atomic_load_n(&gX1ETsensTimerRun, __ATOMIC_ACQUIRE))
+        return;
+    (void)x1eTsensSampleAndUpdate();
+    if (__atomic_load_n(&gX1ETsensTimerRun, __ATOMIC_ACQUIRE) && gX1ETsensCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(200u, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gX1ETsensCall, dl);
+    }
+}
+
+static bool x1eTsensTimerEnsureStarted(void)
+{
+    if (__atomic_exchange_n(&gX1ETsensTimerRun, 1u, __ATOMIC_ACQ_REL) != 0u)
+        return gX1ETsensCall != nullptr;
+    if (!gX1ETsensCall)
+        gX1ETsensCall = thread_call_allocate(x1eTsensTimerTick, nullptr);
+    if (!gX1ETsensCall) {
+        __atomic_store_n(&gX1ETsensTimerRun, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    uint64_t dl = 0;
+    clock_interval_to_deadline(200u, kMillisecondScale, &dl);
+    thread_call_enter_delayed(gX1ETsensCall, dl);
+    return true;
+}
+
+// Initialize lock and sampler timer exactly once; protection sampling is
+// independent of whether the CPU governor is enabled.
+static void x1eTsensEnsureInit(void)
+{
+    if (__atomic_exchange_n(&gX1ETsensTimerInited, 1u, __ATOMIC_ACQ_REL) != 0u)
+        return;
+    if (!gX1ETsensLock)
+        gX1ETsensLock = IOLockAlloc();
+    if (!gX1ECpuGovCall)
+        gX1ECpuGovCall = thread_call_allocate(x1eCpuGovTick, nullptr);
+    if (!gX1ETsensLock || !gX1ECpuGovCall) {
+        x1eProtectionFailSafe("tsens-init-alloc");
+        return;
+    }
+    (void)x1eTsensSampleAndUpdate();
+    if (!x1eTsensTimerEnsureStarted())
+        x1eProtectionFailSafe("tsens-timer-alloc");
+}
+
+static void x1eTsensTimerSuspend(void)
+{
+    __atomic_store_n(&gX1ETsensTimerRun, 0u, __ATOMIC_RELEASE);
+    if (gX1ETsensCall)
+        thread_call_cancel_wait(gX1ETsensCall);
+}
+
+static void x1eTsensTimerResume(void)
+{
+    __atomic_store_n(&gX1ETsensTimerInited, 1u, __ATOMIC_RELEASE);
+    if (!gX1ETsensLock)
+        gX1ETsensLock = IOLockAlloc();
+    if (!gX1ECpuGovCall)
+        gX1ECpuGovCall = thread_call_allocate(x1eCpuGovTick, nullptr);
+    if (!gX1ETsensLock || !gX1ECpuGovCall || !x1eTsensTimerEnsureStarted())
+        x1eProtectionFailSafe("tsens-resume-alloc");
 }
 
 static int gX1EInputBoost = 1;
@@ -2622,56 +3044,19 @@ static int gX1EInputBoost = 1;
 // 钉页/解钉等 CPU 工作会停在 ~0.8 GHz（2026-12-21 USB4 NVMe 单流读实测）。
 static int gX1EIoBoostLvl = 12;
 
+// Protection wake: schedule the executor for any governor mode, including
+// gov=0/manual, so a tightening cap still forces a downshift. It is async
+// (thread_call_enter) and never runs mailbox I/O in the caller's context.
 static void x1eWakeCpuGovAsync(void)
 {
-    if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_RELAXED) == 3)
+    if (gX1ECpuGovCall &&
+        __atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) == 0)
         thread_call_enter(gX1ECpuGovCall);
 }
 
-static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const uint32_t sumU[3],
-                                      uint32_t totalBusyPct, uint32_t busiestCluster, bool uiActive,
-                                      bool inputBoost, bool animBoost, uint32_t top1Cluster, uint32_t top2Cluster)
-{
-    uint32_t lvl = 0u;
-    const bool uiBoost = inputBoost || animBoost;
-    const uint32_t fullThr = uiBoost ? 25u : 40u;
-    if (maxU[d] >= fullThr || sumU[d] >= 75u || (totalBusyPct >= 75u && d == busiestCluster)) {
-        lvl = 12u; // 3417600 kHz
-    } else if (maxU[d] >= 45u) {
-        lvl = 10u; // 2976000 kHz
-    } else if (maxU[d] >= 35u) {
-        lvl = 8u;  // 2515200 kHz
-    } else if (maxU[d] >= 25u) {
-        lvl = 6u;  // 1920000 kHz
-    } else if (maxU[d] >= 18u) {
-        lvl = 5u;  // 1670400 kHz
-    } else if (maxU[d] >= 12u) {
-        lvl = 3u;  // 1190400 kHz
-    } else if (maxU[d] >= 6u) {
-        lvl = 2u;  // 998400 kHz
-    } else if (maxU[d] >= 3u) {
-        lvl = 1u;  // 806400 kHz
-    }
-    if (uiBoost) {
-        const uint32_t busyThr = inputBoost ? 60u : 50u;
-        if (totalBusyPct >= busyThr) {
-            // 5.26 / 5.36: Under concurrent CPU load during active HID interaction or sustained UI animation
-            // (e.g. cold-starting Maps/Photos while dragging Safari or scrolling), hold top-2 clusters at 3.42 GHz
-            // and 3rd cluster at 2.98 GHz to prevent WindowServer CPU encode jitter; drops when idle.
-            if ((d == top1Cluster || d == top2Cluster) && lvl < 12u)
-                lvl = 12u; // 3417600 kHz
-            else if (lvl < 10u)
-                lvl = 10u; // 2976000 kHz
-        } else if ((d == top1Cluster || d == top2Cluster) && lvl < 10u) {
-            lvl = 10u; // 2976000 kHz floor on top-2 active clusters during 550ms input / sustained animation window
-        } else if (lvl < 5u) {
-            lvl = 5u;  // 1670400 kHz floor on remaining cluster
-        }
-    } else if (uiActive && d == busiestCluster && lvl < 5u) {
-        lvl = 5u; // 1670400 kHz floor only on the active UI cluster
-    }
-    return lvl;
-}
+// CPU target decomposition is provided by x1e_diag::evaluateCpuTarget in
+// X1EDvfsTelemetry.h: base demand, UI/input floor and I/O floor are recorded
+// separately while the resulting floorTarget preserves the existing policy.
 
 static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2718,12 +3103,21 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
         return;
-    int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
-    if (gov == 0)
-        return;
+    const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
+
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t tickDtNs = (gX1ECpuDiagLastTickNs != 0u && nowNs > gX1ECpuDiagLastTickNs)
+        ? (nowNs - gX1ECpuDiagLastTickNs) : 0ULL;
+    if (!__atomic_load_n(&gX1ETsensTimerInited, __ATOMIC_ACQUIRE))
+        x1eTsensEnsureInit();
+    X1ETsensCachedState cached = {};
+    (void)gX1ETsensCacheCell.read(&cached);
+    const bool protectBoost = (__atomic_load_n(&x1e_protect_boost_allowed, __ATOMIC_ACQUIRE) != 0u);
 
     X1EPlatformShared *shared = x1ePlatformShared();
-    const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
+    const bool boostEnabled = protectBoost &&
+        (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
     bool inputBoost = false;
     if (gov == 3 && shared && boostEnabled) {
         const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
@@ -2739,38 +3133,126 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     // 存储 I/O 保底：30 ms 内有 I/O 时，把有活动（maxU >= 5%）的簇抬到 gX1EIoBoostLvl
     const uint32_t ioBoostLvl = static_cast<uint32_t>(__atomic_load_n(&gX1EIoBoostLvl, __ATOMIC_RELAXED));
     bool ioBoost = false;
-    if (gov == 3 && shared && ioBoostLvl != 0u) {
+    if (gov == 3 && shared && protectBoost && ioBoostLvl != 0u) {
         const uint32_t lastIo = __atomic_load_n(&shared->storageIoLastMs, __ATOMIC_ACQUIRE);
         if (lastIo != 0u && static_cast<uint32_t>(x1eUptimeMs32() - lastIo) <= 30u)
             ioBoost = true;
     }
 
-    static uint64_t lastThermalSample = 0;
-    const uint64_t sampleTime = mach_absolute_time();
-    uint64_t sinceThermal = 0;
-    if (sampleTime >= lastThermalSample)
-        absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
-    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
-        lastThermalSample = sampleTime;
-        (void)x1eTsensSampleAndUpdate();
+    // Low-frequency read-only GET check (10 s); never grab the mailbox every tick.
+    static uint64_t sLastGetCheckNs = 0;
+    if (gX1ECpuFreqReady && gX1ECpuFreqLock && gX1ECpucpTxBase && gX1EScmiShmemBase &&
+        (sLastGetCheckNs == 0u || nowNs < sLastGetCheckNs ||
+         (nowNs - sLastGetCheckNs) >= 10000000000ULL)) {
+        if (IOLockTryLock(gX1ECpuFreqLock)) {
+            uint32_t gotLvl = 0u;
+            int grc = x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase, 0u,
+                                               &gotLvl, gX1EScmiToken++, x1eAuxDelayUs);
+            IOLockUnlock(gX1ECpuFreqLock);
+            __atomic_store_n(&gX1EDiagLastGetNs, nowNs, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1EDiagLastGetRc, grc, __ATOMIC_RELEASE);
+            if (grc != 0)
+                __atomic_fetch_add(&gX1EDiagGetFailures, 1ULL, __ATOMIC_RELAXED);
+            sLastGetCheckNs = nowNs;
+        }
     }
+
+    // Protection authority is the shared atomic cap; the cache may lag if a
+    // snapshot publish was dropped, so never use a cached value that relaxes it.
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+    if (cached.header.version != 0u && cached.thermalCpuCap < thermalMaxLvl)
+        thermalMaxLvl = cached.thermalCpuCap;
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
     const bool lowPower = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
-    thermalMaxLvl = x1e_lowpower::clampCpu(thermalMaxLvl, lowPower);
+    thermalMaxLvl = x1e_protect::effectiveCpuCap(12u, thermalMaxLvl, lowPower);
+    // Re-check protection right before policy use: a failed/stale sample during
+    // this tick must not leave an extra input/animation/I/O boost queued.
+    const bool protectBoostNow =
+        (__atomic_load_n(&x1e_protect_boost_allowed, __ATOMIC_ACQUIRE) != 0u) &&
+        (__atomic_load_n(&x1e_protect_experiment_stopped, __ATOMIC_ACQUIRE) == 0u);
+    if (!protectBoostNow) {
+        inputBoost = false;
+        ioBoost = false;
+    }
+    const bool boostEnabledNow = protectBoostNow &&
+        (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
 
     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
+    uint64_t frameDelta = (frames >= gX1ECpuGovLastFrames) ? (frames - gX1ECpuGovLastFrames) : 0u;
     bool uiActive = (frames != gX1ECpuGovLastFrames);
     gX1ECpuGovLastFrames = frames;
     static uint32_t gX1ECpuAnimStreak = 0u;
-    if (uiActive && gov == 3 && boostEnabled) {
+    if (uiActive && gov == 3 && boostEnabledNow) {
         if (gX1ECpuAnimStreak < 20u)
             gX1ECpuAnimStreak++;
     } else {
         gX1ECpuAnimStreak = 0u;
     }
     const bool animBoost = (gX1ECpuAnimStreak >= 3u);
+    uint64_t hidAgeNs = 0u;
+    uint64_t ioAgeNs = 0u;
+    if (shared) {
+        const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
+        const uint64_t nowAbs = mach_absolute_time();
+        if (lastIn != 0ULL && nowAbs >= lastIn)
+            absolutetime_to_nanoseconds(nowAbs - lastIn, &hidAgeNs);
+        const uint32_t lastIo = __atomic_load_n(&shared->storageIoLastMs, __ATOMIC_ACQUIRE);
+        if (lastIo != 0u)
+            ioAgeNs = static_cast<uint64_t>(static_cast<uint32_t>(x1eUptimeMs32() - lastIo)) * 1000000ULL;
+    }
 
+    // R0: only actual SET requests update last-success residency levels. A tick
+    // with no request is Event::kNone (never counted as a success).
+    x1e_diag::ResidencyEvent reqEvent = x1e_diag::ResidencyEvent::kNone;
+    x1e_diag::ResidencyLevels reqLevels = {};
+    auto noteCpuSend = [&](int rc, const X1ECpuSendResult &sr) {
+        if (sr.sentMask == 0u)
+            return;
+        for (uint32_t d = 0; d < 3u; ++d) {
+            const uint32_t bit = 1u << d;
+            if (sr.sentMask & bit)
+                gX1ECpuLastSetRc[d] = sr.rc[d];
+            // Per-domain lastOk comes from the actual SET result (cached level
+            // only changes on success), never from the global last-send rc.
+            gX1ECpuDiagWork.cluster[d].rc = gX1ECpuLastSetRc[d];
+            gX1ECpuDiagWork.cluster[d].lastSuccessLvl = gX1EClusterHwLvl[d];
+        }
+        if (rc == 0 && sr.okMask == sr.sentMask) {
+            reqEvent = x1e_diag::ResidencyEvent::kSuccess;
+            reqLevels.cpuValid = true;
+            for (uint32_t d = 0; d < 3u; ++d)
+                reqLevels.cpuLvl[d] = sr.applied[d];
+        } else {
+            reqEvent = x1e_diag::ResidencyEvent::kFailure;
+        }
+    };
+    auto enforceProtectionDownshift = [&]() {
+        uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
+        bool any = false;
+        for (uint32_t d = 0; d < 3u; ++d) {
+            if (nextL[d] > thermalMaxLvl) {
+                nextL[d] = thermalMaxLvl;
+                gX1EClusterHoldTicks[d] = 0u;
+                gX1EClusterDownDiv[d] = 0u;
+                any = true;
+            }
+        }
+        if (any && gX1ECpuFreqReady) {
+            for (uint32_t d = 0; d < 3u; ++d)
+                gX1ECpuDiagWork.cluster[d].finalRequest = nextL[d];
+            X1ECpuSendResult sr = {};
+            const int rc = x1eCpuFreqSetClusterLevels(nextL, false, &sr);
+            noteCpuSend(rc, sr);
+        }
+    };
+    static uint32_t sPrevCapLvl = 12u;
+    if (thermalMaxLvl < sPrevCapLvl) {
+        for (uint32_t d = 0; d < 3u; ++d) {
+            gX1EClusterHoldTicks[d] = 0u;
+            gX1EClusterDownDiv[d] = 0u;
+        }
+    }
+    sPrevCapLvl = thermalMaxLvl;
     if (gov == 3) {
         const x1e_cputopo::Topology topo = x1eDetectedTopology();
         x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
@@ -2778,6 +3260,15 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         const uint32_t *maxU = sample.maxU;
         const uint32_t *sumU = sample.sumU;
         if (sample.ok && gX1EPerCpuInit) {
+            // Distinguish the CPUs actually read in this sample from the static
+            // topology physical mask; never use topo.physMask as sample validity.
+            gX1ECpuDiagWork.sampleMask = sample.validCpuMask;
+            gX1ECpuDiagWork.physMask = topo.physMask;
+            for (uint32_t d = 0; d < 3u; ++d) {
+                gX1ECpuDiagWork.maxU[d] = maxU[d];
+                gX1ECpuDiagWork.sumU[d] = sumU[d];
+                gX1ECpuDiagWork.activeCount[d] = sample.activeInCluster[d];
+            }
             uint32_t rIdx = gX1EUtilRingIdx;
             gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
             if (gX1EUtilRingCount < kX1EUtilWinTicks)
@@ -2793,8 +3284,11 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                                  gX1EUtilRingCount ? (acc / gX1EUtilRingCount) : 0u,
                                  __ATOMIC_RELAXED);
             }
-            if (shared)
+            if (shared) {
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
+                // Timestamp the CPU peak so the GPU side can expire stale samples.
+                __atomic_store_n(&x1e_cpu_peak_update_ns, nowNs, __ATOMIC_RELEASE);
+            }
 
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
             uint32_t busiestCluster = 0u;
@@ -2807,17 +3301,52 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 if (d != top1Cluster && sumU[d] >= sumU[top2Cluster])
                     top2Cluster = d;
             }
+            gX1ECpuDiagWork.globalSum = totalBusyPct;
+            gX1ECpuDiagWork.top1Cluster = top1Cluster;
+            gX1ECpuDiagWork.top2Cluster = top2Cluster;
 
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
             bool anyChange = false;
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
-                                                     inputBoost, animBoost, top1Cluster, top2Cluster);
-                if (ioBoost && maxU[d] >= 5u && wantL < ioBoostLvl)
-                    wantL = ioBoostLvl;
+                x1e_diag::CpuTargetInput ti = {};
+                ti.maxU = maxU[d];
+                ti.sumU = sumU[d];
+                ti.activeCount = sample.activeInCluster[d];
+                ti.totalBusyPct = totalBusyPct;
+                ti.uiActive = uiActive;
+                ti.inputBoost = inputBoost;
+                ti.animBoost = animBoost;
+                ti.isBusiest = (d == busiestCluster);
+                ti.isTop1 = (d == top1Cluster);
+                ti.isTop2 = (d == top2Cluster);
+                const bool boostAllowedAtSend =
+                    (__atomic_load_n(&x1e_protect_boost_allowed, __ATOMIC_ACQUIRE) != 0u) &&
+                    (__atomic_load_n(&x1e_protect_experiment_stopped, __ATOMIC_ACQUIRE) == 0u);
+                ti.inputBoost = inputBoost && boostAllowedAtSend;
+                ti.animBoost = animBoost && boostAllowedAtSend;
+                ti.ioBoost = ioBoost && boostAllowedAtSend;
+                ti.ioBoostLvl = ioBoostLvl;
+                const x1e_diag::CpuTargetSplit ts = x1e_diag::evaluateCpuTarget(ti);
+                const uint32_t rawL = ts.baseTarget;
+                const uint32_t floorL = ts.floorTarget;
+                uint32_t wantL = floorL;
                 if (wantL > thermalMaxLvl)
                     wantL = thermalMaxLvl;
+
+                x1e_diag::CpuClusterDiag &cd = gX1ECpuDiagWork.cluster[d];
+                cd.maxU = maxU[d];
+                cd.sumU = sumU[d];
+                cd.activeCount = sample.activeInCluster[d];
+                cd.rawTarget = ts.baseTarget;
+                cd.uiFloor = ts.uiFloor;
+                cd.uiTarget = ts.uiTarget;
+                cd.ioFloor = ts.ioFloor;
+                cd.floorTarget = ts.floorTarget;
+                cd.reasonMask = ts.reasonMask;
+                cd.cap = thermalMaxLvl;
+                cd.lastSuccessLvl = gX1EClusterHwLvl[d];
+                cd.rc = gX1ECpuLastSetRc[d];
 
                 if (wantL > curL) {
                     nextL[d] = wantL;
@@ -2839,39 +3368,142 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 } else {
                     gX1EClusterDownDiv[d] = 0u;
                 }
+                cd.hold = gX1EClusterHoldTicks[d];
+                cd.down = gX1EClusterDownDiv[d];
+                cd.finalRequest = nextL[d]; // actual request after hold/down
+                const uint32_t cflags = x1e_diag::classifyCpuDecision(
+                    rawL, floorL, nextL[d], curL, floorL != 0u);
+                cd.classifyFlags = cflags;
+                x1e_diag::noteCpuClassification(gX1ECpuDiagWork, cflags);
                 if (nextL[d] != curL)
                     anyChange = true;
             }
             if (anyChange && gX1ECpuFreqReady) {
-                (void)x1eCpuFreqSetClusterLevels(nextL, false);
+                X1ECpuSendResult sr = {};
+                const int rc = x1eCpuFreqSetClusterLevels(nextL, false, &sr);
+                noteCpuSend(rc, sr);
             }
         } else if (sample.ok) {
             gX1EPerCpuInit = true;
+            // No usable per-cluster sample yet: still force a cap downshift.
+            enforceProtectionDownshift();
+        } else {
+            // No load sample: protection must still downshift to the current cap.
+            enforceProtectionDownshift();
         }
     } else {
-        // Legacy gov=1 / gov=2 behavior with TSENS thermal ceiling
-        uint32_t load1m = __atomic_load_n(&avenrun[0], __ATOMIC_RELAXED);
-        uint32_t schedLoad = __atomic_load_n(&sched_load_average, __ATOMIC_RELAXED);
-        bool cpuActive = (schedLoad >= 1u) || (load1m >= 200u);
-        bool active = (gov == 2) || uiActive || cpuActive;
-        uint32_t target = gX1ECpuCurKhz;
-        if (active) {
-            gX1ECpuGovIdleTicks = 0u;
-            target = gX1ECpuMaxKhz;
-        } else {
-            gX1ECpuGovIdleTicks++;
-            if (gX1ECpuGovIdleTicks >= 60u) target = 998400u;       // 6s idle -> 1.0 GHz
-            else if (gX1ECpuGovIdleTicks >= 30u) target = 1670400u; // 3s idle -> 1.67 GHz
-        }
-        uint32_t capKhz = kX1EOppKhz[thermalMaxLvl];
-        if (target > capKhz)
-            target = capKhz;
-        if (target != gX1ECpuCurKhz && gX1ECpuFreqReady) {
-            (void)x1eCpuFreqSetAllClustersKhz(target);
+        // Protection enforcement runs even with gov=0 (manual/stopped) and
+        // without load samples so a tightened cap is always applied.
+        enforceProtectionDownshift();
+        if (gov == 1 || gov == 2) {
+            // Legacy gov=1 / gov=2 behavior with TSENS thermal ceiling
+            uint32_t load1m = __atomic_load_n(&avenrun[0], __ATOMIC_RELAXED);
+            uint32_t schedLoad = __atomic_load_n(&sched_load_average, __ATOMIC_RELAXED);
+            bool cpuActive = (schedLoad >= 1u) || (load1m >= 200u);
+            bool active = (gov == 2) || uiActive || cpuActive;
+            uint32_t target = gX1ECpuCurKhz;
+            if (active) {
+                gX1ECpuGovIdleTicks = 0u;
+                target = gX1ECpuMaxKhz;
+            } else {
+                gX1ECpuGovIdleTicks++;
+                if (gX1ECpuGovIdleTicks >= 60u) target = 998400u;       // 6s idle -> 1.0 GHz
+                else if (gX1ECpuGovIdleTicks >= 30u) target = 1670400u; // 3s idle -> 1.67 GHz
+            }
+            uint32_t capKhz = kX1EOppKhz[thermalMaxLvl];
+            if (target > capKhz)
+                target = capKhz;
+            if (target != gX1ECpuCurKhz && gX1ECpuFreqReady) {
+                X1ECpuSendResult sr = {};
+                const int rc = x1eCpuFreqSetAllClustersKhz(target, &sr);
+                noteCpuSend(rc, sr);
+            }
         }
     }
 
-    if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
+    // R0: single-writer residency accounting and per-second consistent snapshot.
+    {
+        const uint32_t gen = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+        const x1e_diag::ResidencyLevels *evLevels =
+            reqLevels.cpuValid ? &reqLevels : nullptr;
+        uint64_t resDtNs = 0;
+        // Sleep/wake timestamps were recorded by the sleep handlers; settle them
+        // here in the single writer executor so sleep is never counted as awake.
+        const uint64_t pendingWake = __atomic_load_n(&gX1ECpuPendingWakeNs, __ATOMIC_ACQUIRE);
+        const uint64_t pendingSleep = __atomic_load_n(&gX1ECpuPendingSleepStartNs, __ATOMIC_ACQUIRE);
+        if (pendingWake != 0u && pendingSleep != 0u) {
+            const uint64_t sleepStart = pendingSleep;
+            const uint64_t wakeNs = pendingWake;
+            if (!gX1ECpuResidencyReady) {
+                x1e_diag::residencyInit(gX1ECpuResidency);
+                x1e_diag::residencyBeginGeneration(gX1ECpuResidency, gen + 1u, wakeNs);
+                gX1ECpuResidencyReady = true;
+                gX1ECpuDiagGeneration = gen;
+            } else {
+                if (gX1ECpuDiagLastTickNs != 0u && sleepStart > gX1ECpuDiagLastTickNs) {
+                    x1e_diag::residencyTick(gX1ECpuResidency, sleepStart,
+                                            sleepStart - gX1ECpuDiagLastTickNs, 0ULL,
+                                            x1e_diag::ResidencyEvent::kNone, nullptr);
+                }
+                if (wakeNs > sleepStart)
+                    x1e_diag::residencySleep(gX1ECpuResidency, wakeNs, wakeNs - sleepStart);
+                x1e_diag::residencyBeginGeneration(gX1ECpuResidency, gen + 1u, wakeNs);
+                gX1ECpuDiagGeneration = gen;
+            }
+            gX1ECpuDiagLastTickNs = wakeNs;
+            __atomic_store_n(&gX1ECpuPendingSleepStartNs, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1ECpuPendingWakeNs, 0u, __ATOMIC_RELEASE);
+        }
+        if (!gX1ECpuResidencyReady) {
+            x1e_diag::residencyInit(gX1ECpuResidency);
+            const uint64_t startNs = (nowNs >= tickDtNs) ? (nowNs - tickDtNs) : nowNs;
+            x1e_diag::residencyBeginGeneration(gX1ECpuResidency, gen + 1u, startNs);
+            gX1ECpuResidencyReady = true;
+            gX1ECpuDiagGeneration = gen;
+        } else if (gen != gX1ECpuDiagGeneration) {
+            // Unexpected generation change while awake: attribute this interval
+            // to the new generation starting at the last observation point.
+            x1e_diag::residencyBeginGeneration(gX1ECpuResidency, gen + 1u, gX1ECpuDiagLastTickNs);
+            gX1ECpuDiagGeneration = gen;
+        }
+        if (gX1ECpuDiagLastTickNs != 0u && nowNs > gX1ECpuDiagLastTickNs)
+            resDtNs = nowNs - gX1ECpuDiagLastTickNs;
+        if (resDtNs != 0u)
+            x1e_diag::residencyTick(gX1ECpuResidency, nowNs, resDtNs, 0ULL,
+                                    reqEvent, evLevels);
+        if (gX1ECpuFreqReady &&
+            (gX1ECpuDiagLastPublishNs == 0u || nowNs < gX1ECpuDiagLastPublishNs ||
+             (nowNs - gX1ECpuDiagLastPublishNs) >= 1000000000ULL)) {
+            x1e_diag::GenResidency res = {};
+            const bool resValid = x1e_diag::residencyRead(
+                gX1ECpuResidency, gX1ECpuResidency.current, 0ULL, &res);
+            gX1ECpuDiagWork.tickIntervalNs = resDtNs;
+            gX1ECpuDiagWork.frameDelta = frameDelta;
+            gX1ECpuDiagWork.hidAgeNs = hidAgeNs;
+            gX1ECpuDiagWork.ioAgeNs = ioAgeNs;
+            gX1ECpuDiagWork.animStreak = gX1ECpuAnimStreak;
+            gX1ECpuDiagWork.thermalCap = thermalMaxLvl;
+            gX1ECpuDiagWork.finalCap = thermalMaxLvl;
+            gX1ECpuDiagWork.lowPower = lowPower ? 1u : 0u;
+            gX1ECpuDiagWork.generation = gen;
+            gX1ECpuDiagWork.resValid = resValid;
+            if (resValid)
+                gX1ECpuDiagWork.res = res;
+            for (uint32_t d = 0; d < 3u; ++d) {
+                gX1ECpuDiagWork.cluster[d].rc = gX1ECpuLastSetRc[d];
+                gX1ECpuDiagWork.cluster[d].lastSuccessLvl = gX1EClusterHwLvl[d];
+            }
+            // publish() returns false when readers pin the target slot (drop is
+            // recorded in the drop counter); the previously published snapshot
+            // stays valid and no partially written snapshot is exposed.
+            gX1ECpuDiagCell.publish(gX1ECpuDiagWork, nowNs);
+            gX1ECpuDiagLastPublishNs = nowNs;
+        }
+        gX1ECpuDiagLastTickNs = nowNs;
+    }
+
+    if (gX1ECpuGovCall && gov != 0 &&
+        __atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) == 0) {
         uint64_t dl = 0;
         uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || ioBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
@@ -2892,11 +3524,10 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     if (val >= 1) {
         if (!gX1ECpuFreqReady) {
-            if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-            if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+            if (!x1eCpuFreqLockEnsure()) return ENOMEM;
             char tmp[256];
             (void)x1eCpuFreqProbeLocked(tmp, sizeof(tmp));
-            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+            IOLockUnlock(gX1ECpuFreqLock);
         }
         if (val == 3) {
             gX1EPerCpuInit = false;
@@ -2950,6 +3581,41 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c1_khz, CTLTYPE_INT | CTLFLAG_RD
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c2_khz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 2, x1eCpuFreqClusterKhzSysctl, "I", "X1E CPU cluster 2 current frequency (kHz)");
 
+// LPM changes rely on the existing protection state and caps; they must not
+// sample TSENS (no observer effect, no extra MMIO/mailbox access).
+static void x1eApplyLowPowerNoSample(bool lowPower)
+{
+    if (!gX1ETsensLock)
+        gX1ETsensLock = IOLockAlloc();
+    if (!gX1ETsensLock) {
+        // Allocation failure: never relax; keep the conservative ceiling.
+        if (lowPower) {
+            const int32_t curGpu = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&x1e_gpu_thermal_max_opp,
+                             x1e_lowpower::clampGpu(curGpu, true), __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&x1e_protect_boost_allowed, 0u, __ATOMIC_RELEASE);
+        x1eWakeCpuGovAsync();
+        x1eNotifyGpuProtection();
+        return;
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+    const uint32_t generation = __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE);
+    IOLockLock(gX1ETsensLock);
+    const x1e_protect::ProtectionUpdate upd =
+        x1e_protect::applyLowPowerCap(gX1EProtState, lowPower);
+    const bool wake = x1eApplyProtectionLocked(upd, gX1ETsensLastSnap,
+                                               gX1ETsensLastSnap.valid ? 1u : 0u,
+                                               nowNs, generation, limitC);
+    IOLockUnlock(gX1ETsensLock);
+    if (wake || upd.capTightened) {
+        x1eWakeCpuGovAsync();
+        x1eNotifyGpuProtection();
+    }
+}
+
 static int x1eLowPowerSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -2958,8 +3624,7 @@ static int x1eLowPowerSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     if (err || !req->newptr) return err;
     if (val != 0 && val != 1) return EINVAL;
     __atomic_store_n(&gX1ELowPowerMode, val, __ATOMIC_RELEASE);
-    (void)x1eTsensSampleAndUpdate();
-    x1eWakeCpuGovAsync();
+    x1eApplyLowPowerNoSample(val != 0);
     char buf[128];
     snprintf(buf, sizeof(buf), "enabled=%d cpuMaxLvl=%u gpuMaxOpp=%d", val,
              x1e_lowpower::clampCpu(__atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE), val != 0),
@@ -3010,8 +3675,7 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
     if (err || !req->newptr) return err;
     if (val < 0 || val > 2) return EINVAL;
 
-    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    if (!x1eCpuFreqLockEnsure()) return ENOMEM;
 
     int rc = 0;
     char buf[384] = {};
@@ -3039,7 +3703,7 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
         if (src != 0) rc = EIO;
     }
     x1eMemlatFormatStatusLocked(buf, sizeof(buf));
-    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    IOLockUnlock(gX1ECpuFreqLock);
 
     if (gX1EDisplay) gX1EDisplay->setProperty("X1EMemlat", buf);
     IOLog("X1EMemlat: ctl=%d rc=%d %s\n", val, rc, buf);
@@ -3051,8 +3715,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 
 static int x1eMemlatStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    if (!x1eCpuFreqLockEnsure()) return ENOMEM;
     if (x1eCpuFreqEnsureMappedLocked()) {
         if (gX1EMemlatState.protoVer == 0u) {
             (void)x1e_memlat::probeVersion(gX1ECpucpTxBase, gX1EScmiShmemBase,
@@ -3063,7 +3726,7 @@ static int x1eMemlatStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl
     }
     char buf[384] = {};
     x1eMemlatFormatStatusLocked(buf, sizeof(buf));
-    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    IOLockUnlock(gX1ECpuFreqLock);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -3078,8 +3741,7 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     if (err || !req->newptr) return err;
     if (val < 200000 || val > 4224000) return EINVAL;
 
-    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    if (!x1eCpuFreqLockEnsure()) return ENOMEM;
     int rc = 0;
     if (!x1eCpuFreqEnsureMappedLocked() || !gX1EMemlatState.configured) {
         rc = ENODEV;
@@ -3090,7 +3752,7 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
         if (mrc == 0) gX1EMemlatDdrMinKhz = static_cast<uint32_t>(val);
         else rc = EIO;
     }
-    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    IOLockUnlock(gX1ECpuFreqLock);
     return rc;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -3099,9 +3761,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW
 
 static int x1eTsensSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    x1e_tsens::Snapshot s = x1eTsensSampleAndUpdate();
-    auto fmtC = [](char *dst, size_t sz, int32_t mc) {
-        if (mc <= -90000) {
+    X1ETsensCachedState c = {};
+    const bool have = x1eTsensReadCached(&c);
+    const bool valid = have && c.validFlag != 0u;
+    auto fmtC = [valid](char *dst, size_t sz, int32_t mc) {
+        if (!valid || mc <= -90000) {
             snprintf(dst, sz, "NA");
         } else {
             int32_t a = (mc < 0) ? -mc : mc;
@@ -3109,16 +3773,16 @@ static int x1eTsensSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
         }
     };
     char bMax[16], bC0[16], bC1[16], bC2[16], bGpu[16], bNsp[16];
-    fmtC(bMax, sizeof(bMax), s.overallMaxMc);
-    fmtC(bC0, sizeof(bC0), s.clusterMaxMc[0]);
-    fmtC(bC1, sizeof(bC1), s.clusterMaxMc[1]);
-    fmtC(bC2, sizeof(bC2), s.clusterMaxMc[2]);
-    fmtC(bGpu, sizeof(bGpu), s.gpuMaxMc);
-    fmtC(bNsp, sizeof(bNsp), s.nspMaxMc);
+    fmtC(bMax, sizeof(bMax), c.snap.overallMaxMc);
+    fmtC(bC0, sizeof(bC0), c.snap.clusterMaxMc[0]);
+    fmtC(bC1, sizeof(bC1), c.snap.clusterMaxMc[1]);
+    fmtC(bC2, sizeof(bC2), c.snap.clusterMaxMc[2]);
+    fmtC(bGpu, sizeof(bGpu), c.snap.gpuMaxMc);
+    fmtC(bNsp, sizeof(bNsp), c.snap.nspMaxMc);
     char out[192];
     snprintf(out, sizeof(out), "max=%s c0=%s c1=%s c2=%s gpu=%s nsp=%s thr=%d valid=%d",
              bMax, bC0, bC1, bC2, bGpu, bNsp,
-             __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED), s.valid ? 1 : 0);
+             static_cast<int>(have ? c.thermalState : 0u), valid ? 1 : 0);
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tsens, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -3128,13 +3792,238 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tsens, CTLTYPE_STRING | CTLFLAG_RD | CTL
 static int x1eTsensMaxMcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
-    x1e_tsens::Snapshot s = x1eTsensSampleAndUpdate();
-    int val = s.valid ? static_cast<int>(s.overallMaxMc) : -100000;
+    X1ETsensCachedState c = {};
+    const bool have = x1eTsensReadCached(&c);
+    const bool valid = have && c.validFlag != 0u;
+    int val = valid ? static_cast<int>(c.snap.overallMaxMc) : -100000;
     return sysctl_handle_int(oidp, &val, 0, req);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tsens_max_mc, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eTsensMaxMcSysctl, "I",
                   "X1E TSENS v2 maximum SoC temperature (milli-Celsius)");
+
+// R0 observer-effect control node: reads the sampler's last consistent snapshot
+// without touching TSENS MMIO or taking the TSENS lock. The legacy debug nodes
+// now also read this cache and never resample.
+static int x1eTsensCachedSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    X1ETsensCachedState c = {};
+    const bool have = x1eTsensReadCached(&c);
+    auto fmtC = [have](char *dst, size_t sz, int32_t mc) {
+        if (!have || mc <= -90000) {
+            snprintf(dst, sz, "NA");
+        } else {
+            int32_t a = (mc < 0) ? -mc : mc;
+            snprintf(dst, sz, "%s%d.%dC", (mc < 0) ? "-" : "", a / 1000, (a % 1000) / 100);
+        }
+    };
+    char bMax[16], bC0[16], bC1[16], bC2[16], bGpu[16], bNsp[16];
+    fmtC(bMax, sizeof(bMax), c.snap.overallMaxMc);
+    fmtC(bC0, sizeof(bC0), c.snap.clusterMaxMc[0]);
+    fmtC(bC1, sizeof(bC1), c.snap.clusterMaxMc[1]);
+    fmtC(bC2, sizeof(bC2), c.snap.clusterMaxMc[2]);
+    fmtC(bGpu, sizeof(bGpu), c.snap.gpuMaxMc);
+    fmtC(bNsp, sizeof(bNsp), c.snap.nspMaxMc);
+    char out[288];
+    snprintf(out, sizeof(out),
+             "max=%s c0=%s c1=%s c2=%s gpu=%s nsp=%s thr=%u valid=%u cached=1 sensor=%s cpuCap=%u gpuCap=%d boost=%u stopped=%u seq=%llu",
+             bMax, bC0, bC1, bC2, bGpu, bNsp,
+             c.thermalState, c.validFlag,
+             x1e_protect::sensorStateName(static_cast<x1e_protect::SensorState>(c.sensorState)),
+             c.thermalCpuCap, c.thermalGpuCap, c.boostAllowed, c.experimentStopped,
+             static_cast<unsigned long long>(c.header.seq));
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tsens_cached, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eTsensCachedSysctl, "A",
+                  "X1E TSENS v2 cached snapshot (no MMIO, observer-effect control)");
+
+// Allocation-free diagnostic writer for the 2048-byte sysctl stack buffer.
+// Any overflow is marked explicitly in the output instead of being truncated
+// silently.
+struct X1EDiagOut {
+    char *base;
+    size_t size;
+    size_t len;
+    bool truncated;
+};
+
+__attribute__((format(printf, 2, 3)))
+static void x1eDiagAppend(X1EDiagOut &w, const char *fmt, ...)
+{
+    if (w.truncated || !w.base || w.size == 0u)
+        return;
+    const size_t rem = w.size - w.len;
+    if (rem == 0u) {
+        w.truncated = true;
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(w.base + w.len, rem, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        w.truncated = true;
+        w.base[w.len] = '\0';
+        return;
+    }
+    const size_t nlen = static_cast<size_t>(n);
+    if (nlen >= rem) {
+        w.truncated = true;
+        w.len = w.size - 1u;
+        return;
+    }
+    w.len += nlen;
+}
+
+static void x1eDiagFinish(X1EDiagOut &w)
+{
+    if (!w.base || w.size == 0u)
+        return;
+    if (w.truncated) {
+        static const char kMark[] = "...TRUNCATED";
+        const size_t markLen = sizeof(kMark) - 1u;
+        if (w.size > markLen + 1u) {
+            if (w.len + markLen >= w.size)
+                w.len = w.size - markLen - 1u;
+            for (size_t i = 0; i < markLen; ++i)
+                w.base[w.len + i] = kMark[i];
+            w.len += markLen;
+        } else if (w.size > 1u) {
+            const size_t maxCopy = w.size - 1u;
+            for (size_t i = 0; i < maxCopy && i < markLen; ++i)
+                w.base[i] = kMark[i];
+            w.len = maxCopy;
+        } else {
+            w.len = 0u;
+        }
+    }
+    w.base[w.len] = '\0';
+}
+
+// R0 read-only diagnostics: CPU decision/residency snapshot, candidate-table
+// state, low-frequency GET status and protection state. No hardware writes.
+static int x1eDvfsDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    // Readers only consume published snapshots; they never touch the live
+    // single-writer residency tracker or candidate/protection working state.
+    x1e_diag::CpuDecisionRecord cpu = {};
+    const bool cpuHave = gX1ECpuDiagCell.read(&cpu);
+    X1ETsensCachedState tc = {};
+    const bool tsHave = x1eTsensReadCached(&tc);
+    const x1e_diag::GenResidency res = cpuHave ? cpu.res : x1e_diag::GenResidency{};
+    const bool resHave = cpuHave && cpu.resValid;
+    bool candValid = false;
+    bool candReadOnly = false;
+    uint32_t candDomains = 0u;
+    uint32_t candReported = 0u;
+    uint32_t candVersion = 0u;
+    x1e_perf::ProbeError candErr = x1e_perf::ProbeError::kOk;
+    if (gX1ECpuFreqLock && IOLockTryLock(gX1ECpuFreqLock)) {
+        candValid = gX1ECpuCand.valid;
+        candReadOnly = gX1ECpuCand.readOnly;
+        candDomains = gX1ECpuCand.domainCount;
+        candReported = gX1ECpuCand.reportedDomainCount;
+        candVersion = gX1ECpuCand.versionRaw;
+        candErr = gX1ECpuCand.error;
+        IOLockUnlock(gX1ECpuFreqLock);
+    }
+    char stackOut[2048];
+    X1EDiagOut w = { stackOut, sizeof(stackOut), 0u, false };
+    x1eDiagAppend(w, "cand valid=%u ro=%u domains=%u reported=%u err=%s ver=0x%x "
+        "prot valid=%u thr=%u sensor=%s cpuCap=%u gpuCap=%d boost=%u stopped=%u gen=%u "
+        "get last_ns=%llu rc=%d fail=%llu probe_ns=%llu probe_rc=%d ",
+        candValid ? 1u : 0u, candReadOnly ? 1u : 0u,
+        candDomains, candReported,
+        x1e_perf::errorName(candErr), candVersion,
+        tsHave ? tc.validFlag : 0u, tsHave ? tc.thermalState : 0u,
+        x1e_protect::sensorStateName(static_cast<x1e_protect::SensorState>(
+            tsHave ? tc.sensorState : 3u)),
+        tsHave ? tc.thermalCpuCap : 0u, tsHave ? tc.thermalGpuCap : 0,
+        tsHave ? tc.boostAllowed : 0u, tsHave ? tc.experimentStopped : 0u,
+        tsHave ? tc.generation : 0u,
+        static_cast<unsigned long long>(__atomic_load_n(&gX1EDiagLastGetNs, __ATOMIC_ACQUIRE)),
+        __atomic_load_n(&gX1EDiagLastGetRc, __ATOMIC_ACQUIRE),
+        static_cast<unsigned long long>(__atomic_load_n(&gX1EDiagGetFailures, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gX1EProbeLastGetNs, __ATOMIC_ACQUIRE)),
+        __atomic_load_n(&gX1EProbeLastGetRc, __ATOMIC_ACQUIRE));
+    x1eDiagAppend(w,
+        "cpu have=%u hdrVer=%u hdrLen=%u seq=%llu time_ns=%llu dropped=%llu "
+        "gen=%u sampleMask=%#x physMask=%#x "
+        "maxU=[%u,%u,%u] sumU=[%u,%u,%u] n=[%u,%u,%u] globalSum=%u top1=%u top2=%u "
+        "tick_ns=%llu frameDelta=%llu anim=%u hidAge_ns=%llu ioAge_ns=%llu "
+        "hits=%u changes=%u constrained=%u ",
+        cpuHave ? 1u : 0u, cpu.header.version, cpu.header.length,
+        static_cast<unsigned long long>(cpu.header.seq),
+        static_cast<unsigned long long>(cpu.header.timeNs),
+        static_cast<unsigned long long>(cpu.header.dropped),
+        cpu.generation, cpu.sampleMask, cpu.physMask,
+        cpu.maxU[0], cpu.maxU[1], cpu.maxU[2],
+        cpu.sumU[0], cpu.sumU[1], cpu.sumU[2],
+        cpu.activeCount[0], cpu.activeCount[1], cpu.activeCount[2],
+        cpu.globalSum, cpu.top1Cluster, cpu.top2Cluster,
+        static_cast<unsigned long long>(cpu.tickIntervalNs),
+        static_cast<unsigned long long>(cpu.frameDelta),
+        cpu.animStreak,
+        static_cast<unsigned long long>(cpu.hidAgeNs),
+        static_cast<unsigned long long>(cpu.ioAgeNs),
+        cpu.conditionHits, cpu.targetChanges, cpu.finallyConstrained);
+    x1eDiagAppend(w,
+        "res have=%u valid=%u awake=%llu sleep=%llu first=%llu failure=%llu resident=%llu ",
+        resHave ? 1u : 0u, resHave ? (x1e_diag::residencyValid(res) ? 1u : 0u) : 0u,
+        static_cast<unsigned long long>(res.awakeNs),
+        static_cast<unsigned long long>(res.sleepNs),
+        static_cast<unsigned long long>(res.firstUnknownNs),
+        static_cast<unsigned long long>(res.failureUnknownNs),
+        static_cast<unsigned long long>(res.residentNs));
+    for (uint32_t d = 0; d < 3u; ++d) {
+        x1eDiagAppend(w,
+            "d%u(raw=%u ui=%u uiTgt=%u io=%u floor=%u why=%#x cap=%u final=%u hold=%u down=%u lastOk=%u rc=%d flags=%#x) ",
+            d, cpu.cluster[d].rawTarget, cpu.cluster[d].uiFloor, cpu.cluster[d].uiTarget,
+            cpu.cluster[d].ioFloor, cpu.cluster[d].floorTarget, cpu.cluster[d].reasonMask,
+            cpu.cluster[d].cap, cpu.cluster[d].finalRequest, cpu.cluster[d].hold,
+            cpu.cluster[d].down, cpu.cluster[d].lastSuccessLvl, cpu.cluster[d].rc,
+            cpu.cluster[d].classifyFlags);
+    }
+    x1eDiagFinish(w);
+    return SYSCTL_OUT(req, w.base, w.len + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dvfs_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eDvfsDiagSysctl, "A",
+                  "X1E DVFS R0/R1 read-only diagnostics (candidate/protection/GET/CPU/residency)");
+
+// Separate read-only node for per-level CPU residency arrays so the main
+// diagnostics snapshot stays well inside the bounded stack buffer.
+static int x1eDvfsCpuResSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    x1e_diag::CpuDecisionRecord cpu = {};
+    const bool have = gX1ECpuDiagCell.read(&cpu);
+    const x1e_diag::GenResidency res = have ? cpu.res : x1e_diag::GenResidency{};
+    const bool resHave = have && cpu.resValid;
+    char stackOut[1280];
+    X1EDiagOut w = { stackOut, sizeof(stackOut), 0u, false };
+    x1eDiagAppend(w,
+        "cpu_res have=%u hdrVer=%u hdrLen=%u seq=%llu time_ns=%llu dropped=%llu "
+        "gen=%u resHave=%u valid=%u ",
+        have ? 1u : 0u, cpu.header.version, cpu.header.length,
+        static_cast<unsigned long long>(cpu.header.seq),
+        static_cast<unsigned long long>(cpu.header.timeNs),
+        static_cast<unsigned long long>(cpu.header.dropped),
+        cpu.generation, resHave ? 1u : 0u,
+        resHave ? (x1e_diag::residencyValid(res) ? 1u : 0u) : 0u);
+    for (uint32_t d = 0; d < 3u; ++d) {
+        x1eDiagAppend(w, "c%uLvlNs=[", d);
+        for (uint32_t i = 0; i < x1e_diag::kResidencyCpuLevels; ++i)
+            x1eDiagAppend(w, "%s%llu", i ? "," : "",
+                          static_cast<unsigned long long>(res.cpuLvlNs[d][i]));
+        x1eDiagAppend(w, "] ");
+    }
+    x1eDiagFinish(w);
+    return SYSCTL_OUT(req, w.base, w.len + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dvfs_cpu_res, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eDvfsCpuResSysctl, "A",
+                  "X1E DVFS R0 read-only CPU per-level residency arrays");
 
 static int x1eThermalLimitCSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -7094,6 +7983,24 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const uint64_t tStart = x1eSleepCoordNowMs();
         uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+        // Stop new governor work and drain any in-flight CPU governor tick
+        // before the sleep downshift, so an old request cannot be re-sent after
+        // the sleep frequency was applied.
+        __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+        if (gX1ECpuGovCall)
+            thread_call_cancel_wait(gX1ECpuGovCall);
+        uint64_t sleepNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &sleepNs);
+        __atomic_store_n(&gX1ECpuPendingSleepStartNs, sleepNs, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1ECpuPendingWakeNs, 0u, __ATOMIC_RELEASE);
+        // Cancel/drain the single TSENS sampler before sleep; keep protection caps.
+        x1eTsensTimerSuspend();
+        x1e_protect::beginSleep(gX1EProtState);
+        __atomic_add_fetch(&gX1EProtGeneration, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&x1e_protect_generation,
+                         __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE),
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&x1e_protect_boost_allowed, 0u, __ATOMIC_RELEASE);
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
@@ -7116,15 +8023,12 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         x1e_audio::prepareForSystemSleep();
         x1eAdspPwrLmtsSetStandby(true);
         x1eAdspSmp2pSetAwake(false);
-        __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
         x1eInvalidateTypecSnapshotsForPower();
 #endif
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
-        if (gX1ECpuGovCall)
-            thread_call_cancel(gX1ECpuGovCall);
         if (gX1ECpuFreqReady) {
             const uint64_t t0 = x1eSleepCoordNowMs();
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
@@ -7166,6 +8070,23 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
+        // Wake must resample TSENS before enabling boost or raising frequency.
+        x1e_protect::endSleep(gX1EProtState);
+        __atomic_add_fetch(&gX1EProtGeneration, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&x1e_protect_generation,
+                         __atomic_load_n(&gX1EProtGeneration, __ATOMIC_ACQUIRE),
+                         __ATOMIC_RELEASE);
+        uint64_t wakeNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &wakeNs);
+        __atomic_store_n(&gX1ECpuPendingWakeNs, wakeNs, __ATOMIC_RELEASE);
+        const uint64_t prevSleep = __atomic_load_n(&gX1ECpuPendingSleepStartNs, __ATOMIC_ACQUIRE);
+        if (prevSleep == 0u || prevSleep > wakeNs)
+            __atomic_store_n(&gX1ECpuPendingSleepStartNs, wakeNs, __ATOMIC_RELEASE);
+        // Resample TSENS while the governor gate is still closed so the fresh
+        // protection result (caps and boost permission) is in place before the
+        // governor or boost can run again.
+        (void)x1eTsensSampleAndUpdate();
+        x1eTsensTimerResume();
         __atomic_store_n(&gX1ECpuGovSleeping, 0, __ATOMIC_RELEASE);
         if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
         if (gX1EMemlatSleepStopped && x1eCpuFreqEnsureMappedLocked()) {
@@ -7179,14 +8100,17 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             gX1EMemlatSleepStopped = false;
         }
         if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+        x1eWakeCpuGovAsync();
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
         if (gX1ECpuFreqReady && gov >= 1) {
             const uint64_t t0 = x1eSleepCoordNowMs();
-            uint32_t wakeKhz = (gov == 2) ? gX1ECpuMaxKhz : 2515200u;
-            if (__atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0) {
-                const uint32_t capLvl = x1e_lowpower::clampCpu(12u, true);
-                if (wakeKhz > kX1EOppKhz[capLvl]) wakeKhz = kX1EOppKhz[capLvl];
-            }
+            const bool lpWake = __atomic_load_n(&gX1ELowPowerMode, __ATOMIC_ACQUIRE) != 0;
+            const uint32_t capLvl = x1e_protect::effectiveCpuCap(
+                12u, __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE), lpWake);
+            uint32_t wakeLvl = (gov == 2) ? 12u : 8u;
+            if (wakeLvl > capLvl)
+                wakeLvl = capLvl;
+            const uint32_t wakeKhz = kX1EOppKhz[wakeLvl];
             (void)x1eCpuFreqSetAllClustersKhz(wakeKhz);
             cpuMs = x1eSleepCoordNowMs() - t0;
         }
@@ -7301,6 +8225,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
     sysctl_register_oid(&sysctl__debug_x1e_tsens);
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
+    sysctl_register_oid(&sysctl__debug_x1e_tsens_cached);
+    sysctl_register_oid(&sysctl__debug_x1e_dvfs_diag);
+    sysctl_register_oid(&sysctl__debug_x1e_dvfs_cpu_res);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_ec_temp);
@@ -7426,8 +8353,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
-    if (!gX1ESleepNotifier)
-        gX1ESleepNotifier = registerPrioritySleepWakeInterest(x1eSystemSleepWakeHandler, nullptr, nullptr);
     if (!gX1ELidPollCall)
         gX1ELidPollCall = thread_call_allocate(x1eLidPollTick, nullptr);
     if (gX1ELidPollCall)
@@ -7471,11 +8396,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t cfMode = 0;
         PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
         if (cfMode >= 1u) {
-            if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-            if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
             char cfBuf[384] = {};
-            int cfrc = x1eCpuFreqProbeLocked(cfBuf, sizeof(cfBuf));
-            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+            int cfrc = ENOMEM;
+            if (x1eCpuFreqLockEnsure()) {
+                cfrc = x1eCpuFreqProbeLocked(cfBuf, sizeof(cfBuf));
+                IOLockUnlock(gX1ECpuFreqLock);
+            }
             if (gX1EDisplay) gX1EDisplay->setProperty("X1ECpuFreqProbe", cfBuf);
             IOLog("X1ECpuFreq: boot-init rc=%d %s\n", cfrc, cfBuf);
             if (cfrc == 0 && (cfMode == 1u || cfMode == 2u || cfMode == 3u)) {
@@ -7495,28 +8421,30 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     {
         uint32_t mlMode = 0u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
-        if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
-        if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
-        int mlrc = 0;
+        int mlrc = ENOMEM;
         char mlBuf[384] = {};
-        if (x1eCpuFreqEnsureMappedLocked()) {
-            if (mlMode >= 1u) {
-                mlrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
-                                              x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
-                if (mlrc == 0) {
-                    (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                                       gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+        if (x1eCpuFreqLockEnsure()) {
+            if (x1eCpuFreqEnsureMappedLocked()) {
+                if (mlMode >= 1u) {
+                    mlrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                                  gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
+                                                  x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
+                    if (mlrc == 0) {
+                        (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                                           gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                    }
+                } else {
+                    mlrc = x1e_memlat::probeVersion(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                                    gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
                 }
             } else {
-                mlrc = x1e_memlat::probeVersion(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                                gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                mlrc = ENOMEM;
             }
+            x1eMemlatFormatStatusLocked(mlBuf, sizeof(mlBuf));
+            IOLockUnlock(gX1ECpuFreqLock);
         } else {
-            mlrc = ENOMEM;
+            x1eMemlatFormatStatusLocked(mlBuf, sizeof(mlBuf));
         }
-        x1eMemlatFormatStatusLocked(mlBuf, sizeof(mlBuf));
-        if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
         if (gX1EDisplay) gX1EDisplay->setProperty("X1EMemlat", mlBuf);
         IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
     }
@@ -7802,6 +8730,12 @@ bool XnuDisplay::start(IOService *provider)
               gX1EPresentLatch ? "on (main swaps complete once their DPU flip latched)" : "off",
               gX1ERelbufInfo ? "on" : "off");
         gX1EDisplay = this;
+        // Register sleep/wake and start the independent single TSENS sampler at
+        // actual driver start, not in the delayed cursor/sysctl registration pass
+        // (protection must run even when the CPU governor itself is disabled).
+        if (!gX1ESleepNotifier)
+            gX1ESleepNotifier = registerPrioritySleepWakeInterest(x1eSystemSleepWakeHandler, nullptr, nullptr);
+        x1eTsensEnsureInit();
         if (!gX1ECursorSysctlCall)
             gX1ECursorSysctlCall = thread_call_allocate(x1eRegisterCursorSysctls, nullptr);
         if (gX1ECursorSysctlCall && !gX1ECursorSysctlsRegistered) {

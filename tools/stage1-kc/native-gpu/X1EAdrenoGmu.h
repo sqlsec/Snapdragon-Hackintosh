@@ -37,6 +37,8 @@ struct X1EGpuDcvsStats {
 void x1eGmuGetDcvsStats(X1EGpuDcvsStats *out);
 bool x1eGmuReadBusyNs(uint64_t *total);
 uint32_t x1eGmuGetCurMHz();
+// R0 read-only GPU DCVS diagnostics (anonymous counters + decision snapshot).
+bool x1eGmuFormatDiag(char *out, size_t sz);
 
 // G2-a: GMU Slumber power collapse / fast resume primitives (caller holds gCp.lock)
 bool     x1eGmuPowerDownToSlumber();

@@ -481,6 +481,7 @@ id = "memlat"
 description = "CPuCP MEMLAT SCMI 0x80 wire protocol and topology masks"
 paths = [
   "tools/stage1-kc/native-display/X1EMemlat.h",
+  "tools/stage1-kc/native-display/X1ECpuFreq.h",
   "tools/stage1-kc/native-display/test_memlat.cpp",
 ]
 command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_memlat.cpp -o {tmp}/test_memlat && {tmp}/test_memlat"
@@ -569,3 +570,73 @@ paths = [
 ]
 command = "clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all tools/stage1-kc/native-display/test_sleep_board_power.cpp -o {tmp}/test_sleep_board_power && {tmp}/test_sleep_board_power"
 timeout = 120
+
+[[test]]
+id = "gpu-route2"
+description = "GPU speed-bin fuse decode, TLB batch queue and DCVS policy state machine"
+paths = [
+  "tools/stage1-kc/native-gpu/X1EGpuDcvsPolicy.h",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-gpu/test_gpu_route2.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Itools/stage1-kc/native-gpu tools/stage1-kc/native-gpu/test_gpu_route2.cpp -o {tmp}/test_gpu_route2 && {tmp}/test_gpu_route2"
+timeout = 60
+
+[[test]]
+id = "perf-proto"
+description = "R1a SCMI Perf response decoder and read-only candidate-table probe (no SET)"
+paths = [
+  "tools/stage1-kc/native-display/X1EPerfProtocol.h",
+  "tools/stage1-kc/native-display/X1ECpuFreq.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-display/test_perf_protocol.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_perf_protocol.cpp -o {tmp}/test_perf_protocol && {tmp}/test_perf_protocol"
+timeout = 60
+
+[[test]]
+id = "protection-chain"
+description = "R1b TSENS protection hysteresis, LPM/sleep, failure fallback and final demand cap"
+paths = [
+  "tools/stage1-kc/native-display/X1EProtection.h",
+  "tools/stage1-kc/native-display/X1ELowPower.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-display/test_protection_chain.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_protection_chain.cpp -o {tmp}/test_protection_chain && {tmp}/test_protection_chain"
+timeout = 60
+
+[[test]]
+id = "dvfs-telemetry"
+description = "R0 DVFS residency invariant, seqlock snapshots, CPU/GPU vote split and BW reasons"
+paths = [
+  "tools/stage1-kc/native-display/X1EDvfsTelemetry.h",
+  "tools/stage1-kc/native-display/X1EGopDisplay.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp",
+  "tools/stage1-kc/native-gpu/X1EAdrenoService.cpp",
+  "tools/stage1-kc/native-display/test_dvfs_telemetry.cpp",
+]
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fsanitize-address-use-after-return=always -fno-sanitize-recover=all -Itools/stage1-kc/native-display tools/stage1-kc/native-display/test_dvfs_telemetry.cpp -o {tmp}/test_dvfs_telemetry && {tmp}/test_dvfs_telemetry"
+timeout = 60
+
+[[test]]
+id = "dvfs-r0-tsv"
+description = "R0 strict 11-column Phase-0 TSV parser, synthetic S1/S2/S3 regressions and run metadata"
+paths = [
+  "tools/perf-suite/dvfs_r0_tsv.py",
+  "tools/perf-suite/dvfs-r0-parse.py",
+  "tools/perf-suite/test_dvfs_r0_tsv.py",
+]
+command = "uv run --offline python -m unittest tools/perf-suite/test_dvfs_r0_tsv.py -v"
+timeout = 60
+
+[[test]]
+id = "kc-layout-x1e"
+description = "26C62 DEVELOPMENT USB4=1 __PRELINK_DATA reservation rewrite gate, pure helper and regression boundaries"
+paths = [
+  "tools/stage1-kc/kc_layout_x1e.py",
+  "tools/stage1-kc/test_kc_layout_x1e.py",
+]
+command = "python3 -m unittest tools/stage1-kc/test_kc_layout_x1e.py -v"
+timeout = 60

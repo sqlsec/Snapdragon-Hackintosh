@@ -2533,6 +2533,18 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_fuse_info,
                   x1eGpuFuseInfoSysctl, "A",
                   "X1E Route 2: QFPROM speed-bin fuse, cmd-db max OPP, and thermal/OC ceilings");
 
+static int x1eGpuDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[2048] = {};
+    x1eGmuFormatDiag(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_diag,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuDiagSysctl, "A",
+                  "X1E R0 read-only GPU DCVS diagnostics (reason bitmap, vote split, pause, residency)");
+
 void x1eAdrenoServicePublish()
 {
     if (gPublishedService) return;
@@ -2576,6 +2588,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_fuse_info);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_diag);
         gGpuSysctlsRegistered = true;
     }
     x1eAdrenoServiceRefreshTelemetry();

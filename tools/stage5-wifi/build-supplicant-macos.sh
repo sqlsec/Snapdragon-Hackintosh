@@ -16,6 +16,14 @@ SRC="$ROOT/build/ath12k/src"
 SDK="${MACOS_SDK:-$HOME/Documents/Github/xnulinux-dvm/toolchains/sdks/MacOSX26.1.sdk}"
 OBJ="$SRC/out/wpa-macos"
 OUT="$ROOT/build/stage5-wifi/bundle"
+if [ "${X1E_WIFI_BUNDLE_REUSE:-0}" = "1" ]; then
+  for f in x1e-wpa_supplicant org.x1e.wifi.supplicant.plist x1e-wifi-install.sh; do
+    [ -s "$OUT/$f" ] || { echo "ERROR: X1E_WIFI_BUNDLE_REUSE=1 requires prebuilt $OUT/$f" >&2; exit 1; }
+  done
+  echo "reusing prebuilt supplicant bundle in $OUT"
+  sha256sum "$OUT/x1e-wpa_supplicant" "$OUT/org.x1e.wifi.supplicant.plist" "$OUT/x1e-wifi-install.sh"
+  exit 0
+fi
 mkdir -p "$OBJ" "$OUT"
 
 python3 "$SRC/tools/prepare-supplicant.py" >/dev/null
