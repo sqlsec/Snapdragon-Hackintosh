@@ -27,6 +27,7 @@ void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
 void     x1eGpuFlushPendingTlb();
 namespace x1e_raw { struct Batch; }
 bool x1eGpuTracksRingDeps();
+bool x1eGpuRawReclaimReady();
 void x1eGpuCountIncompleteManifest();
 struct X1ER1Pace {
     uint32_t oldest, epoch, limit, ms;

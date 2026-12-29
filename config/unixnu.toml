@@ -22,6 +22,8 @@ enabled = true
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
 # Experimental only, default off. x1e-gpu-raw=1 enables cross-ring dependency waits.
 # Under load these waits can time out and reject a submission. Use a separate test entry.
+# Dual-ring RAW only, default off. x1e-gpu-idle-unpin-ms=2000 ages idle imports for 2 s.
+# Pre-slumber may reclaim earlier after both rings drain. Remove the option or set it to 0 to disable.
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.
 [[entry]]
 id = "macos"

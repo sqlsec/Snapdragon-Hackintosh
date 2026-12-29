@@ -1454,6 +1454,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
 
         if (sAct == x1e_slumber::X1EGpuSlumberAction::kEnter) {
+            x1eAdrenoSweepIdleImports(true);
             if (x1eGpuTryEnterSlumber(false)) {
                 cur = 0u;
                 __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
@@ -1578,6 +1579,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             __atomic_store_n(&gGmu.busyPct, pct, __ATOMIC_RELAXED);
             winBusyNs = 0;
             winTotalNs = 0;
+            x1eAdrenoSweepIdleImports(false);
             x1eAdrenoServiceRefreshTelemetry();
             x1eAdrenoServicePeriodicTelemetry();
         }

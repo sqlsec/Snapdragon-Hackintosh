@@ -2999,6 +2999,26 @@ IOMemoryDescriptor *x1eGpuGetStatusPageMd()
     return gCp.statusMd;
 }
 
+// A consumed WPTR alone does not imply the BR/BV epilogues have completed.
+bool x1eGpuRawReclaimReady()
+{
+    if (!gCp.ready || !gCp.lock || !IOLockTryLock(gCp.lock)) return false;
+    bool drained = false;
+    if (x1eGpuTracksRingDeps() && gCp.preemptReady && !gCp.preempt.dead &&
+        !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) && !x1eGpuIsSlumbering() &&
+        !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) &&
+        gCp.statusLock && gCp.dualRing && gCp.memptrs[0].cpu && gCp.memptrs[1].cpu &&
+        !ringBusyLocked()) {
+        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
+        gCp.dualRing->retireUpTo(0u, gCp.memptrs[0].cpu[1]);
+        gCp.dualRing->retireUpTo(1u, gCp.memptrs[1].cpu[1]);
+        drained = !gCp.dualRing->hasPending(0u) && !gCp.dualRing->hasPending(1u);
+        IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
+    }
+    IOLockUnlock(gCp.lock);
+    return drained;
+}
+
 bool x1eGpuRingBusy()
 {
     if (!gCp.ready || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
