@@ -977,6 +977,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = accept_library_paths_without_scheme(text)
     text = fix_gl_mipmap_and_target_arch(text)
     text = upgrade_gl_bgfx_compat(text)
+    text = optimize_compile_concurrency(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3596,6 +3597,95 @@ extern "C" int nm_v2_host_test_yflip_format_class(uint64_t mtlPixelFormat) {
 }""",
     )
     return text
+
+
+def optimize_compile_concurrency(text):
+    """Scale async shader compile semaphore and AIR compiler pool concurrency dynamically.
+
+    Replaces the fixed semaphore count (3 upstream / 4 in air_compiler_pool) with
+    min(max(activeProcessorCount / 2, 4), 8) — yielding 6 concurrent shader compiles on
+    12-core Snapdragon X Elite Oryon while reserving 6 cores for WindowServer and main
+    UI/submit threads. Supports X1E_COMPILE_MAX_CONCURRENCY=<1..16> override (e.g. =3
+    for rollback); NATIVE_METAL_AIR_COMPILER_WORKERS still overrides the AIR pool count.
+    """
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+// Lock-striped bounded pool of independent NmAirCompiler handles (default 4, env
+// NATIVE_METAL_AIR_COMPILER_WORKERS=1..8). Cold compiles run outside both `_lock` and the
+// pool mutex so concurrent pipeline creations and VS || FS stages overlap cleanly.
+static inline uint32_t nm_v2_air_compiler_workers_from_env(void) {
+    return x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(
+        getenv("NATIVE_METAL_AIR_COMPILER_WORKERS"));
+}""",
+        """// Dynamic async shader compilation concurrency: min(max(ncpu / 2, 4), 8), overridable via
+// X1E_COMPILE_MAX_CONCURRENCY (1..16, e.g. 3 to restore the legacy cap).
+static inline uint32_t nm_v2_x1e_compile_max_concurrency(NSUInteger activeCpuCount,
+                                                         const char *envOverride) {
+    if (envOverride && envOverride[0] >= '0' && envOverride[0] <= '9') {
+        char *endp = nullptr;
+        const unsigned long parsed = strtoul(envOverride, &endp, 10);
+        if (endp && endp != envOverride && *endp == '\\0' && parsed >= 1ul) {
+            return (parsed > 16ul) ? 16u : (uint32_t)parsed;
+        }
+    }
+    const NSUInteger half = activeCpuCount / 2u;
+    if (half < 4u) return 4u;
+    if (half > 8u) return 8u;
+    return (uint32_t)half;
+}
+
+#if NM_V2_HAS_AIR_COMPILER
+// Lock-striped bounded pool of independent NmAirCompiler handles. Defaults to matching
+// nm_v2_x1e_compile_max_concurrency() (clamped to pool kMaxWorkers=8), while honoring an
+// explicit NATIVE_METAL_AIR_COMPILER_WORKERS=1..8 override when set.
+static inline uint32_t nm_v2_air_compiler_workers_from_env(void) {
+    const char *env = getenv("NATIVE_METAL_AIR_COMPILER_WORKERS");
+    if (env && env[0] != '\\0') {
+        return x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(env);
+    }
+    const uint32_t conc = nm_v2_x1e_compile_max_concurrency(
+        [[NSProcessInfo processInfo] activeProcessorCount],
+        getenv("X1E_COMPILE_MAX_CONCURRENCY"));
+    return x1e_air_pool::AirCompilerPool<NmAirCompiler>::clampWorkerCount(conc);
+}""",
+    )
+    text = replace_once(
+        text,
+        """static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+    if (!block) return;
+    static dispatch_semaphore_t sCompileSem = nil;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sCompileSem = dispatch_semaphore_create(4);
+    });""",
+        """static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+    if (!block) return;
+    static dispatch_semaphore_t sCompileSem = nil;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const uint32_t maxConc = nm_v2_x1e_compile_max_concurrency(
+            [[NSProcessInfo processInfo] activeProcessorCount],
+            getenv("X1E_COMPILE_MAX_CONCURRENCY"));
+        sCompileSem = dispatch_semaphore_create((long)maxConc);
+    });""",
+    )
+    text = replace_once(
+        text,
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}""",
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}
+
+extern "C" uint32_t nm_v2_host_test_compile_max_concurrency(NSUInteger activeCpuCount,
+                                                            const char *envOverride) {
+    return nm_v2_x1e_compile_max_concurrency(activeCpuCount, envOverride);
+}""",
+    )
+    return text
+
 
 
 if __name__ == "__main__":
