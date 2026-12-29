@@ -108,6 +108,7 @@ These measurements come from several builds on the 32 GB Yoga Slim 7x 83ED.
 - **Battery**. After a cold boot on 5.55d, health read Normal, maximum capacity was visible and `powerd` restored the 80% stop and 75% resume thresholds. With PowerLog enabled and SMC polling disabled, `PerfPowerServices` averaged 0.013% CPU over 301 seconds and battery records appeared. The 24-hour chart and repeated lid sleep cycles await verification.
 - **Camera**. A real scene yielded 294 frames in 10 seconds. The CMIO extension delivered frames to Photo Booth and FaceTime. In two shutter cycles in Photo Booth on 5.52k the sensor powered down, the light went off and the stream went black. Reopening restored capture. Call quality and image quality await verification.
 - **Hexagon**. The `cr_td` detection stage took 53.7 ms. After AIR metadata caching, warm median Live Text times on two images were 837 / 818 ms. Moving `cj_v3` W450 and W1000 to the NPU brought these to 832 / 816 ms. Both outputs differed from the reference and still had recognition errors. The Live Text times cover the entire mixed pipeline.
+- **HEIC pictures**. Preview used to take about 4 seconds to open a 4032×4032 HEIC: a VideoToolbox shader was over the compile budget and was tried 14 times. With a larger budget it compiles, in about 2.3 seconds the first time in each app and about 30 ms from the disk cache after that. Eight turns and flips match an M4 Pro byte for byte.
 
 ### Microbenchmarks and smoothness
 
@@ -180,3 +181,13 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
 
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
+
+The five programs below cover broken browser drawing and cache errors. The build command is at the top of each file. They compute the right answer themselves, so no reference image is needed; exit status 0 means passed.
+
+| Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL depth written and read back one step at a time | `correct 1024 of 1024` for all three formats |
+| `resource_completion.mm` | A resource the GPU still uses must not report that it is complete | `0 of 20` on every line |
+| `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
+| `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
+| `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |

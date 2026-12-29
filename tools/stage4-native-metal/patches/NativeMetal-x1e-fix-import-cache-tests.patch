@@ -1,0 +1,100 @@
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -3284,15 +3312,31 @@ mod tests {
+             kind: ResourceKind::ExternalIoSurface as u16,
+             ..owned_req
+         };
++        // A coherent Yoga may import without explicit cache ops. A non-coherent
++        // transport must always perform both operations, regardless of environment.
++        for coherent in [false, true] {
++            let mut mock = MockXnuTransport::default();
++            if !coherent {
++                mock.params_flags &= !params_flags::OWNED_COHERENT;
++            }
++            let mut backend = XnuAdrenoBackend::new(mock, 1).unwrap();
++            let imp = backend.allocate_or_import(&imp_req).unwrap();
++            assert_eq!(
++                imp.visibility.coherency_mode,
++                CoherencyMode::HostImportExplicitMaint as u32
++            );
++            backend.make_gpu_visible(imp.token).unwrap();
++            backend.make_cpu_visible(imp.token).unwrap();
++            if !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some() {
++                assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
++                assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
++            } else {
++                assert_eq!(backend.cpu_clean_count, 0);
++                assert_eq!(backend.cpu_invalidate_count, 0);
++            }
++            backend.free_bo(imp.token).unwrap();
++        }
+         let imp = backend.allocate_or_import(&imp_req).unwrap();
+-        assert_eq!(
+-            imp.visibility.coherency_mode,
+-            CoherencyMode::HostImportExplicitMaint as u32
+-        );
+-        backend.make_gpu_visible(imp.token).unwrap();
+-        backend.make_cpu_visible(imp.token).unwrap();
+-        assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
+-        assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
+ 
+         // 3. Submit IB + wait + retire reclaims kernel IB BO!
+         let nop_ib = [0x7010_0001u32, 0u32];
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9483,7 +9622,22 @@ mod tests {
+         assert!(fence > 0);
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+-        // 2. Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM (with explicit cache flags);
++        nm_v2_batch_destroy(batch);
++        nm_v2_device_destroy(dev);
++        // 2. Exercise both firmware contracts explicitly. No process-global env mutation.
++        for coherent in [false, true] {
++            let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++            if !coherent {
++                mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
++            }
++            let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
++            check_import_gmem_gate(dev, !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
++            nm_v2_device_destroy(dev);
++        }
++    }
++
++    fn check_import_gmem_gate(dev: *mut NmV2Device, explicit: bool) {
++        // Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM;
+         //    tight unpadded 3048x2032 (stride=12192) does NOT set GMEM_APPROVED_BY_BACKEND.
+         let mut aligned_backing = vec![0u8; 4096 * 256 + 4096];
+         let mut tight_backing = vec![0u8; 3048 * 4 * 2032 + 4096];
+@@ -9530,18 +9684,23 @@ mod tests {
+                 a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                 0
+             );
+-            assert_ne!(
+-                a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
+-                0
+-            );
++            if explicit {
++                assert_ne!(
++                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
++                    0
++                );
++            } else {
++                assert_eq!(
++                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
++                    0
++                );
++            }
+             assert_eq!(
+                 t_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                 0
+             );
+         }
+ 
+-        nm_v2_batch_destroy(batch);
+-        nm_v2_device_destroy(dev);
+     }
+ 
+     #[test]

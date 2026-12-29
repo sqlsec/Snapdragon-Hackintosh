@@ -213,6 +213,63 @@ def cabi_source(text):
     return sYogaRev.c_str();""")
 
 
+def bitcode_reader_source(text):
+    # AIR 349bfcf already dispatches the module-level symbol table, but
+    # its reader accepts only inline name bytes. Keep the Yoga parser for
+    # both inline and blob names without adding a duplicate switch case.
+    if text.count("case BLK_VALUE_SYMTAB:") != 1 or "return parse_value_symtab_block(saw, sub_end, e);" not in text:
+        raise ValueError("AIR import lacks the module-level value symbol table parser")
+    start = text.index("    bool parse_value_symtab_block(")
+    end = text.index("    bool parse_module_block(", start)
+    vst_helper = """    bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_VALUE_SYMTAB, abbrev_w, end_pos,
+            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                // LLVM Bitcode v1 module VALUE_SYMTAB (LLVMBitCodes.h):
+                //   VST_CODE_ENTRY   (1): [valueid, namechar x N] or blob
+                //   VST_CODE_FNENTRY (3): [valueid, offset, namechar x N] or blob
+                size_t name_start = 0;
+                if (rec.code == 1) {
+                    if (rec.vals.empty()) return true;
+                    name_start = 1;
+                } else if (rec.code == 3) {
+                    if (rec.vals.size() < 2) return true;
+                    name_start = 2;
+                } else {
+                    return true;
+                }
+                const uint64_t vid = rec.vals[0];
+                if (vid >= mod_.values.size()) return true;
+                std::string name;
+                if (rec.blob_ptr && rec.blob_len > 0) {
+                    name.assign(reinterpret_cast<const char *>(rec.blob_ptr), rec.blob_len);
+                } else if (rec.vals.size() > name_start) {
+                    name.reserve(rec.vals.size() - name_start);
+                    for (size_t i = name_start; i < rec.vals.size(); ++i) {
+                        name.push_back(static_cast<char>(rec.vals[i] & 0xFFu));
+                    }
+                }
+                if (name.empty()) return true;
+                const AirValueRef &ref = mod_.values[static_cast<size_t>(vid)];
+                if (ref.kind == ValueKind::Function && ref.index < mod_.functions.size()) {
+                    if (mod_.functions[ref.index].name.empty()) {
+                        mod_.functions[ref.index].name = std::move(name);
+                    }
+                } else if (ref.kind == ValueKind::GlobalVar && ref.index < mod_.globals.size()) {
+                    if (mod_.globals[ref.index].name.empty()) {
+                        mod_.globals[ref.index].name = std::move(name);
+                    }
+                }
+                return true;
+            },
+            err);
+    }
+
+"""
+    return text[:start] + vst_helper + text[end:]
+
+
 def prepare(source, output):
     if source.resolve() == output.resolve():
         raise ValueError("请使用独立输出目录")
@@ -220,9 +277,10 @@ def prepare(source, output):
     for name, transform in (("air_to_nir.cpp", lowering_source),
                             ("air_to_nir_cabi.cpp", cabi_source),
                             ("air_cache.cpp", cache_source),
-                            ("mtlb_parser.cpp", parser_source)):
+                            ("mtlb_parser.cpp", parser_source),
+                            ("bitcode_reader.cpp", bitcode_reader_source)):
         text = transform((source / name).read_text())
-        if name != "air_to_nir.cpp":
+        if name not in ("air_to_nir.cpp", "bitcode_reader.cpp"):
             text = replace_once(text, '#include "air_to_nir/mtlb_parser.hpp"',
                                 '#include "air_to_nir/mtlb_parser.hpp"\n#include "X1EAirDigest.hpp"')
         (output / name).write_text(text)

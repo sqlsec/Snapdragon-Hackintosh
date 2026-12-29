@@ -108,6 +108,7 @@ CPU 成績實測於 12 月 12 日；純 GPU 最高成績為 12 月 14 日不同�
 - **電池**。5.55d 冷開機後健康狀態正常、最大容量可讀，`powerd` 重新下發 80% 停充、75% 恢復。啟用 PowerLog 並關閉 SMC 輪詢後，301 秒內 `PerfPowerServices` 平均占用 0.013% CPU，電量紀錄已寫入。24 小時曲線與連續闔蓋喚醒待驗。
 - **相機**。實景 10 秒擷取 294 格。CMIO 延伸功能在 Photo Booth 和 FaceTime 中持續輸出影像，5.52k 在 Photo Booth 兩次撥動開關，關閉時感測器斷電、指示燈熄滅並輸出黑畫面，開啟後恢復。通話與畫質待驗。
 - **Hexagon**。`cr_td` 文字偵測階段耗時 53.7 ms。加入 AIR 中繼資料快取後，兩張樣圖的原況文字暖機後中位數為 837 / 818 ms。再將 `cj_v3` 的 W450 與 W1000 路徑移到 NPU 後為 832 / 816 ms，兩項結果都和逐字基準有差異，仍有錯字。以上是混合執行的端到端耗時。
+- **HEIC 圖片**。預覽程式打開 4032×4032 的 HEIC 原先約 4 秒：VideoToolbox 的著色器超出編譯預算，反覆重試 14 次。提高預算後可以編譯，每個應用程式首次約 2.3 秒，之後讀磁碟快取約 30 ms。旋轉和翻轉共 8 組結果與 M4 Pro 逐位元組一致。
 
 ### 微基準與流暢度
 
@@ -180,3 +181,13 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 改動涉及 GPU 或顯示時，必須同時執行 `tools/stage4-native-metal/probes/pixel_regression.m`，結果須為 21/21 通過。只提升跑分卻破壞繪製正確性的 PR 不會被接受。
 
 要檢查運算著色器寫入不同 mip 層級的結果，請依 `tools/stage4-native-metal/probes/mip_writes.mm` 檔案開頭的指令編譯並執行。測試輪替綁定並切換管線，分別涵蓋 2、4、8 張紋理。12 行結果應全部為 `bad=0`。若第 0 層讀到較高層級的值，請檢查寫入是否仍指向紋理基準層。
+
+下面五個程式針對瀏覽器畫面破損和快取錯誤，編譯指令寫在各檔案開頭。它們自帶標準答案，不需要參考圖，傳回 0 即通過：
+
+| 程式（`tools/stage4-native-metal/probes/`） | 檢查內容 | 通過時的輸出 |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL 深度逐級寫入和讀回 | 三種格式都是 `correct 1024 of 1024` |
+| `resource_completion.mm` | GPU 還在使用的資源不能回答「已完成」 | 每行 `0 of 20` |
+| `buffer_texture_rows.mm` | 緩衝區與紋理互相複製，含非 64 位元組對齊的列距 | `0 of N copies wrong`，最慢一次應在幾毫秒內 |
+| `random_passes.mm` | 隨機繪製、複製、上傳與 CPU 模型對比 | `0 of N cases wrong` |
+| `depth_reuse.mm` | 重新載入的深度不受先前畫面影響 | `0 cases wrong` |

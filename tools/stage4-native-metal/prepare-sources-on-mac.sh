@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Lay out ~/x1e-native-metal on a Mac (Apple Silicon or Intel x86_64) so build-bundle-on-mac.sh can build
-# NativeAdrenoMetalV2.bundle for the Yoga Slim 7x.
+# NativeAdrenoMetalV2.bundle (v59, Geekbench 7 Metal 20,619 / OpenCL 15,427 on the Yoga Slim 7x).
 #
-#   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat, AIR 349bfcf and depth/PM4 backports (see LICENSE.NativeMetal)
+#   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat + AIR 349bfcf + depth + patches/NativeMetal-x1e-fix-*.patch (see LICENSE.NativeMetal)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-loop-fmad.patch (keep loop fmad on the vector ALU)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -12,6 +12,9 @@
 # trackA-rt-pass-opt.patch, ui-smoothness-6layer-b1-b4.patch and air-absdiff-and-opencl.patch, which are kept
 # only as history in history/.
 #
+# NativeMetal-x1e-fix-*.patch hold one defect each on top of v59 + compat. They touch separate lines, so they apply in
+# any order and one can be left out by deleting its file.
+#
 # Needs on the Mac: Xcode (macOS 27 SDK), Homebrew python (>= 3.10) meson ninja bison llvm@22, rustup nightly with rust-src.
 # Usage: MAC_HOST=<ssh alias of your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh [--force]
 set -euo pipefail
@@ -20,20 +23,36 @@ MAC_HOST="${MAC_HOST:-mac-builder}"
 FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
-ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch,NativeMetal-x185.sha256,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
-  "$MAC_HOST":"$WORK_DIR"/patches/
+shopt -s nullglob
+FIXES=("$ROOT/tools/stage4-native-metal/patches/"NativeMetal-x1e-fix-*.patch)
+ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches && find ~/$WORK_DIR/patches -name 'NativeMetal-x1e-fix-*.patch' -delete"
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
+  ${FIXES[@]+"${FIXES[@]}"} "$MAC_HOST":"$WORK_DIR"/patches/
+# Select an exact source pin on the host, never from stale files on the builder.
+PATCH_DIR="$ROOT/tools/stage4-native-metal/patches"
+MANIFEST="$PATCH_DIR/NativeMetal-x185.sha256"
+if [[ -f "$PATCH_DIR/NativeMetal-x1e-fix-sync-backports.patch" ]]; then
+  MANIFEST="$PATCH_DIR/NativeMetal-x185-sync.sha256"
+fi
+scp -q "$PATCH_DIR/"{NativeMetal-air-x185.patch,NativeMetal-depth-pm4.patch} "$MAC_HOST":"$WORK_DIR"/patches/
+scp -q "$MANIFEST" "$MAC_HOST":"$WORK_DIR"/patches/NativeMetal-x185.sha256
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
+shopt -s nullglob
 WORK="$HOME/$WORK_DIR"
+source_pin=""
 cd "$WORK"
 if [ "$FORCE" = --force ]; then rm -rf src mesa build-mesa-arm64e; fi
 
+source_pin="$WORK/patches/NativeMetal-x185.sha256"
 if [ ! -d src ]; then
   git clone -q https://github.com/UniXNU/NativeMetal.git src
   git -C src checkout -q f884d7ea60213e366d6b3da4d3427ac151b41ad2
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-v59.patch"
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-compat.patch"
+  for fix in "$WORK/patches/"NativeMetal-x1e-fix-*.patch; do
+    git -C src apply --whitespace=nowarn "$fix"
+  done
   # Only replace AIR sources inside a fresh clone. Keep the pinned transport,
   # kernel ABI, fixtures and the X1E-specific frontend from the v59 base.
   air_rev=349bfcfeed21fd55cd4c430c852b0ff76539a725
@@ -46,9 +65,18 @@ if [ ! -d src ]; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-depth-pm4.patch"
 fi
 
-# Verify the combined result (the AIR import intentionally replaces parts
-# of the compat patch). Never edit a pre-existing checkout to make it match.
-if ! (cd src && shasum -a 256 -c "$WORK/patches/NativeMetal-x185.sha256" >/dev/null); then
+# Validate in place without changing a reused checkout. A pinned AIR import
+# can supersede earlier hunks. Otherwise check each independent fix as a
+# separate patch (concatenation breaks on git versions that reverse file modes).
+verify_sources() {
+  if [[ -n "$source_pin" ]]; then
+    (cd src && shasum -a 256 -c "$source_pin" >/dev/null)
+  else
+    git -C src apply -R --check "$WORK/patches/NativeMetal-x1e-compat.patch" \
+      "$WORK/patches/"NativeMetal-x1e-fix-*.patch
+  fi
+}
+if ! verify_sources; then
   echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
   exit 1
 fi
@@ -122,5 +150,5 @@ ninja -C build-mesa-arm64e \
   src/compiler/nir/libnir.a src/freedreno/common/libfreedreno_common.a src/freedreno/ir3/libfreedreno_ir3.a \
   src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
   src/util/libmesa_util.a src/util/libmesa_util_simd.a
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat + AIR 349bfcf + depth/PM4, Mesa 85fda3b + ir3 fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat + fixes + AIR 349bfcf + depth, Mesa 85fda3b + ir3 fixes"
 REMOTE_EOF
