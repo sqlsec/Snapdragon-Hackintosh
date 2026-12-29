@@ -8,7 +8,7 @@
 // and WindowServer's QuartzCore (TSDClockManager.shared) deadlocks on its main thread before
 // ever opening IOMobileFramebuffer.
 //
-// Stage 5 W5: once the WCN7850 radio is up, X1EWifi attaches (callPlatformFunction "x1e-wifi-attach",
+// Stage 5 W5: once the WCN7850 radio is up, X1EWifi attaches (callPlatformFunction "x1e-wifi-attach-pull1",
 // native-wifi/X1EWifiEthernet.h; the idea follows UniXNU sheng's ShengEthernet.cpp, BSD-2-Clause-Patent,
 // Copyright (c) 2026, UniXNU contributors) and en0 carries the Wi-Fi frames: output goes to the radio's transmit
 // queue, received frames enter the ifnet, the link follows the 802.1X port, and en0 takes the radio's MAC (DHCP and
@@ -583,6 +583,8 @@ class X1EEthernet : public IOEthernetController {
     static void wifiInput(const uint8_t *eth, size_t length);
     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
     static void wifiInputFlush();
+    static void wifiOutputReady();
+    bool fPull = false;
     static void wifiLink(int up);
     static void wifiQuality(bool stationUp, int dbm);
     static IOReturn gatedQuality(OSObject *owner, void *sample, void *, void *, void *);
@@ -611,10 +613,13 @@ public:
             made->fIsAwdl = fIsAwdl;
             if (!made->init(this))
                 OSSafeReleaseNULL(made);
+            if (made && !fIsAwdl)
+                fPull = made->configureOutputPullModel(128, 0, 0) == kIOReturnSuccess;
         }
         return made;
     }
     UInt32 outputPacket(mbuf_t packet, void *param) override;
+    IOReturn outputStart(IONetworkInterface *interface, IOOptionBits options) override;
     IOReturn setPromiscuousMode(bool /*active*/) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool /*active*/) override { return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress * /*addresses*/, UInt32 /*count*/) override { return kIOReturnSuccess; }
@@ -629,6 +634,7 @@ namespace {
 X1EEthernet *gEth = nullptr;
 X1EEthernet *gAwdlEth = nullptr;
 int (*volatile gWifiOutput)(mbuf_t) = nullptr;
+unsigned (*volatile gWifiTxRoom)(void) = nullptr;
 int (*volatile gAwdlOutput)(mbuf_t) = nullptr;
 volatile bool gWifiAttached = false;
 volatile bool gWifiLink = false;
@@ -747,6 +753,7 @@ void X1EEthernet::stop(IOService *provider)
             gAwdlEth = nullptr;
     } else {
         gWifiOutput = nullptr;
+        gWifiTxRoom = nullptr;
         gWifiRequest = nullptr;
         gWifiKernelRequest = nullptr;
         gWifiAttached = false;
@@ -768,6 +775,10 @@ IOReturn X1EEthernet::getHardwareAddress(IOEthernetAddress *address)
 
 IOReturn X1EEthernet::enable(IONetworkInterface * /*interface*/)
 {
+    if (fPull && fInterface) {
+        const IOReturn rc = fInterface->startOutputThread();
+        if (rc != kIOReturnSuccess) return rc;
+    }
     fEnabled = true;
     if (fIsAwdl) {
         const bool up = gAwdlOutput && gAwdlLink;
@@ -781,9 +792,41 @@ IOReturn X1EEthernet::enable(IONetworkInterface * /*interface*/)
 
 IOReturn X1EEthernet::disable(IONetworkInterface * /*interface*/)
 {
+    if (fPull && fInterface) {
+        const IOReturn rc = fInterface->stopOutputThread();
+        if (rc != kIOReturnSuccess) return rc;
+    }
     fEnabled = false;
     setLinkStatus(kIONetworkLinkValid, fMedium, 0);
     return kIOReturnSuccess;
+}
+
+// Keep unsent packets in the stack's flow-controlled queue. Only detach
+// as many as the worker can own. No sleep/spin or replay of a consumed mbuf.
+IOReturn X1EEthernet::outputStart(IONetworkInterface *interface, IOOptionBits)
+{
+    auto room = gWifiTxRoom;
+    if (!fPull || fIsAwdl || !interface || !room || !gWifiLink || !gWifiOutput)
+        return kIOReturnNoResources;
+    const unsigned slots = room();
+    if (!slots) return kIOReturnNoResources;
+    mbuf_t packet = nullptr, tail = nullptr;
+    uint32_t count = 0;
+    IOReturn rc = interface->dequeueOutputPackets(slots < 32 ? slots : 32, &packet, &tail, &count);
+    if (rc != kIOReturnSuccess) return rc;
+    while (packet) {
+        mbuf_t next = mbuf_nextpkt(packet);
+        mbuf_setnextpkt(packet, nullptr);
+        outputPacket(packet, nullptr);
+        packet = next;
+    }
+    return count ? kIOReturnSuccess : kIOReturnNoFrames;
+}
+void X1EEthernet::wifiOutputReady()
+{
+    auto self = gEth;
+    if (self && self->fPull && self->fInterface)
+        self->fInterface->signalOutputThread();
 }
 
 UInt32 X1EEthernet::outputPacket(mbuf_t packet, void * /*param*/)
@@ -808,7 +851,7 @@ UInt32 X1EEthernet::outputPacket(mbuf_t packet, void * /*param*/)
     if (output && output(packet) == 0) {
         gTxFrames++;
         if (ifp)
-            ifnet_stat_increment_out(ifp, 1, len, 0);
+            ifnet_stat_increment_out(ifp, 1, fPull ? 0 : len, 0);
         return kIOReturnOutputSuccess;
     }
     if (output && gTxRefused++ < 8)
@@ -902,6 +945,7 @@ IOReturn X1EEthernet::gatedLink(OSObject *owner, void *up, void *, void *, void 
     X1EEthernet *self = static_cast<X1EEthernet *>(owner);
     bool on = up != nullptr;
     self->setLinkStatus(kIONetworkLinkValid | (on ? kIONetworkLinkActive : 0), self->fMedium, on ? kLinkSpeed : 0);
+    if (on) wifiOutputReady();
     IOLog("[x1e-net] en0 link %s (rx %u, rx-nobuf %u, tx %u, tx-refused %u)\n", on ? "up" : "down", gRxFrames, gRxNoBuf,
           gTxFrames, gTxRefused);
     return kIOReturnSuccess;
@@ -1029,6 +1073,8 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
         ops->quality = wifiQuality;
         gWifiRequest = ops->request;
         gWifiKernelRequest = ops->kernelRequest;
+        ops->resumeTx = wifiOutputReady;
+        gWifiTxRoom = ops->txRoom;
         gWifiOutput = ops->output;
         gWifiAttached = true;
         // From here the link follows the Wi-Fi port: down until the supplicant authorizes it.

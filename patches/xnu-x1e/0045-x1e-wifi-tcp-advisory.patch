@@ -1,0 +1,65 @@
+Subject: [PATCH] x1e: advise local TCP flows on infrastructure Wi-Fi queue crossings
+
+diff --git a/bsd/net/classq/classq_fq_codel.c b/bsd/net/classq/classq_fq_codel.c
+--- a/bsd/net/classq/classq_fq_codel.c
++++ b/bsd/net/classq/classq_fq_codel.c
+@@ -327,6 +327,27 @@
+ 	return CLASSQEQ_COMPRESSED;
+ }
+ 
++/* Keep the system's existing drop and ECN decisions. Notify only when a
++ * successful enqueue crosses a watermark for a local, advisory-capable
++ * TCP flow on infrastructure Wi-Fi. ifnet_name excludes the unit number.
++ * AWDL uses the same subfamily but a different name prefix. */
++static inline bool
++x1e_wifi_notify(ifnet_t ifp, uint32_t before, uint32_t length,
++    uint8_t proto, uint8_t source, uint32_t flags)
++{
++	const uint32_t step = 256u * 1024u;
++	if (proto != IPPROTO_TCP || source != FLOWSRC_INPCB ||
++	    (flags & (PKTF_FLOW_LOCALSRC | PKTF_FLOW_ADV)) !=
++	    (PKTF_FLOW_LOCALSRC | PKTF_FLOW_ADV) ||
++	    length < step - (before % step) || ifp == NULL ||
++	    ifnet_family(ifp) != IFNET_FAMILY_ETHERNET ||
++	    ifnet_subfamily(ifp) != IFNET_SUBFAMILY_WIFI) {
++		return false;
++	}
++	const char *prefix = ifnet_name(ifp);
++	return prefix != NULL && strcmp(prefix, "en") == 0;
++}
++
+ int
+ fq_codel_enq_legacy(void *fqs_p, fq_if_group_t *fq_grp, pktsched_pkt_t *pkt,
+     fq_if_classq_t *fq_cl)
+@@ -565,6 +586,15 @@
+ 		}
+ 		DTRACE_IP5(fq_enqueue, fq_if_t *, fqs, fq_if_classq_t *, fq_cl,
+ 		    fq_t *, fq, pktsched_pkt_t *, pkt, uint32_t, cnt);
++
++		/* Only successfully admitted local classic TCP/mbuf traffic. */
++		if (ret == CLASSQEQ_SUCCESS && pkt->pktsched_ptype == QP_MBUF &&
++		    tfc_type == FQ_TFC_C &&
++		    x1e_wifi_notify(fqs->fqs_ifq->ifcq_ifp, fq->fq_bytes,
++		    chain_len, pkt_proto, pkt_flowsrc, *pkt_flags)) {
++			fq_cl->fcl_stat.fcl_congestion_feedback++;
++			ret = CLASSQEQ_CONGESTED;
++		}
+ 		fq_enqueue(fq, pkt->pktsched_pkt, pkt->pktsched_tail, cnt,
+ 		    pkt->pktsched_ptype);
+ 
+@@ -1065,6 +1095,15 @@
+ 		}
+ 		DTRACE_IP5(fq_enqueue, fq_if_t *, fqs, fq_if_classq_t *, fq_cl,
+ 		    fq_t *, fq, pktsched_pkt_t *, pkt, uint32_t, cnt);
++
++		/* Only successfully admitted local classic TCP/mbuf traffic. */
++		if (ret == CLASSQEQ_SUCCESS && pkt->pktsched_ptype == QP_MBUF &&
++		    tfc_type == FQ_TFC_C &&
++		    x1e_wifi_notify(fqs->fqs_ifq->ifcq_ifp, fq->fq_bytes,
++		    chain_len, pkt_proto, pkt_flowsrc, *pkt_flags)) {
++			fq_cl->fcl_stat.fcl_congestion_feedback++;
++			ret = CLASSQEQ_CONGESTED;
++		}
+ 		fq_enqueue(fq, pkt->pktsched_pkt, pkt->pktsched_tail, cnt,
+ 		    pkt->pktsched_ptype);
+ 
