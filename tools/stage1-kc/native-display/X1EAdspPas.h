@@ -383,6 +383,30 @@ static void getFwDir(char *dir, size_t cap)
         strlcpy(dir, kDefaultFwDir, cap);
 }
 
+// Lightweight VFS readiness probe used by async IOBSD ADSP autoload worker.
+static inline int probeFirmwareReadable()
+{
+    char fwDir[96], dtbPath[160], adspPath[160];
+    getFwDir(fwDir, sizeof(fwDir));
+    snprintf(dtbPath, sizeof(dtbPath), "%s/adsp_dtbs.elf", fwDir);
+    snprintf(adspPath, sizeof(adspPath), "%s/qcadsp8380.mbn", fwDir);
+
+    void *h = nullptr;
+    uint64_t sz = 0;
+    int rc = x1e_adsp_fw_open(dtbPath, &h, &sz);
+    if (rc != 0)
+        return rc;
+    x1e_adsp_fw_close(h);
+
+    h = nullptr;
+    sz = 0;
+    rc = x1e_adsp_fw_open(adspPath, &h, &sz);
+    if (rc != 0)
+        return rc;
+    x1e_adsp_fw_close(h);
+    return 0;
+}
+
 static bool lookupRails(QcomRpmhResource *lcx, QcomRpmhResource *lmx, uint32_t *lcxIdx, uint32_t *lmxIdx)
 {
     Window dbW{};
@@ -976,7 +1000,7 @@ static int runSurveyOnly()
     strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
     snprintf(gPas.detail, sizeof(gPas.detail), "full_adsp_up readyMs=%u slave=0x%x ssrAcks=%u",
              gPas.readyMs, slaveVal, gPas.ssrAcks);
-    gPas.stage = StGlinkUp;
+    __atomic_store_n(&gPas.stage, StGlinkUp, __ATOMIC_RELEASE);
     IOLog("[x1e-adsp-pas] *** FULL ADSP BRINGUP COMPLETE: %s ***\n", gPas.detail);
     __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
 }
@@ -1245,7 +1269,7 @@ static int runIsolatedStep(int step)
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
         snprintf(gPas.detail, sizeof(gPas.detail), "step15_full_up readyMs=%u slave=0x%x ssrAcks=%u trans=%u",
                  gPas.readyMs, slaveVal, gPas.ssrAcks, sawTrans ? 1u : 0u);
-        gPas.stage = StGlinkUp;
+        __atomic_store_n(&gPas.stage, StGlinkUp, __ATOMIC_RELEASE);
         return 0;
     }
     return EINVAL;
@@ -1255,10 +1279,21 @@ static inline int triggerMode(int mode)
 {
     if (mode != 1 && mode != 2 && !(mode >= 10 && mode <= 15))
         return EINVAL;
+    if (mode == 2 && __atomic_load_n(&gPas.stage, __ATOMIC_ACQUIRE) >= StGlinkUp) {
+        IOLog("[x1e-adsp-pas] mode=2 skipped: already at StGlinkUp(%d)\n",
+              static_cast<int>(StGlinkUp));
+        return 0;
+    }
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gPas.running, &expected, 1, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return EBUSY;
+    }
+    if (mode == 2 && __atomic_load_n(&gPas.stage, __ATOMIC_ACQUIRE) >= StGlinkUp) {
+        __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
+        IOLog("[x1e-adsp-pas] mode=2 skipped: already at StGlinkUp(%d)\n",
+              static_cast<int>(StGlinkUp));
+        return 0;
     }
     if (mode == 1) {
         int rc = runSurveyOnly();
