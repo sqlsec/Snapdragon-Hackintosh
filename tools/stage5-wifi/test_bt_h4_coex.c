@@ -4,6 +4,7 @@
 // coexistence & single-credit online reconfiguration (Bluetooth Core Spec v5.4).
 
 #include "X1EBtH4.h"
+#include "X1EBtCoexHold.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -173,6 +174,14 @@ static void test_case3_ext_scan_dual_phy(void)
     CHECK(h4.stats.coex_scan_clamped == 1u);
 }
 
+static void sample_coex(struct x1e_bt_coex_hold *hold, struct x1e_bt_h4 *h4,
+                        bool requested, uint64_t ms)
+{
+    bool target = x1e_bt_coex_target(hold, h4->coex_enabled, requested, h4->coex_2g_active, ms);
+    if (target != h4->coex_2g_active)
+        x1e_bt_h4_set_coex_2g(h4, target);
+}
+
 // Case 4: Online dynamic coex transition 0 -> 1 -> 0 with interleaved host HCI command
 static void test_case4_online_reconfig_and_interleave(void)
 {
@@ -198,7 +207,8 @@ static void test_case4_online_reconfig_and_interleave(void)
     CHECK(ctx.host_rx.count == 2u);
 
     // 4b. coex_2g transitions 0 -> 1 while scan is active -> online 3-step reconfig
-    x1e_bt_h4_set_coex_2g(&h4, true);
+    struct x1e_bt_coex_hold hold = {0};
+    sample_coex(&hold, &h4, true, 0u);
     CHECK(ctx.uart_tx.count == 3u);
     CHECK(rd_le16(ctx.uart_tx.data[2] + 1u) == 0x200Cu && ctx.uart_tx.data[2][4] == 0x00u); // step1: disable
 
@@ -227,8 +237,19 @@ static void test_case4_online_reconfig_and_interleave(void)
     CHECK(ctx.host_rx.count == 3u);
     CHECK(rd_le16(ctx.host_rx.data[2] + 4u) == 0x0C01u);
 
+    // Repeated short gaps must not inject any more HCI commands.
+    for (uint64_t t = 0; t < 60000u; t += 1000u) {
+        sample_coex(&hold, &h4, false, t + 200u);
+        sample_coex(&hold, &h4, true, t + 1000u);
+        CHECK(ctx.uart_tx.count == 6u);
+    }
+    CHECK(h4.stats.coex_reconfigs == 1u);
+
     // 4c. coex_2g transitions 1 -> 0 -> online restore to raw 0x0040 / 0x0030
-    x1e_bt_h4_set_coex_2g(&h4, false);
+    sample_coex(&hold, &h4, false, 60200u);
+    sample_coex(&hold, &h4, false, 61449u);
+    CHECK(ctx.uart_tx.count == 6u);
+    sample_coex(&hold, &h4, false, 61450u);
     CHECK(ctx.uart_tx.count == 7u && rd_le16(ctx.uart_tx.data[6] + 1u) == 0x200Cu && ctx.uart_tx.data[6][4] == 0x00u);
     feed_cc(&h4, 0x200Cu, 0x00u);
     CHECK(ctx.uart_tx.count == 8u && rd_le16(ctx.uart_tx.data[7] + 1u) == 0x200Bu);
@@ -264,6 +285,19 @@ static void test_case5_reset_and_bypass(void)
     CHECK(!h4.scan_active && !h4.have_legacy_scan_cmd && !h4.have_ext_scan_cmd);
 }
 
+static void test_release_reset(void)
+{
+    struct x1e_bt_coex_hold hold = {0};
+    CHECK(!x1e_bt_coex_target(&hold, true, false, false, 0u));
+    CHECK(x1e_bt_coex_target(&hold, true, false, true, 0u));
+    CHECK(!x1e_bt_coex_target(&hold, true, false, true, 1250u));
+    CHECK(x1e_bt_coex_target(&hold, true, false, true, 2000u));
+    CHECK(x1e_bt_coex_target(&hold, true, false, true, 1900u)); // clock moved back
+    CHECK(!x1e_bt_coex_target(&hold, false, true, true, 1950u));
+    CHECK(!hold.pending);
+    CHECK(!x1e_bt_coex_target(&hold, true, false, false, 2000u));
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -271,6 +305,7 @@ int main(void)
     test_case3_ext_scan_dual_phy();
     test_case4_online_reconfig_and_interleave();
     test_case5_reset_and_bypass();
+    test_release_reset();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }
