@@ -381,7 +381,6 @@ index 79c7b5eb224891b4a9cd85812d760413dd173edd..f068150bdc9ad7ee0d1c3306da093776
                                            uint32_t shader_gen, uint16_t shader_kind,
                                            uint16_t shader_flags, uint64_t shader_offset,
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 5e1c16876ff871a2be811fd6656276c981f08c82..1652354007c10351da3fe7dcc9d64039b345a6f7 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
 @@ -379,6 +379,15 @@ fn arm64_release_store_barrier() {
@@ -455,46 +454,6 @@ index 5e1c16876ff871a2be811fd6656276c981f08c82..1652354007c10351da3fe7dcc9d64039
          Ok(())
      }
  
-@@ -3284,15 +3312,31 @@ mod tests {
-             kind: ResourceKind::ExternalIoSurface as u16,
-             ..owned_req
-         };
-+        // A coherent Yoga may import without explicit cache ops. A non-coherent
-+        // transport must always perform both operations, regardless of environment.
-+        for coherent in [false, true] {
-+            let mut mock = MockXnuTransport::default();
-+            if !coherent {
-+                mock.params_flags &= !params_flags::OWNED_COHERENT;
-+            }
-+            let mut backend = XnuAdrenoBackend::new(mock, 1).unwrap();
-+            let imp = backend.allocate_or_import(&imp_req).unwrap();
-+            assert_eq!(
-+                imp.visibility.coherency_mode,
-+                CoherencyMode::HostImportExplicitMaint as u32
-+            );
-+            backend.make_gpu_visible(imp.token).unwrap();
-+            backend.make_cpu_visible(imp.token).unwrap();
-+            if !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some() {
-+                assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
-+                assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
-+            } else {
-+                assert_eq!(backend.cpu_clean_count, 0);
-+                assert_eq!(backend.cpu_invalidate_count, 0);
-+            }
-+            backend.free_bo(imp.token).unwrap();
-+        }
-         let imp = backend.allocate_or_import(&imp_req).unwrap();
--        assert_eq!(
--            imp.visibility.coherency_mode,
--            CoherencyMode::HostImportExplicitMaint as u32
--        );
--        backend.make_gpu_visible(imp.token).unwrap();
--        backend.make_cpu_visible(imp.token).unwrap();
--        assert_eq!(backend.cpu_clean_count, 1, "HostImport MUST clean before GPU");
--        assert_eq!(backend.cpu_invalidate_count, 1, "HostImport MUST invalidate after GPU");
- 
-         // 3. Submit IB + wait + retire reclaims kernel IB BO!
-         let nop_ib = [0x7010_0001u32, 0u32];
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
 index 0503cea19c8c4c6b29a0da7b3f72fd040f454d9f..5fab4589d40aa280f30af5ca139c88c4e30617fa 100644
 --- a/rust/metal-plan/src/batch_builder.rs
@@ -914,7 +873,6 @@ index 45282f75e49be8dc2d3a513072ccbf7541b78b48..a21f3b2122d6f22634fd7f2adcc1476c
 +    assert!(!retired.already_leased((1, 2), 2));
 +}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 8d02a9bfa045fbe827aba753ba30facffe380553..d49a34969b30ff9b5f3a29ccc5e3799d73861c73 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -786,6 +786,9 @@ pub struct NmV2Device {
@@ -1174,60 +1132,6 @@ index 8d02a9bfa045fbe827aba753ba30facffe380553..d49a34969b30ff9b5f3a29ccc5e3799d
          nm_v2_batch_destroy(batch);
          assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
          nm_v2_device_destroy(dev);
-@@ -9483,7 +9622,22 @@ mod tests {
-         assert!(fence > 0);
-         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
- 
--        // 2. Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM (with explicit cache flags);
-+        nm_v2_batch_destroy(batch);
-+        nm_v2_device_destroy(dev);
-+        // 2. Exercise both firmware contracts explicitly. No process-global env mutation.
-+        for coherent in [false, true] {
-+            let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
-+            if !coherent {
-+                mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
-+            }
-+            let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
-+            check_import_gmem_gate(dev, !coherent || std::env::var_os("X1E_FORCE_IMPORT_CACHE_OP").is_some());
-+            nm_v2_device_destroy(dev);
-+        }
-+    }
-+
-+    fn check_import_gmem_gate(dev: *mut NmV2Device, explicit: bool) {
-+        // Imported IOSurface GMEM gate: 16x4-aligned surface approves GMEM;
-         //    tight unpadded 3048x2032 (stride=12192) does NOT set GMEM_APPROVED_BY_BACKEND.
-         let mut aligned_backing = vec![0u8; 4096 * 256 + 4096];
-         let mut tight_backing = vec![0u8; 3048 * 4 * 2032 + 4096];
-@@ -9530,18 +9684,23 @@ mod tests {
-                 a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
-                 0
-             );
--            assert_ne!(
--                a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
--                0
--            );
-+            if explicit {
-+                assert_ne!(
-+                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
-+                    0
-+                );
-+            } else {
-+                assert_eq!(
-+                    a_desc.visibility.capability_flags & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
-+                    0
-+                );
-+            }
-             assert_eq!(
-                 t_desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
-                 0
-             );
-         }
- 
--        nm_v2_batch_destroy(batch);
--        nm_v2_device_destroy(dev);
-     }
- 
-     #[test]
 diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
 index 806e591dc325a06782b3e493930eeb1919d7ac26..8894d259f42fc9b6f3251934eef5712953ec5496 100644
 --- a/schema/include/native_metal/command_batch.h

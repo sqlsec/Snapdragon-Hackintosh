@@ -92,7 +92,7 @@ static void checkEncoders() {
     assert(e._activeEncoderTotalAtomic == 0);
 }
 
-enum NmAirStatus { NM_AIR_OK, NM_AIR_ERR_BACKEND_UNAVAILABLE };
+enum NmAirStatus { NM_AIR_OK, NM_AIR_ERR_IR3_COMPILE_FAILED, NM_AIR_ERR_BACKEND_UNAVAILABLE };
 static std::atomic<unsigned> created{0}, destroyed{0};
 struct NmAirCompiler {};
 constexpr uint32_t NM_AIR_CHIP_ADRENO_740 = 0x43050c01;
@@ -117,7 +117,9 @@ static NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *a, NmAirCompil
     b->value = std::make_unique<int>(*a->value);
     return NM_AIR_OK;
 }
-static std::atomic<unsigned> calls{0}, stores{0};
+static std::atomic<unsigned> calls{0}, stores{0}, failureNotes{0};
+template <typename Key>
+static void nm_v2_air_note_failure(const Key &) { ++failureNotes; }
 static std::atomic<bool> proceed{false};
 static NmAirStatus nm_air_compile(NmAirCompiler *comp, bool *fail, NmAirCompiledShader *out) {
     assert(comp);
@@ -125,7 +127,7 @@ static NmAirStatus nm_air_compile(NmAirCompiler *comp, bool *fail, NmAirCompiled
     until([] { return proceed.load(); });
     if (*fail) {
         out->error_detail_utf8 = strdup("expected");
-        return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
     out->value = std::make_unique<int>(123);
     return NM_AIR_OK;
@@ -162,12 +164,12 @@ static void checkFlights(unsigned keys, bool fail) {
     NmAirCompiledShader results[8]{};
     std::thread jobs[8];
     proceed = false;
-    calls = stores = 0;
+    calls = stores = failureNotes = 0;
     unsigned expected = keys ? keys : 8;
     for (unsigned i = 0; i < 8; ++i)
         jobs[i] = std::thread([&, i] {
             auto s = one(&st, keys != 0, keys ? i % keys : 0, fail, results[i]);
-            assert(s == (fail ? NM_AIR_ERR_BACKEND_UNAVAILABLE : NM_AIR_OK));
+            assert(s == (fail ? NM_AIR_ERR_IR3_COMPILE_FAILED : NM_AIR_OK));
         });
     until([&] {
         std::lock_guard<std::mutex> l(st._airInFlightMu);
@@ -185,6 +187,7 @@ static void checkFlights(unsigned keys, bool fail) {
     assert(st.retire() == 7 && !destroyed);
     now = 11;
     assert(st.retire() == 0 && destroyed == 1);
+    assert(failureNotes == (fail ? keys : 0u));
     assert(st._airInFlight.empty() && calls == expected && stores == (fail ? 0 : keys));
     for (auto &out : results) {
         if (fail) {
