@@ -55,7 +55,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | --- | :---: | --- |
 | Oryon CPU（3 簇 12 核） | ✅ | 全核 SMP，按簇调频，TSENS 温控 |
 | Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算，可选 [Photos XR / Color LCD 兼容补丁](tools/stage4-native-metal/photos/README.md)（`X1E_PHOTOS_XR=1`，默认关闭；已修复“所有照片/月/年”三视图缩略图） |
-| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island)（可选），[压低菜单栏、保留灵动岛](docs/zh-CN/install.md#compact-menubar)（可选） |
+| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，默认 J700 屏幕形状（无灵动岛，全屏无顶部 35 pt 留白）；[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island) / [压低菜单栏](docs/zh-CN/install.md#compact-menubar) 仅限旧 K114 ADT（可选） |
 | NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
 | 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
 | USB（xHCI） | ✅ | USB 2/3 外设 |

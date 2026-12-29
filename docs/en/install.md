@@ -17,8 +17,8 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 4. [Toolchain, kernelcache and system disk](#4-toolchain-kernelcache-and-system-disk)
 5. [Per-machine config (serial and disk)](#5-per-machine-config-serial-and-disk)
 6. [Build the bootloader and kernel](#6-build-the-bootloader-and-kernel)
-   - [6.2 On-demand Dynamic Island](#dynamic-island)
-   - [6.3 Lower menu bar](#compact-menubar)
+   - [6.2 On-demand Dynamic Island (legacy K114 ADT)](#dynamic-island)
+   - [6.3 Lower menu bar (legacy K114 ADT)](#compact-menubar)
 7. [Deploy and boot](#7-deploy-and-boot)
    - [7.1 Lossless incremental updates and rollback](#incremental-update)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
@@ -136,7 +136,7 @@ The system disk is **not** made with DroidVM's `product.py disk`. What the maint
 
    The script was written for xnulinux's hosted setup, so two things differ here. It needs `GPU=` pointing at a CPU Metal bundle (xnulinux's `gpu/xnu-cpu-metal`). Its last lines copy the image into the xnulinux VM; without that VM they fail, but by then `mac.img` and `mac.conf` are already written, so the error can be ignored.
 
-   > For the [on-demand Dynamic Island](#dynamic-island), complete the Mac part of step 6.2 before copying the image.
+   > The default setup does not need sections 6.2 or 6.3. For the legacy K114 ADT's [on-demand Dynamic Island](#dynamic-island), complete the Mac part of step 6.2 before copying the image.
 
 3. Copy `mac.img` to Linux on the Yoga and write it into the partitions from step 3 (**check the partition numbers again before writing**):
 
@@ -216,6 +216,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-tree.sh` applies `patches/xnu-x1e/` on top of DroidVM's k27 kernel tree.
 - `prepare-ath12k.sh` clones UniXNU/Ath12kWifi at the pinned commit `61c3fac`, applies [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch) (the AWDL / AirDrop engine and WCN7850 datapath fixes), downloads the locked Linux and wpa_supplicant sources and lays out `build/ath12k/src`. The X1EWifi driver and wpa_supplicant are both built from it.
 - `build-kc-x1e.sh` compiles the kernel and every native kext, links them with Apple's kexts into `build/efi/kc-x1e.macho`, and writes the `.adt` (device tree, which carries your serial) and the `.gpuaddon` (Wi-Fi / Bluetooth firmware package).
+- **Default display shape**: the ADT written by `build-kc-x1e.sh` (`Mac17,11`) uses the J700 display shape: `artwork-device-subtype=1506` (no Dynamic Island or notch) and `partially-occluded-display=0`. Full-screen windows no longer leave a 35 pt camera-housing inset at the top, and the menu bar is the original 30 pt (measured on 26C62). You do not need to modify `Assets.car` or use sections 6.2 / 6.3. Only if you want the old Dynamic Island / compact menu bar, set `X1E_ADT_ARTWORK_SHAPE=k114` before the build (equivalent to passing `--artwork-shape k114` to `build_x1e_adt.py`) to restore subtype `1986` and `partially-occluded-display=1`.
 - `build-kc-x1e.sh` clones Apple's open-source [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) headers into `build/` by itself (APSL; point `IONETWORKING_DIR` at a copy you already have).
 - **X1P-64-100 / 16 GB variant (opt-in)**: the default ADT targets the 12-core X1E-78-100 (4+4+4) with 32 GiB DRAM. For the 10-core 4+3+3 X1P-64-100 with 16 GB (e.g. Yoga Slim 7 14Q8X9 83ED), set `X1E_SOC=x1p-64-100-16g` before the build command (equivalent to `build_x1e_adt.py --soc x1p-64-100-16g`: 10 MPIDRs, 14 GiB high DRAM, 7P+3E). Per-cluster CPU frequency sampling (`x1e-cpufreq`) and the `x1e-memlat` SCMI masks detect the CPU topology at runtime through `ml_get_cpu_number()`, falling back to the 12-core default when detection fails. On the matching boot entries also change `cpus=12` to `cpus=10` and `x1e-gpu-va-gib=7` to `x1e-gpu-va-gib=4` (16 GB RAM). Leaving `X1E_SOC` unset keeps the default behavior unchanged. A contributor tested the 10-core profile on 26C62 with additional display, NVRAM and ADSP fixes. They reported a WindowServer crash loop on a build with only the profile changes. A clean mainline boot on X1P remains unverified. [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 - `X1E_MACOS_BUILD=custom` skips the hash check that only matches the maintainer's own 26C60 trust cache. The trust cache must be from the same macOS build as the system disk, so make it from the IPSW used in 4.2. Keep it in your local `build/`; don't commit or share it:
@@ -257,7 +258,9 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 **Experimental GPU dependency tracking** is off by default. Page-table recycling and the larger buffer limit work without it. For cross-ring diagnostics only, add `x1e-gpu-raw=1` to a separate test entry. Heavy concurrent work can cause the dependency wait to time out and reject a submission. Check `X1EGpuRawWaitTimeout` in IORegistry. Remove the option and reboot to restore the normal path. Explicit fences remain active in both modes.
 
-### 6.2 Optional on-demand Dynamic Island (26C60 only)
+### 6.2 Optional on-demand Dynamic Island (26C60 only, legacy K114 ADT)
+
+> The default J700 ADT (subtype 1506) has no Dynamic Island or notch geometry, so this section is not needed; keep the original `Assets.car` and `MenuBarAgent`. It applies only to the legacy K114 ADT (subtype 1986) built with `X1E_ADT_ARTWORK_SHAPE=k114`.
 
 **Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).
 
@@ -318,13 +321,26 @@ Start Screen Sharing and check for the activity. Disconnect, wait at least 15 se
 
 <a id="compact-menubar"></a>
 
-### 6.3 Optional: lower the menu bar and keep the Dynamic Island (26C60, 26C62)
+### 6.3 Optional: lower the menu bar and keep the Dynamic Island (legacy K114 ADT)
+
+**The default setup does not need this section.** The default ADT uses the J700 display shape (subtype 1506). The menu bar is already the original 30 pt and full-screen windows have no 35 pt top inset (measured on 26C62); keep the original `SystemAppearance.bundle/Contents/Resources/Assets.car`. `compact_menubar.py` changes `Eraserhead_1986` and only affects the legacy K114 ADT (subtype 1986). On the default J700 ADT it does not change `Eraserhead_1506` and cannot fix this display issue.
+
+To keep using the old scheme, build the ADT with `X1E_ADT_ARTWORK_SHAPE=k114` (or pass `--artwork-shape k114` to `build_x1e_adt.py`) to get subtype 1986 and `partially-occluded-display=1`, then follow this section. If you already applied this section, restore the original `Assets.car` from the backup with the rollback commands below; switching to the default ADT also restores the standard 30 pt menu bar.
+
+**Verify the default setup** (after reboot):
+
+```bash
+ioreg -lw0 | grep -E 'artwork-device-subtype|partially-occluded-display'
+shasum -a 256 /System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+```
+
+Expect `<e2050000>` (1506) and `<00000000>`; `Assets.car` should match the original hash (`7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e` on 26C62).
 
 **Measured on 26C60** (Yoga Slim 7x, macOS 27.3, `Mac17,11`, 1472×920 HiDPI). The menu bar dropped from 45 to 35 pt. The active card measured about 57×28 pt with 4 pt above it. This step replaces one resource file and uses the existing trust cache.
 
 **Community measurement on 26C62**. The original SVG matched the same SHA-256. With the MenuBarAgent patch already installed, the contributor measured a 35 pt top inset in `NSScreen.visibleFrame` after reboot. WindowServer and MenuBarAgent logged zero new errors in the first five minutes. The activity card still needs a visual check. [Community report #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
-**How it works.** WindowServer reads the screen shape from the vector image `Eraserhead_1986` in `SystemAppearance.bundle/Contents/Resources/Assets.car`:
+**How it works.** WindowServer selects the display shape in `SystemAppearance.bundle/Contents/Resources/Assets.car` from the ADT field `artwork-device-subtype`: the default `1506` maps to `Eraserhead_1506` (J700, no island or notch); the legacy `1986` maps to `Eraserhead_1986` (K114):
 - With only an island, the menu bar is fixed at about 92 physical pixels (45 pt).
 - With a notch, the menu bar is the notch height plus 1 pt.
 
@@ -369,7 +385,7 @@ sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
 ```
 
-**Check and roll back.**
+**Check and roll back (legacy K114 ADT).**
 1. After the reboot, the menu bar should be visibly shorter.
 2. Start screen sharing or AirDrop and confirm the island's activity card still appears.
 3. Run `shasum -a 256` on `$car`. The hash should match the `Assets.car` line in `build/compact-menubar/SHA256SUMS`.

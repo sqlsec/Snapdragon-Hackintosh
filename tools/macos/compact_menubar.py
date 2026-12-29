@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Stage a compact-menu-bar SystemAppearance Assets.car for 26C60/26C62 (keeps the Dynamic Island).
 
+Only for the legacy K114 artwork shape (ADT artwork-device-subtype=1986, built with
+X1E_ADT_ARTWORK_SHAPE=k114). The default ADT uses the J700 shape (subtype 1506) with the
+original Assets.car and already has the standard 30 pt menu bar; patching Eraserhead_1986
+has no effect on it (issue #144).
+
 SkyLight takes the menu bar height from the display shape Eraserhead_<subtype>. The island
 shape (1986) has no notch part, so SkyLight falls back to a fixed ~92 physical pixels (45 pt
 at 1472x920). With a notch part as well, SkyLight uses notch height + 1 pt and still

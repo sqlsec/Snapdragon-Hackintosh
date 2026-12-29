@@ -164,6 +164,16 @@ SOC_PROFILES = {
 _DEFAULT_PROFILE = SOC_PROFILES[DEFAULT_SOC]
 # Guardrail: X1EWifi.cpp allocates its 32-bit coherent DMA pool from un-adopted < 4 GiB free runs.
 MIN_HIGH_DRAM_BASE = 0x100000000
+# Display artwork shape (issue #144): (artwork-device-subtype, partially-occluded-display).
+# K114 (1986) has an inner-bezel-island that macOS treats as a camera housing on 26C62:
+# NSScreen.safeAreaInsets.top=32 pt leaves full-screen windows 35 pt below the top.
+# J700 (1506) has neither island nor notch: safeAreaInsets.top=0, full-screen windows fill
+# 1472x920 and the menu bar is the standard 30 pt (26C62 measured). Keep k114 as an opt-in
+# for compact_menubar.py (install.md §6.3).
+ARTWORK_SHAPES = {
+    "j700": (1506, 0),
+    "k114": (1986, 1),
+}
 
 
 def parse_mpidrs(text: str) -> list[int]:
@@ -178,8 +188,11 @@ def parse_mpidrs(text: str) -> list[int]:
 def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
               display_gamut: str = "", ecore_count: int = _DEFAULT_PROFILE["ecore_count"], identity: str = "Mac17,9", root_model: str = "",
               dram_base: int = _DEFAULT_PROFILE["dram_base"], dram_size: int = _DEFAULT_PROFILE["dram_size"],
-              mpidrs=_DEFAULT_PROFILE["mpidrs"]) -> bytes:
+              mpidrs=_DEFAULT_PROFILE["mpidrs"], artwork_shape: str = "j700") -> bytes:
     ident = IDENTITIES[identity]
+    if artwork_shape not in ARTWORK_SHAPES:
+        raise ValueError(f"artwork_shape must be one of {', '.join(sorted(ARTWORK_SHAPES))}")
+    artwork_subtype, partially_occluded = ARTWORK_SHAPES[artwork_shape]
     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
         raise ValueError("DarwinBoot window must be 1..30 GiB")
     if dram_base < MIN_HIGH_DRAM_BASE:
@@ -459,12 +472,12 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("mobiledevice-min-ver", cstr("1857")),
             ("udid-version", u32(2)),
             ("artwork-scale-factor", u32(2)),
-            ("artwork-device-subtype", u32(1986)),
+            ("artwork-device-subtype", u32(artwork_subtype)),
             ("device-perf-memory-class", u32(16)),
             ("allow-32bit-apps", u32(1)),
             ("oled-display", u32(1)),
             ("has-round-cornered-mac-display", u32(1)),
-            ("partially-occluded-display", u32(1)),
+            ("partially-occluded-display", u32(partially_occluded)),
             ("supports-burnin-mitigation", u32(1)),
             ("display-mirroring", u32(1)),
             ("sandman-support", u32(1)),
@@ -528,6 +541,8 @@ def main():
     parser.add_argument("--addon", action="store_true", help="Add /chosen/memory-map/GpuAddon (needs <kernel>.gpuaddon on the ESP)")
     parser.add_argument("--lp-sip0", type=lambda s: int(s, 0), default=None)
     parser.add_argument("--display-gamut", default="", help='/product artwork-display-gamut, e.g. "sRGB" (empty: use the identity profile)')
+    parser.add_argument("--artwork-shape", choices=sorted(ARTWORK_SHAPES), default=None,
+                        help="Mac17,11 display artwork shape: j700 (default; subtype 1506, no camera-housing safe area) or k114 (subtype 1986, island; needs compact_menubar.py). Env: X1E_ADT_ARTWORK_SHAPE")
     parser.add_argument("--identity", default="Mac17,9", choices=sorted(IDENTITIES), help="Model identity (default Mac17,9 = 14-inch M5 Pro)")
     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
     parser.add_argument("--soc", choices=sorted(SOC_PROFILES), default=DEFAULT_SOC,
@@ -552,12 +567,15 @@ def main():
     dram_size = prof["dram_size"] if args.dram_size is None else args.dram_size
     mpidrs = prof["mpidrs"] if args.mpidrs is None else args.mpidrs
     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
+    artwork_shape = args.artwork_shape or os.environ.get("X1E_ADT_ARTWORK_SHAPE", "j700").strip().lower()
+    if artwork_shape not in ARTWORK_SHAPES:
+        parser.error(f"X1E_ADT_ARTWORK_SHAPE must be one of: {', '.join(sorted(ARTWORK_SHAPES))}")
     adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
                           display_gamut=args.display_gamut, ecore_count=ecore_count, identity=args.identity, root_model=args.root_model,
-                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs)
+                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs, artwork_shape=artwork_shape)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(adt_bytes)
-    print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity})")
+    print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity}, artwork_shape={artwork_shape})")
 
 
 if __name__ == "__main__":

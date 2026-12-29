@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Stage an on-demand Dynamic Island bundle and trust cache module for 26C60.
 
+Only for the legacy K114 artwork shape (ADT artwork-device-subtype=1986, built with
+X1E_ADT_ARTWORK_SHAPE=k114). The default J700 shape (subtype 1506) has no Dynamic Island
+and keeps the original MenuBarAgent (issue #144).
+
 Only writes under build/. Use a complete System volume as input. See install.md §6.2.
 """
 import argparse

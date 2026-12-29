@@ -17,8 +17,8 @@
 4. [准备工具链、内核缓存和系统盘](#4-准备工具链内核缓存和系统盘)
 5. [生成本机配置（序列号与磁盘）](#5-生成本机配置序列号与磁盘)
 6. [构建引导器与内核](#6-构建引导器与内核)
-   - [6.2 灵动岛按需显示](#dynamic-island)
-   - [6.3 压低菜单栏](#compact-menubar)
+   - [6.2 灵动岛按需显示（仅旧 K114 ADT）](#dynamic-island)
+   - [6.3 压低菜单栏（仅旧 K114 ADT）](#compact-menubar)
 7. [部署并启动](#7-部署并启动)
    - [7.1 无损增量更新与回退](#incremental-update)
 8. [进入桌面后的设置](#8-进入桌面后的设置)
@@ -128,7 +128,7 @@ git clone https://github.com/Droid-VM/macOS-DroidVM.git ~/Documents/Github/xnuli
    装出的 `~/.tart/vms/x1e-mac/disk.img` 是完整的 Apple Silicon 布局：第 1 个分区是 iBootSystemContainer（里面有 iSCPreboot、xART、Hardware 三个卷，都由 Apple 安装器生成，本项目不自己造），第 2 个分区是主 APFS 容器（System、Data、带 cryptex 的 Preboot），第 3 个分区是 Recovery（不需要）。维护者最初装的是更早的版本，后来在 Mac 上离线升级到 26C60；直接用 26C60 的 IPSW 安装应得到同样的结果（推断）。
 2. 用 [xnulinux](https://github.com/AFK-surf/xnulinux) 的 `scripts/mk-macvm-disk.sh`（GPL-2.0，在 Mac 上运行）定制 Data 卷：本地用户与自动登录、跳过设置助理、关掉没有对应硬件的守护进程、把 cryptex 内容放到 dyld 不嫁接也能找到的位置等。`SRC=~/.tart/vms/x1e-mac/disk.img` 指定输入，产物是 `../macvm/mac.img`，同目录的 `mac.conf` 里有第 5 步要用的 `ROOT_UUID` 和 `BOOT_UUID`。这个脚本是为 xnulinux 的 hosted 场景写的：它需要 `GPU=` 指向一个 CPU Metal bundle（xnulinux 的 `gpu/xnu-cpu-metal`），最后几行会把镜像传进 xnulinux 虚拟机，没有那台虚拟机时这几行会失败，此时 `mac.img` 和 `mac.conf` 已经写好，可以忽略。
 
-   > 如需[灵动岛按需显示](#dynamic-island)，在复制镜像前完成第 6.2 节的 Mac 操作。
+   > 默认配置不需要第 6.2 / 6.3 节。如确需旧 K114 ADT 的[灵动岛按需显示](#dynamic-island)，在复制镜像前完成第 6.2 节的 Mac 操作。
 
 3. 把 `mac.img` 拷到 Yoga 的 Linux 上，写入第 3 步建好的分区（**写之前务必再核对一次分区编号**）：
 
@@ -206,6 +206,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-tree.sh` 把 `patches/xnu-x1e/` 打到 DroidVM 的 k27 内核树上。
 - `prepare-ath12k.sh` 克隆 UniXNU/Ath12kWifi 的固定提交 `61c3fac`，打上 [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch)（AWDL / 隔空投送引擎和 WCN7850 数据通路修复），再下载锁定版本的 Linux、wpa_supplicant 源码，生成 `build/ath12k/src`。Wi-Fi 驱动 X1EWifi 和 wpa_supplicant 都从这里编译。
 - `build-kc-x1e.sh` 编译内核和全部原生 kext，再与 Apple kext 链接成 `build/efi/kc-x1e.macho`，同时生成 `.adt`（设备树，包含你的序列号）和 `.gpuaddon`（Wi-Fi / 蓝牙固件包）。
+- **默认屏幕形状**：`build-kc-x1e.sh` 生成的 ADT（`Mac17,11`）使用 J700 屏幕形状：`artwork-device-subtype=1506`（无灵动岛、无刘海）与 `partially-occluded-display=0`。全屏窗口不再为顶部相机遮挡预留 35 pt，菜单栏为原版 30 pt（26C62 实测）。不需要修改 `Assets.car`，也不需要第 6.2 / 6.3 节；只有想保留旧版灵动岛/窄菜单栏时，才在构建前设置 `X1E_ADT_ARTWORK_SHAPE=k114`（等价于给 `build_x1e_adt.py` 传 `--artwork-shape k114`），恢复 subtype `1986` 与 `partially-occluded-display=1`。
 - `build-kc-x1e.sh` 会自动把 Apple 开源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 头文件克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
 - **X1P-64-100 / 16 GB 机型（可选配置）**：默认 ADT 按 12 核 X1E-78-100（4+4+4）和 32 GiB DRAM 生成。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在构建命令前设置 `X1E_SOC=x1p-64-100-16g`（等价于 `build_x1e_adt.py --soc x1p-64-100-16g`：10 个 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 调频的利用率分簇取样（`x1e-cpufreq`）和内存调频（`x1e-memlat`）的 SCMI 掩码会在运行时通过 `ml_get_cpu_number()` 探测 CPU 拓扑，探测失败时回退 12 核默认。对应启动项还需把 `cpus=12` 改为 `cpus=10`，并把 `x1e-gpu-va-gib=7` 改为 `x1e-gpu-va-gib=4`（16 GB 内存）；不设置 `X1E_SOC` 时行为不变。 贡献者在 26C62 上测试的 10 核构建还包含本地显示、NVRAM 和 ADSP 修复。仅合入机型适配时曾出现 WindowServer 循环崩溃。纯主线构建在 X1P 上的启动仍待验证。[社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 - `X1E_MACOS_BUILD=custom` 跳过只对维护者那份 26C60 信任缓存的哈希校验。信任缓存要和系统盘是同一个 macOS 版本，用 4.2 里那个 IPSW 生成（只在本机 `build/` 里用，不要提交或分享）：
@@ -245,7 +246,9 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 **实验性 GPU 跨队列依赖跟踪**默认关闭。页表回收和缓冲区扩容无需开启此选项。仅在诊断时给独立测试项添加 `x1e-gpu-raw=1`。高并发负载下，依赖等待可能超时并拒绝提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。删除该参数并重启即可恢复默认路径。两种模式均保留显式栅栏同步。
 
-### 6.2 可选：灵动岛按需显示（仅限 26C60）
+### 6.2 可选：灵动岛按需显示（仅限 26C60，且需旧 K114 ADT）
+
+> 默认 J700 ADT（subtype 1506）没有灵动岛/刘海几何形状，不需要本节；请保留原版 `Assets.car` 与 `MenuBarAgent`。只有用 `X1E_ADT_ARTWORK_SHAPE=k114` 构建出旧 K114 ADT（subtype 1986）时才需要本节。
 
 **历史实测**（Yoga Slim 7x，macOS 27.3，默认机型 `Mac17,11`）：空闲时隐藏小黑胶囊，隔空投送或屏幕共享时仍显示活动卡片。保持默认启动参数即可。`x1e-notch-mode` 只改变面板几何，无法控制空闲状态。复核 4.95 和 4.96 的实机截图，活动胶囊上沿（`y=16` 行居中 145 像素）露出的黑色像素数从 48 降到 0（RGB 各通道均小于 10）。
 
@@ -306,13 +309,26 @@ pgrep -x MenuBarAgent
 
 <a id="compact-menubar"></a>
 
-### 6.3 可选：压低菜单栏并保留灵动岛（26C60、26C62）
+### 6.3 可选：压低菜单栏并保留灵动岛（仅旧 K114 ADT）
+
+**默认配置不需要本节**。默认 ADT 使用 J700 屏幕形状（subtype 1506），菜单栏已经是原版 30 pt，全屏窗口没有顶部 35 pt 占位（26C62 实测），请保持原版 `SystemAppearance.bundle/Contents/Resources/Assets.car`。`compact_menubar.py` 修改的是 `Eraserhead_1986`，只对旧 K114 ADT（subtype 1986）有效；在默认 J700 ADT 上运行不会改变 `Eraserhead_1506`，也不能修复默认方案下的显示问题。
+
+如需继续使用旧方案，构建 ADT 时设置 `X1E_ADT_ARTWORK_SHAPE=k114`（或给 `build_x1e_adt.py` 传 `--artwork-shape k114`），得到 subtype 1986 与 `partially-occluded-display=1`，再按本节操作。若之前已应用过本节，按下方“验证与回退”用备份恢复原版 `Assets.car` 即可；改用默认 ADT 后菜单栏就是原版 30 pt。
+
+**默认方案验证**（重启后）：
+
+```bash
+ioreg -lw0 | grep -E 'artwork-device-subtype|partially-occluded-display'
+shasum -a 256 /System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+```
+
+应看到 `<e2050000>`（1506）、`<00000000>`，`Assets.car` 为原版校验值（26C62 为 `7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e`）。
 
 **26C60 实测**（Yoga Slim 7x，macOS 27.3，`Mac17,11`，1472×920 HiDPI）。菜单栏从 45 pt 降至 35 pt，活动卡片约 57×28 pt，上方留约 4 pt 空隙。这一步只替换一个资源文件，沿用原信任缓存。
 
 **26C62 社区实测**。原始 SVG 的 SHA-256 与 26C60 相同。贡献者在已安装 MenuBarAgent 补丁的机器上重启后，测得 `NSScreen.visibleFrame` 顶部内缩 35 pt。开机后 5 分钟内 WindowServer 和 MenuBarAgent 的新增错误数为 0。该版本的活动卡片仍待目视确认。 [社区实测 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
-**原理**。WindowServer 从 `SystemAppearance.bundle/Contents/Resources/Assets.car` 里的矢量图 `Eraserhead_1986` 读取屏幕形状：
+**原理**。WindowServer 根据 ADT 的 `artwork-device-subtype` 读取 `SystemAppearance.bundle/Contents/Resources/Assets.car` 里的屏幕形状：默认 `1506` 对应 `Eraserhead_1506`（J700，无灵动岛、无刘海）；旧 `1986` 对应 `Eraserhead_1986`（K114）：
 - 只有灵动岛时，菜单栏固定约 92 个物理像素（45 pt）；
 - 有刘海时，菜单栏高度为刘海高度加 1 pt。
 
@@ -353,7 +369,7 @@ sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
 ```
 
-**验证与回退**。重启后菜单栏应明显变矮。发起屏幕共享或隔空投送，确认灵动岛活动卡片仍会出现。`shasum -a 256` 的结果应与 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。对已改过的系统再运行脚本会报 `already patched`，不会叠加修改。要恢复原样，用备份覆盖回去，然后重启：
+**验证与回退（旧 K114 ADT）**。重启后菜单栏应明显变矮。发起屏幕共享或隔空投送，确认灵动岛活动卡片仍会出现。`shasum -a 256` 的结果应与 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。对已改过的系统再运行脚本会报 `already patched`，不会叠加修改。要恢复原样，用备份覆盖回去，然后重启：
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car

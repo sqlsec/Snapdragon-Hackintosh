@@ -55,7 +55,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | --- | :---: | --- |
 | Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
 | Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute, optional [Photos XR / Color LCD compatibility](tools/stage4-native-metal/photos/README.en.md) (`X1E_PHOTOS_XR=1`, off by default; All Photos / Months / Years thumbnails fixed) |
-| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, [On-demand Dynamic Island](docs/en/install.md#dynamic-island) (optional), [lower menu bar with the island](docs/en/install.md#compact-menubar) (optional) |
+| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, default J700 display shape (no Dynamic Island, no 35 pt full-screen top inset); [on-demand Dynamic Island](docs/en/install.md#dynamic-island) / [compact menu bar](docs/en/install.md#compact-menubar) only for the legacy K114 ADT (optional) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
 | USB (xHCI) | ✅ | USB 2/3 peripherals |

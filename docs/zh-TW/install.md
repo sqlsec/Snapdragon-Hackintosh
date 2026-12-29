@@ -17,8 +17,8 @@
 4. [準備工具鏈、核心快取與系統碟](#4-準備工具鏈核心快取與系統碟)
 5. [產生本機設定（序號與磁碟）](#5-產生本機設定序號與磁碟)
 6. [建置開機程式與核心](#6-建置開機程式與核心)
-   - [6.2 靈動島按需顯示](#dynamic-island)
-   - [6.3 壓低選單列](#compact-menubar)
+   - [6.2 靈動島按需顯示（僅舊 K114 ADT）](#dynamic-island)
+   - [6.3 壓低選單列（僅舊 K114 ADT）](#compact-menubar)
 7. [部署並開機](#7-部署並開機)
    - [7.1 無損增量更新與回退](#incremental-update)
 8. [進入桌面後的設定](#8-進入桌面後的設定)
@@ -128,7 +128,7 @@ git clone https://github.com/Droid-VM/macOS-DroidVM.git ~/Documents/Github/xnuli
    裝出的 `~/.tart/vms/x1e-mac/disk.img` 是完整的 Apple Silicon 佈局：第 1 個分割區是 iBootSystemContainer（裡面有 iSCPreboot、xART、Hardware 三個卷宗，都由 Apple 安裝器生成，本專案不自己造），第 2 個分割區是主 APFS 容器（System、Data、帶 cryptex 的 Preboot），第 3 個分割區是 Recovery（不需要）。維護者最初裝的是更早的版本，後來在 Mac 上離線升級到 26C60；直接用 26C60 的 IPSW 安裝應得到同樣的結果（推斷）。
 2. 用 [xnulinux](https://github.com/AFK-surf/xnulinux) 的 `scripts/mk-macvm-disk.sh`（GPL-2.0，在 Mac 上執行）定製 Data 卷：本地使用者與自動登入、跳過設定助理、關掉沒有對應硬體的守護程序、把 cryptex 內容放到 dyld 不嫁接也能找到的位置等。`SRC=~/.tart/vms/x1e-mac/disk.img` 指定輸入，產物是 `../macvm/mac.img`，同目錄的 `mac.conf` 裡有第 5 步要用的 `ROOT_UUID` 和 `BOOT_UUID`。這個指令碼是為 xnulinux 的 hosted 場景寫的：它需要 `GPU=` 指向一個 CPU Metal bundle（xnulinux 的 `gpu/xnu-cpu-metal`），最後幾行會把映像傳進 xnulinux 虛擬機，沒有那臺虛擬機時這幾行會失敗，此時 `mac.img` 和 `mac.conf` 已經寫好，可以忽略。
 
-   > 如需[靈動島按需顯示](#dynamic-island)，請在複製映像前完成第 6.2 節的 Mac 操作。
+   > 預設配置不需要第 6.2 / 6.3 節。如確需舊 K114 ADT 的[靈動島按需顯示](#dynamic-island)，請在複製映像前完成第 6.2 節的 Mac 操作。
 
 3. 把 `mac.img` 拷到 Yoga 的 Linux 上，寫入第 3 步建好的分割區（**寫之前務必再核對一次分割區編號**）：
 
@@ -206,6 +206,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-tree.sh` 把 `patches/xnu-x1e/` 套用到 DroidVM 的 k27 核心樹。
 - `prepare-ath12k.sh` 複製 UniXNU/Ath12kWifi 的固定提交 `61c3fac`，套用 [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch)（AWDL / AirDrop 引擎與 WCN7850 資料路徑修正），再下載鎖定版本的 Linux、wpa_supplicant 原始碼，產生 `build/ath12k/src`。Wi-Fi 驅動 X1EWifi 與 wpa_supplicant 都由此編譯。
 - `build-kc-x1e.sh` 編譯核心與所有原生 kext，再與 Apple kext 連結成 `build/efi/kc-x1e.macho`，同時產生 `.adt`（裝置樹，含你的序號）與 `.gpuaddon`（Wi-Fi / 藍牙韌體包）。
+- **預設螢幕形狀**：`build-kc-x1e.sh` 產生的 ADT（`Mac17,11`）使用 J700 螢幕形狀：`artwork-device-subtype=1506`（無靈動島、無瀏海）與 `partially-occluded-display=0`。全螢幕視窗不再為頂端相機遮擋預留 35 pt，選單列為原版 30 pt（26C62 實測）。不需要修改 `Assets.car`，也不需要第 6.2 / 6.3 節；只有想保留舊版靈動島/窄選單列時，才在建置前設定 `X1E_ADT_ARTWORK_SHAPE=k114`（等價於給 `build_x1e_adt.py` 傳 `--artwork-shape k114`），恢復 subtype `1986` 與 `partially-occluded-display=1`。
 - `build-kc-x1e.sh` 會自動把 Apple 開源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 標頭檔克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
 - **X1P-64-100 / 16 GB 機型（選配配置）**：預設 ADT 按 12 核 X1E-78-100（4+4+4）與 32 GiB DRAM 產生。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在建置指令前設定 `X1E_SOC=x1p-64-100-16g`（等價於 `build_x1e_adt.py --soc x1p-64-100-16g`：10 個 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 調頻的利用率分叢集取樣（`x1e-cpufreq`）與記憶體調頻（`x1e-memlat`）的 SCMI 遮罩會在執行時透過 `ml_get_cpu_number()` 探測 CPU 拓撲，探測失敗時回到 12 核預設。對應開機項目還需把 `cpus=12` 改為 `cpus=10`，並把 `x1e-gpu-va-gib=7` 改為 `x1e-gpu-va-gib=4`（16 GB 記憶體）；不設定 `X1E_SOC` 時行為不變。 貢獻者在 26C62 上測試的 10 核版本另含本機顯示、NVRAM 和 ADSP 修正。僅合入機型適配時曾出現 WindowServer 反覆當機。純主線版本在 X1P 上的啟動仍待驗證。[社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 - `X1E_MACOS_BUILD=custom` 跳過只對維護者那份 26C60 信任快取的雜湊校驗。信任快取要和系統碟是同一個 macOS 版本，用 4.2 裡那個 IPSW 生成（只在本機 `build/` 裡用，不要提交或分享）：
@@ -245,7 +246,9 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 **實驗性 GPU 跨佇列相依性追蹤**預設關閉。頁表回收和緩衝區擴充不需要開啟此選項。僅在診斷時為獨立的測試開機項目加入 `x1e-gpu-raw=1`。高負載下，等待相依工作可能逾時並拒絕提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。移除參數並重新開機即可還原預設路徑。兩種模式均保留明確的柵欄同步。
 
-### 6.2 選配：靈動島按需顯示（僅限 26C60）
+### 6.2 選配：靈動島按需顯示（僅限 26C60，且需舊 K114 ADT）
+
+> 預設 J700 ADT（subtype 1506）沒有靈動島/瀏海幾何形狀，不需要本節；請保留原版 `Assets.car` 與 `MenuBarAgent`。只有用 `X1E_ADT_ARTWORK_SHAPE=k114` 建置出舊 K114 ADT（subtype 1986）時才需要本節。
 
 **歷史實測**（Yoga Slim 7x，macOS 27.3，預設機型 `Mac17,11`）：閒置時隱藏小黑膠囊，使用 AirDrop 或螢幕共享時仍顯示活動卡片。保留預設開機參數即可。`x1e-notch-mode` 只改變面板幾何，無法控制閒置狀態。重新檢查 4.95 和 4.96 的實機截圖，活動膠囊上緣（`y=16` 列置中 145 像素）露出的黑色像素數從 48 降到 0（RGB 各通道均小於 10）。
 
@@ -306,13 +309,26 @@ pgrep -x MenuBarAgent
 
 <a id="compact-menubar"></a>
 
-### 6.3 選配：壓低選單列並保留靈動島（26C60、26C62）
+### 6.3 選配：壓低選單列並保留靈動島（僅舊 K114 ADT）
+
+**預設配置不需要本節**。預設 ADT 使用 J700 螢幕形狀（subtype 1506），選單列已經是原版 30 pt，全螢幕視窗沒有頂端 35 pt 佔位（26C62 實測），請保持原版 `SystemAppearance.bundle/Contents/Resources/Assets.car`。`compact_menubar.py` 修改的是 `Eraserhead_1986`，只對舊 K114 ADT（subtype 1986）有效；在預設 J700 ADT 上執行不會改變 `Eraserhead_1506`，也不能修復預設方案下的顯示問題。
+
+如需繼續使用舊方案，建置 ADT 時設定 `X1E_ADT_ARTWORK_SHAPE=k114`（或給 `build_x1e_adt.py` 傳 `--artwork-shape k114`），得到 subtype 1986 與 `partially-occluded-display=1`，再依本節操作。若之前已套用過本節，依下方「驗證與回退」用備份還原原版 `Assets.car` 即可；改用預設 ADT 後選單列就是原版 30 pt。
+
+**預設方案驗證**（重新開機後）：
+
+```bash
+ioreg -lw0 | grep -E 'artwork-device-subtype|partially-occluded-display'
+shasum -a 256 /System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+```
+
+應看到 `<e2050000>`（1506）、`<00000000>`，`Assets.car` 為原版校驗值（26C62 為 `7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e`）。
 
 **26C60 實測**（Yoga Slim 7x，macOS 27.3，`Mac17,11`，1472×920 HiDPI）。選單列從 45 pt 降至 35 pt，活動卡片約 57×28 pt，上方留約 4 pt 空隙。此步驟只替換一個資源檔，沿用原信任快取。
 
 **26C62 社群實測**。原始 SVG 的 SHA-256 與 26C60 相同。貢獻者在已安裝 MenuBarAgent 補丁的機器上重新開機後，測得 `NSScreen.visibleFrame` 頂端內縮 35 pt。開機後 5 分鐘內 WindowServer 和 MenuBarAgent 的新增錯誤數為 0。該版本的活動卡片仍待目視確認。 [社群實測 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
-**原理**。WindowServer 從 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的向量圖 `Eraserhead_1986` 讀取螢幕形狀：
+**原理**。WindowServer 根據 ADT 的 `artwork-device-subtype` 讀取 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的螢幕形狀：預設 `1506` 對應 `Eraserhead_1506`（J700，無靈動島、無瀏海）；舊 `1986` 對應 `Eraserhead_1986`（K114）：
 - 只有靈動島時，選單列固定約 92 個實體像素（45 pt）；
 - 有瀏海時，選單列高度為瀏海高度加 1 pt。
 
@@ -353,7 +369,7 @@ sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
 ```
 
-**驗證與回退**。重新開機後選單列應明顯變矮。發起螢幕共享或 AirDrop，確認靈動島活動卡片仍會出現。`shasum -a 256` 的結果應與 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。對已修改的系統再執行腳本會回報 `already patched`，不會疊加修改。要恢復原狀，用備份覆蓋回去，然後重新開機：
+**驗證與回退（舊 K114 ADT）**。重新開機後選單列應明顯變矮。發起螢幕共享或 AirDrop，確認靈動島活動卡片仍會出現。`shasum -a 256` 的結果應與 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。對已修改的系統再執行腳本會回報 `already patched`，不會疊加修改。要恢復原狀，用備份覆蓋回去，然後重新開機：
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car

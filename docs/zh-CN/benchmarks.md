@@ -26,6 +26,10 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 
 在[重建内核后的单轮对照](npu.md#kernel-ab)中，候选版纯 GPU → NPU 协同为 **20,689 → 22,671 (+9.58%)**。原有自动启动配置曾出现意外重启。改用[延后启动并检查设备状态](npu.md#startup-retest)后连续通过 3 次启动。三轮套件的同缓冲区调度中位耗时（DCVS）为 1.50 → 1.45 ms，底层复位原因未确认。
 
+### 12 月 29 日 屏幕形状与菜单栏（Issue #144）
+
+**26C62 实测**（Yoga Slim 7x，macOS 27.3，`Mac17,11`，1472×920 HiDPI）。旧 ADT 的 `artwork-device-subtype=1986`（K114，含 `inner-bezel-island`）会让系统生成顶部相机遮挡安全区：`NSScreen.safeAreaInsets.top=32 pt`，全屏窗口顶部留出 35 pt，菜单栏约 45 pt。默认 ADT 改为 J700 屏幕形状（`artwork-device-subtype=1506`、`partially-occluded-display=0`），并保留原版 `Assets.car`（26C62 SHA-256 `7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e`，不添加刘海组）后，`NSScreen.safeAreaInsets.top=0`，全屏窗口恢复 `1472×920`（Y=0），菜单栏回到原版 30 pt（`Window Server Menubar` `x=0 y=0 w=1472 h=30`）。`compact_menubar.py` 和[第 6.2 节](install.md#dynamic-island) / [第 6.3 节](install.md#compact-menubar)的灵动岛/窄菜单栏方案只适用于显式选择 `X1E_ADT_ARTWORK_SHAPE=k114` 的旧 ADT（subtype 1986）。
+
 <a id="release-26c60"></a>
 
 ### 12 月 23 日 外接显示器 3840×2400 120 Hz
@@ -85,7 +89,7 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 ### 12 月 19 日实机进展
 
 - **照片（Photos XR）与 Color LCD 色彩描述文件**：修复 Color LCD 下零平面 554 路径的“所有照片 / 月 / 年”图库网格缩略图空白（先发布线性收据再唤醒、按批次限定实际写者并触发图库切层，搭配 ARM64 NEON 554 写回 ~2.2–2.4 ms）。在 26C60 完成 TRACE 版与正式版各 3 次冷启动、30 次图库往返、单张查看、编辑及完整 HDR 开关实测，GPU 重置 `0`。默认仍为 `X1E_PHOTOS_XR=0`（实体屏短帧闪烁与 HDR 色准仍建议目视核对）。详见 [Photos XR 说明](../../tools/stage4-native-metal/photos/README.md)。
-- **灵动岛与矮菜单栏（`compact_menubar.py`）** · 在 26C60 上修改本机 `Assets.car` 中的 `Eraserhead_1986` 后，菜单栏从 45 pt 降至 35 pt，活动卡片约 57×28 pt，离顶 4 pt。社区在 26C62 重启后也测得 35 pt 的顶部内缩，该版本的卡片显示待目视确认。[安装教程](install.md#compact-menubar) · [社区实测 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
+- **旧 K114 ADT 的灵动岛与矮菜单栏（`compact_menubar.py`）** · 仅适用于旧 subtype 1986 ADT（默认 J700 ADT 不需要）。在 26C60 上修改本机 `Assets.car` 中的 `Eraserhead_1986` 后，菜单栏从 45 pt 降至 35 pt，活动卡片约 57×28 pt，离顶 4 pt。社区在 26C62 重启后也测得 35 pt 的顶部内缩，该版本的卡片显示待目视确认。[安装教程](install.md#compact-menubar) · [社区实测 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 - **USB4 / 雷电 4（阶段里程碑，源码已于 12 月 20 日合入仓库）**：完成 Port 0/1/2 三口 Host Router 冷启（10,000 次控制读 0 错，系统信息显示 `Qualcomm 0x05C6:0x0938`）、根治 CL0 硬复位、与 M1 Max MacBook Pro 完成双向 XDomain 发现（枚举 `Qualcomm / Yoga Slim 7x` 与 `Internet Protocol`）及 ThunderboltIP 雷电网桥 `en5`（双向 `ping` 10/10 0% 丢包，64 MiB TCP Yoga→Mac 实测 **380.13 MiB/s / 3.189 Gbps**）。PCIe/USB3/DP 隧道及动态并发多口压测仍在推进中。
 - **社区修复（`6ba03ad`，`#21/#22/#23/#24`）**：`mockfs` 类型号改为 `24`（`vfs.generic.maxtypenum` `1836016492 → 29`，`lsvfs 0.00s`）、6 处 SMMU GR0 `TLBIALLNSNH` 偏移修正（`0x78 → 0x68`）、ELAN `0x04f3:0x3303` 触控板支持与 `SnapI2CHID` 叶锁保护环形队列加固。已在 83ED `26C60` 实机验收通过（三看门狗与 GPU 重置为 `0`，零新增崩溃）。
 
