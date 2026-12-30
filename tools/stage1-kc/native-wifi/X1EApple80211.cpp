@@ -1312,3 +1312,10 @@ extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)
         return;
     link_signal(status->signal_dbm);
 }
+
+extern "C" void x1e_a80211_sleep_quiesce(void)
+{
+    if (gCachedScan)
+        thread_call_cancel(gCachedScan);
+    cancel_scan_cache_updated();
+}

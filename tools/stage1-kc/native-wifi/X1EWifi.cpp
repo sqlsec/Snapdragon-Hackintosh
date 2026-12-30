@@ -47,6 +47,8 @@ extern "C" {
 #include <libkern/c++/OSString.h>
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
+#include "X1EWifiSleepMask.h"
+#include "../native-display/X1EPlatformShared.h"
 
 // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
 extern "C" {
@@ -60,6 +62,7 @@ void x1e_a80211_connect_done(int result);
 void x1e_a80211_link_lost(int reason);
 void x1e_a80211_link_update(const struct nw_wifi_status *status);
 void x1e_a80211_driver_available(void);
+void x1e_a80211_sleep_quiesce(void);
 
 // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -583,6 +586,319 @@ volatile uint32_t gMsiIrqEmpty = 0;
 uint32_t gMsiReadback = 0;
 uint64_t gMsiRouter = 0;
 
+// S2idle sleep state & PCIe4 PM snapshot (heap-allocated to protect 26C60 __DATA headroom)
+x1e_wifi_sleep::State gWifiSleepState;
+volatile uint32_t gWifiWorkerAck = 0;
+volatile uint32_t gWifiTxPaused = 0;
+volatile uint32_t gWifiPmFaulted = 0;
+volatile uint32_t gWifiM3Active = 0;
+volatile int32_t  gWifiBmeSleep = 0; // default 0 (pr29-bak proven M3-only path; set 1 for A/B)
+volatile int32_t  gWifiD3Sleep = 0;  // default 0 (pr29-bak proven M3-only path; set 1 for A/B)
+
+struct WifiPmSnap {
+    uint16_t rpPcie, epPcie, rpL1ss, epL1ss, epPmCap;
+    uint16_t rpDevCtl2, epDevCtl2, rpLnkCtl, epLnkCtl, epPmcs;
+    uint32_t rpL1ssCtl1, epL1ssCtl1;
+    uint32_t epCmd, epBar0Lo, epBar0Hi;
+    uint32_t bmeCleared, d3Entered, savedValid;
+    uint32_t suspends, resumes, faults;
+};
+WifiPmSnap *gWifiPmSnap = nullptr;
+
+uint16_t pcieFindCap(Map &w, uint8_t capId)
+{
+    if (!(w.r32(0x04) & (1u << 20)))
+        return 0;
+    uint8_t ptr = static_cast<uint8_t>(w.r32(0x34) & 0xFCu);
+    for (int n = 0; n < 48 && ptr >= 0x40u; ++n) {
+        uint32_t hdr = w.r32(ptr);
+        if ((hdr & 0xFFu) == capId)
+            return ptr;
+        ptr = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
+    }
+    return 0;
+}
+
+uint16_t pcieFindExtCap(Map &w, uint16_t extId)
+{
+    uint16_t ptr = 0x100u;
+    for (int n = 0; n < 64 && ptr >= 0x100u && ptr < 0xFFCu; ++n) {
+        uint32_t hdr = w.r32(ptr);
+        if (hdr == 0 || hdr == 0xFFFFFFFFu)
+            break;
+        if ((hdr & 0xFFFFu) == extId)
+            return ptr;
+        ptr = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
+    }
+    return 0;
+}
+
+uint16_t pcieR16(Map &w, uint16_t off)
+{
+    uint32_t v = w.r32(off & ~3u);
+    return static_cast<uint16_t>((off & 2u) ? (v >> 16) : (v & 0xFFFFu));
+}
+
+void pcieW16(Map &w, uint16_t off, uint16_t val)
+{
+    uint32_t a = off & ~3u;
+    uint32_t v = w.r32(a);
+    if (off & 2u)
+        v = (v & 0x0000FFFFu) | (static_cast<uint32_t>(val) << 16);
+    else
+        v = (v & 0xFFFF0000u) | val;
+    w.w32(a, v);
+}
+
+void pcieSetupAtuOb0()
+{
+    if (!(gAtu.r32(0x4) & 0x80000000u)) {
+        gAtu.w32(0x8, uint32_t(kMemWinBase));
+        gAtu.w32(0xC, 0);
+        gAtu.w32(0x10, uint32_t(kMemWinLimit));
+        gAtu.w32(0x14, uint32_t(kMemWinBase));
+        gAtu.w32(0x18, 0);
+        gAtu.w32(0x0, 0);
+        gAtu.w32(0x4, 0x80000000u);
+    }
+}
+
+void pcieApplyAspmL1ss(bool logIt)
+{
+    const uint16_t rpPcie = pcieFindCap(gDbi, 0x10u), epPcie = pcieFindCap(gCfg, 0x10u);
+    const uint16_t rpL1ss = pcieFindExtCap(gDbi, 0x001Eu), epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
+    if (!rpPcie || !epPcie)
+        return;
+    if ((gDbi.r32(rpPcie + 0x24u) & (1u << 11)) && (gCfg.r32(epPcie + 0x24u) & (1u << 11))) {
+        pcieW16(gDbi, rpPcie + 0x28u, pcieR16(gDbi, rpPcie + 0x28u) | (1u << 10));
+        pcieW16(gCfg, epPcie + 0x28u, pcieR16(gCfg, epPcie + 0x28u) | (1u << 10));
+    }
+    pcieW16(gDbi, rpPcie + 0x10u, pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u);
+    pcieW16(gCfg, epPcie + 0x10u, pcieR16(gCfg, epPcie + 0x10u) & ~0x3u);
+    if (rpL1ss && epL1ss) {
+        uint32_t common = gDbi.r32(rpL1ss + 0x04u) & gCfg.r32(epL1ss + 0x04u) & 0x0Fu;
+        if (common) {
+            gDbi.w32(rpL1ss + 0x08u, (gDbi.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
+            gCfg.w32(epL1ss + 0x08u, (gCfg.r32(epL1ss + 0x08u) & ~0x0Fu) | common);
+        }
+    }
+    if ((gDbi.r32(rpPcie + 0x0Cu) & (2u << 10)) && (gCfg.r32(epPcie + 0x0Cu) & (2u << 10))) {
+        pcieW16(gDbi, rpPcie + 0x10u, (pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u) | 0x2u);
+        pcieW16(gCfg, epPcie + 0x10u, (pcieR16(gCfg, epPcie + 0x10u) & ~0x3u) | 0x2u);
+        if (logIt)
+            xlog("PCIe4 ASPM L1%s enabled\n", (rpL1ss && epL1ss) ? "+L1SS" : "");
+    }
+}
+
+uint32_t wifiDbiR32(void *, uint32_t off) { return gDbi.r32(off); }
+void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
+void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
+
+void wifiPreSleep()
+{
+    if (!gDbi.va || !gCfg.va)
+        return;
+    const uint64_t t0 = pNowMs();
+    __atomic_store_n(&gWifiTxPaused, 1u, __ATOMIC_RELEASE);
+    x1e_a80211_sleep_quiesce();
+    x1e_wifi_awdl_sleep_quiesce();
+    x1e_wifi_awdl_radio_power(0);
+
+    // Match proven X1EWifi.cpp.pr29-bak: stop radio (dev_close) before MHI M3 enter.
+    nw_wifi_power(0);
+    wifiWake();
+    uint32_t radioStopped = 0u;
+    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        if (st.state == NW_STA_OFF) {
+            radioStopped = 1u;
+            break;
+        }
+        wifiWake();
+        IOSleep(10);
+    }
+    if (radioStopped) {
+        IOSleep(30);
+    }
+
+    // Request MHI M3 on the worker thread BEFORE parking it or masking iMSI.
+    uint32_t m3Ok = 0u, m3State = 0u;
+    struct nw_wifi_m3_info m3Info = {};
+    if (!__atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE)) {
+        nw_wifi_m3_request(1);
+        wifiWake();
+        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
+            m3State = (uint32_t)nw_wifi_m3_state(&m3Info);
+            if (m3State == NW_WIFI_M3_SUSPENDED || m3State == NW_WIFI_M3_ERROR)
+                break;
+            wifiWake();
+            IOSleep(10);
+        }
+        if (m3State == NW_WIFI_M3_SUSPENDED) {
+            m3Ok = 1u;
+            __atomic_store_n(&gWifiM3Active, 1u, __ATOMIC_RELEASE);
+        } else {
+            nw_wifi_m3_request(0);
+            __atomic_store_n(&gWifiM3Active, 0u, __ATOMIC_RELEASE);
+        }
+    }
+
+    __atomic_store_n(&gWifiSleepState.sleeping, 1u, __ATOMIC_RELEASE);
+    wifiWake();
+
+    // Wait up to 500 ms for the worker to park without touching BAR0/DBI/CFG.
+    uint32_t ack = 0u;
+    for (int i = 0; i < 100; ++i) {
+        ack = __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE);
+        if (ack)
+            break;
+        IOSleep(5);
+    }
+
+    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+    const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps, attached, fallback, &gMsiPending);
+
+    uint32_t bmeCleared = 0u, d3Entered = 0u;
+    if (WifiPmSnap *s = gWifiPmSnap) {
+        s->epCmd = gCfg.r32(0x04) & 0xffffu;
+        s->epBar0Lo = gCfg.r32(0x10);
+        s->epBar0Hi = gCfg.r32(0x14);
+        s->rpPcie = pcieFindCap(gDbi, 0x10u);
+        s->epPcie = pcieFindCap(gCfg, 0x10u);
+        s->rpL1ss = pcieFindExtCap(gDbi, 0x001Eu);
+        s->epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
+        s->epPmCap = pcieFindCap(gCfg, 0x01u);
+        if (s->rpPcie) {
+            s->rpDevCtl2 = pcieR16(gDbi, s->rpPcie + 0x28u);
+            s->rpLnkCtl = pcieR16(gDbi, s->rpPcie + 0x10u);
+        }
+        if (s->epPcie) {
+            s->epDevCtl2 = pcieR16(gCfg, s->epPcie + 0x28u);
+            s->epLnkCtl = pcieR16(gCfg, s->epPcie + 0x10u);
+        }
+        if (s->rpL1ss)
+            s->rpL1ssCtl1 = gDbi.r32(s->rpL1ss + 0x08u);
+        if (s->epL1ss)
+            s->epL1ssCtl1 = gCfg.r32(s->epL1ss + 0x08u);
+        if (s->epPmCap)
+            s->epPmcs = pcieR16(gCfg, s->epPmCap + 0x04u);
+        s->bmeCleared = 0u;
+        s->d3Entered = 0u;
+        s->savedValid = 1u;
+        if (__atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE) && (s->epCmd & 0x4u)) {
+            gCfg.w32(0x04, s->epCmd & ~0x4u);
+            s->bmeCleared = 1u;
+            bmeCleared = 1u;
+        }
+        if (__atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE) && m3Ok && s->epPmCap) {
+            const uint32_t id = gCfg.r32(0x0);
+            if (id == 0x110717cbu) {
+                pcieW16(gCfg, s->epPmCap + 0x04u, (s->epPmcs & ~0x3u) | 0x3u);
+                IOSleep(12);
+                s->d3Entered = 1u;
+                d3Entered = 1u;
+            }
+        }
+        s->suspends++;
+    }
+    IOLog("[x1e-wifi-pm] PreSleep done in %llu ms (roff=%u m3=%u/st=%u/ds=%u/pm=%#x/e=%d ack=%u attached=%u drained=%#x bme_clr=%u d3=%u)\n",
+          static_cast<unsigned long long>(pNowMs() - t0),
+          radioStopped, m3Ok, m3State, m3Info.dev_state, m3Info.pm_state, m3Info.last_err,
+          ack, attached ? 1u : 0u, drained, bmeCleared, d3Entered);
+}
+
+void wifiPostWake()
+{
+    if (!gDbi.va || !gCfg.va)
+        return;
+    const uint64_t t0 = pNowMs();
+    WifiPmSnap *s = gWifiPmSnap;
+    uint32_t d3Was = 0u;
+    if (s && s->savedValid && s->d3Entered && s->epPmCap) {
+        d3Was = 1u;
+        pcieW16(gCfg, s->epPmCap + 0x04u, s->epPmcs & ~0x3u);
+        IOSleep(12);
+        s->d3Entered = 0u;
+    }
+    const uint32_t lnk = gDbi.r32(0x80) >> 16;
+    const uint32_t id = gCfg.r32(0x0);
+    if (!(lnk & 0x2000u) || id != 0x110717cbu) {
+        __atomic_store_n(&gWifiPmFaulted, 1u, __ATOMIC_RELEASE);
+        if (s)
+            s->faults++;
+        IOLog("[x1e-wifi-pm] PostWake LINK FAULT: LNKSTA=%#x id=%#x; keeping worker parked\n", lnk, id);
+        return;
+    }
+    if (d3Was || (s && s->bmeCleared)) {
+        pcieSetupAtuOb0();
+        if (s && s->savedValid) {
+            if (s->epBar0Lo) {
+                gCfg.w32(0x10, s->epBar0Lo);
+                gCfg.w32(0x14, s->epBar0Hi);
+            }
+            gCfg.w32(0x04, (s->epCmd ? s->epCmd : 0x6u) | 0x6u);
+            s->bmeCleared = 0u;
+            pcieApplyAspmL1ss(false);
+        } else {
+            uint32_t cmd = gCfg.r32(0x04) & 0xffffu;
+            gCfg.w32(0x04, cmd | 0x6u);
+        }
+    }
+    if (s)
+        s->resumes++;
+    // Unconditionally restore DWC iMSI match registers after wake
+    if (gMsiAddr) {
+        gDbi.w32(0x820, gMsiAddr);
+        gDbi.w32(0x824, 0);
+        gDbi.w32(0x828, 0xffffffffu);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    const bool m3Was = __atomic_exchange_n(&gWifiM3Active, 0u, __ATOMIC_ACQ_REL) != 0u;
+    struct nw_wifi_m3_info m3Info = {};
+    if (m3Was) {
+        nw_wifi_m3_request(0);
+    }
+    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps, attached, fallback, &gMsiPending);
+    wifiWake();
+    uint32_t m3ExitState = 0u;
+    if (m3Was) {
+        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
+            m3ExitState = (uint32_t)nw_wifi_m3_state(&m3Info);
+            if (m3ExitState == NW_WIFI_M3_AWAKE || m3ExitState == NW_WIFI_M3_ERROR)
+                break;
+            wifiWake();
+            IOSleep(10);
+        }
+    }
+    // Restore radio after M3 exit (matches X1EWifi.cpp.pr29-bak)
+    nw_wifi_power(1);
+    wifiWake();
+    uint32_t radioOn = 0u;
+    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        if (st.state != NW_STA_OFF) {
+            radioOn = 1u;
+            break;
+        }
+        wifiWake();
+        IOSleep(10);
+    }
+    const uint32_t en = gDbi.r32(0x828);
+    const uint32_t msk = gDbi.r32(0x82cu);
+    __atomic_store_n(&gWifiTxPaused, 0u, __ATOMIC_RELEASE);
+    x1e_wifi_awdl_radio_power(1);
+    wifiWake();
+    IOLog("[x1e-wifi-pm] PostWake done in %llu ms (lnk=%#x id=%#x d3=%u latched=%#x m3=%u/st=%u/ds=%u/pm=%#x/e=%d ron=%u en=%#x msk=%#x)\n",
+          static_cast<unsigned long long>(pNowMs() - t0),
+          lnk, id, d3Was, latched, m3Was ? 1u : 0u, m3ExitState, m3Info.dev_state, m3Info.pm_state, m3Info.last_err, radioOn, en, msk);
+}
+
 void msiIrq(void *)
 {
     const uint32_t status = gDbi.r32(0x830);
@@ -592,7 +908,7 @@ void msiIrq(void *)
         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
-    } else {
+    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
         const uint32_t empty = gMsiIrqEmpty + 1u;
         gMsiIrqEmpty = empty;
         if (empty > 100000u) {
@@ -1132,6 +1448,9 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
 void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
 int ethOutput(mbuf_t packet)
 {
+    if (__atomic_load_n(&gWifiTxPaused, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE))
+        return ENETDOWN;
     const size_t length = mbuf_pkthdr_len(packet);
     const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
     if (!r)
@@ -1273,6 +1592,34 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
 
+int wifiBmeSleepSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gWifiBmeSleep, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_bme_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, wifiBmeSleepSysctl, "I", "X1E S2idle: clear WCN7850 Bus Master during sleep (0/1)");
+
+int wifiD3SleepSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gWifiD3Sleep, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_d3_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, wifiD3SleepSysctl, "I", "X1E S2idle: put WCN7850 PCIe PMCS into D3hot during sleep (0/1)");
+
 void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
 {
@@ -1328,7 +1675,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
         "rx: %s\n"
-        "rings: %s\n",
+        "rings: %s\n"
+        "pm: sleep=%u ack=%u fault=%u bme_en=%d d3_en=%d susp=%u res=%u flt=%u\n",
         gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
         static_cast<unsigned long long>(gMsiSeen),
@@ -1359,7 +1707,15 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
         static_cast<unsigned long long>(txq.netdev_peak_packets),
-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
+        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
+        __atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE),
+        gWifiPmSnap ? gWifiPmSnap->suspends : 0u,
+        gWifiPmSnap ? gWifiPmSnap->resumes : 0u,
+        gWifiPmSnap ? gWifiPmSnap->faults : 0u);
     if (n <= 0)
         return;
     const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
@@ -1383,6 +1739,8 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_bme_sleep);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_d3_sleep);
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;
@@ -1443,6 +1801,15 @@ void worker(void *, wait_result_t)
     uint64_t lastPermille = 0, lastCpuMs = 0, lastStepMs = 0, lastMaxStepUs = 0, lastRounds = 0, lastYields = 0, lastIrqsDelta = 0;
     uint32_t lastFramesDelta = 0;
     for (;;) {
+        if (__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gWifiPmFaulted, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gWifiWorkerAck, 1u, __ATOMIC_RELEASE);
+            waitWake(100u);
+            sliceStarted = nowNs();
+            continue;
+        }
+        if (__atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&gWifiWorkerAck, 0u, __ATOMIC_RELEASE);
         const uint64_t stepBegan = nowNs();
         const int busy = nw_wifi_step();
         const uint64_t stepNs = nowNs() - stepBegan;
@@ -1639,6 +2006,11 @@ bool X1EWifi::start(IOService *provider)
     if (!addonInit() || !poolInit(mib) || !hwSetup()) {
         xlog("setup failed\n");
         return true;
+    }
+    gWifiPmSnap = static_cast<WifiPmSnap *>(IOMallocZeroData(sizeof(WifiPmSnap)));
+    if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+        __atomic_store_n(&shared->wifiPreSleepFn, wifiPreSleep, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->wifiPostWakeFn, wifiPostWake, __ATOMIC_RELEASE);
     }
     gPlat.now_ms = pNowMs;
     gPlat.sleep_ms = pSleepMs;
