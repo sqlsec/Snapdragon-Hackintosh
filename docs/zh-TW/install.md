@@ -231,6 +231,15 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 如果 WindowServer 每約 5 秒中止一次，當機報告提到 `b3a8` 影格緩衝（選單列空白、沒有桌面），用 `X1E_ADT_GAMUT=sRGB` 重新建置。其他情況不要設定，27.3 預設色域是 Rec2020。這個辦法來自社群（#63），我們的 83ED 不需要。
 
+**排查 10 位元輸出。** 若記錄顯示建立格式 `550` 的紋理或算繪管線失敗，可在已進入桌面的測試機上執行下列探針。它只向暫存 `b3a8` 表面的 RGB 平面寫入漸層，檢查 10 位元碼值與獨立 A8 平面是否保持完好。通過此測試只表示線性表面的讀寫與管線可用，仍須個別驗證 WindowServer、擴展範圍色彩與透明度合成。
+
+```bash
+probe_dir="$(mktemp -d)" &&
+  xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework Metal \
+    tools/stage4-native-metal/probes/test_b3a8.m -o "$probe_dir/test_b3a8" &&
+  "$probe_dir/test_b3a8"
+```
+
 `26C60-control` 對照組使用步驟 4.1 的輸入。將 `profile` 改為該值，重新產生配套信任快取並建置。各組產物分別位於 `build/xnu-x1e/<profile>/efi/`。部署前依步驟 2 備份，在步驟 7 用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 選擇實驗組。回復時從 Linux 用預設指令部署已備妥的 `legacy` 套件。首次開機後曾意外重啟，詳見[實測紀錄](benchmarks.md)。
 
 - **電池**。充電上限需將 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，兩者擁有者均為 `root:wheel`。重開機後檢查 `system_profiler SPPowerDataType`。如需命令列讀寫限充門檻，可在 Yoga 上編譯 `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` 並做 ad-hoc 簽署。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用於選配的歷史紀錄與 CPU 監測。
