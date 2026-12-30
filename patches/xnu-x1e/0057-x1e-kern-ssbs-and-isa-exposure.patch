@@ -1,0 +1,138 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: boot-arg gated kernel SCTLR_EL1.DSSBS=1 (x1e-kern-ssbs)
+
+0032-x1e-user-ssbs-default.patch enables PSTATE.SSBS=1 for EL0 threads while
+keeping SCTLR_EL1.DSSBS=0 in EL1 because BCM2837 leaves __ARM_ARCH_8_5__ and
+HAS_ARM_FEAT_SSBS2 undefined. Consequently, Oryon runs the entire XNU kernel
+with speculative store-to-load forwarding disabled on every exception entry.
+
+Add an opt-in boot-arg x1e-kern-ssbs=0|1 (default 0 for safe A/B rollout) and
+read-only telemetry sysctl debug.x1e_kern_ssbs (CTLFLAG_RD | CTLFLAG_LOCKED):
+- Verifies hardware FEAT_SSBS2 support (ID_AA64PFR1_EL1.SSBS >= 2) before
+  touching SCTLR_EL1 or writing the SSBS system register. Invalid values or
+  SSBS < 2 cleanly degrade to 0.
+- Sets SCTLR_EL1.DSSBS (bit 44) and writes the architectural SSBS register via
+  `msr S3_3_C4_C2_6, <reg>` (PSR64_SSBS_64 = 1ULL << 12) + `isb` so assembly
+  compiles cleanly across all ARMv8 targets regardless of -march/-mcpu flags.
+- Applied on boot CPU 0 (arm_init), secondary / S2Idle-resume CPUs
+  (arm_init_cpu), and non-retention idle-exit CPUs (arm_init_idle_cpu),
+  preserving full S2Idle / deep-sleep resume compatibility.
+- Does not modify 0032's EL0 SSBS behavior; stacks with 0003/0004/0025/0032/0033/0038
+  at 0-fuzz.
+
+Note on ARM ISA exposure: both xnu-12377.121.6 commpage.c source audit and
+live Yoga Slim 7x (X1E-78-100) `sysctl hw.optional.arm.*` measurement confirm
+SHA3, SHA512, I8MM, BF16, LSE, LSE2, DotProd, FP16, AES, PMULL, LRCPC, LRCPC2,
+JSCVT, FCMA, SSBS, and SB are already dynamically probed and exported as 1;
+therefore commpage.c is intentionally left untouched.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -455,6 +455,13 @@ SYSCTL_STRING(_machdep, OID_AUTO, ctrr_type,
+     __DECONST(char *, _ctrr_type), 0,
+     "CTRR type supported by hardware/kernel");
+ 
++#if defined(__arm64__) && defined(BCM2837)
++extern uint32_t x1e_kern_ssbs_enabled;
++SYSCTL_UINT(_debug, OID_AUTO, x1e_kern_ssbs,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_kern_ssbs_enabled, 0,
++    "X1E kernel-mode SCTLR_EL1.DSSBS / PSTATE.SSBS enabled (boot-arg x1e-kern-ssbs=0|1)");
++#endif /* defined(__arm64__) && defined(BCM2837) */
++
+ #if CONFIG_TELEMETRY && (DEBUG || DEVELOPMENT)
+ extern unsigned long trap_telemetry_reported_events;
+ SYSCTL_ULONG(_debug, OID_AUTO, trap_telemetry_reported_events,
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -117,6 +117,58 @@ SECURITY_READ_ONLY_LATE(bool) static_kernelcache = false;
+ 
+ TUNABLE(bool, restore_boot, "-restore", false);
+ 
++#if defined(__arm64__) && defined(BCM2837)
++/*
++ * X1E (Oryon): opt-in kernel-mode Speculative Store Bypass Safe (SCTLR_EL1.DSSBS=1
++ * + PSTATE.SSBS=1), gated by boot-arg x1e-kern-ssbs=0|1 (default 0 for safe A/B).
++ * Requires ID_AA64PFR1_EL1.SSBS >= 2 (FEAT_SSBS2, supporting MSR to SSBS).
++ * Does not alter 0032's EL0 PSTATE.SSBS=1 default.
++ */
++SECURITY_READ_ONLY_LATE(uint32_t) x1e_kern_ssbs_enabled = 0U;
++
++static inline bool
++x1e_cpu_has_ssbs2(void)
++{
++	const uint64_t pfr1 = __builtin_arm_rsr64("ID_AA64PFR1_EL1");
++	const uint64_t ssbs = (pfr1 & ID_AA64PFR1_EL1_SSBS_MASK) >> ID_AA64PFR1_EL1_SSBS_OFFSET;
++	return ssbs >= 2ULL;
++}
++
++static void
++x1e_apply_kern_ssbs(void)
++{
++	if (x1e_kern_ssbs_enabled == 0U || !x1e_cpu_has_ssbs2()) {
++		return;
++	}
++	const uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
++	const uint64_t new_sctlr = sctlr | SCTLR_DSSBS;
++	if (new_sctlr != sctlr) {
++		__builtin_arm_wsr64("SCTLR_EL1", new_sctlr);
++		__builtin_arm_isb(ISB_SY);
++	}
++	__asm__ volatile ("msr S3_3_C4_C2_6, %0\n\tisb" :: "r"((uint64_t)PSR64_SSBS_64) : "memory");
++}
++
++static void
++x1e_init_kern_ssbs_boot_cpu(void)
++{
++	uint32_t req = 0U;
++	(void)PE_parse_boot_argn("x1e-kern-ssbs", &req, sizeof(req));
++	if (req == 1U && x1e_cpu_has_ssbs2()) {
++		x1e_kern_ssbs_enabled = 1U;
++		x1e_apply_kern_ssbs();
++		kprintf("arm_init: x1e-kern-ssbs=1 (SCTLR_EL1.DSSBS=1, PSTATE.SSBS=1, SCTLR_EL1=0x%llx)\n",
++		    (unsigned long long)__builtin_arm_rsr64("SCTLR_EL1"));
++	} else {
++		x1e_kern_ssbs_enabled = 0U;
++		if (req != 0U) {
++			kprintf("arm_init: x1e-kern-ssbs=%u rejected/degraded to 0 (ssbs2=%u)\n",
++			    req, x1e_cpu_has_ssbs2() ? 1U : 0U);
++		}
++	}
++}
++#endif /* defined(__arm64__) && defined(BCM2837) */
++
+ #if HAS_BP_RET
+ /* Enable both branch target retention (0x2) and branch direction retention (0x1) across sleep */
+ uint32_t bp_ret = 3;
+@@ -838,8 +890,11 @@ arm_init(
+ 	}
+ 	PE_create_console();
+ #if defined(BCM2837)
+ 	x1e_draw_rect(x1e_early_fb_va, 300, 16, 0xFFCC44FFU); /* Purple: PE_create_console returned */
++#if defined(__arm64__)
++	x1e_init_kern_ssbs_boot_cpu();
++#endif /* defined(__arm64__) */
+ #endif
+ 	port_crumb = 6;
+ 
+ 	/* setup console output */
+@@ -927,6 +982,9 @@ arm_init_cpu(
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
++#if defined(__arm64__) && defined(BCM2837)
++	x1e_apply_kern_ssbs();
++#endif /* defined(__arm64__) && defined(BCM2837) */
+ 
+ #ifdef __arm64__
+ 	configure_timer_apple_regs();
+@@ -1081,5 +1139,8 @@ arm_init_idle_cpu(
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
++#if defined(__arm64__) && defined(BCM2837)
++	x1e_apply_kern_ssbs();
++#endif /* defined(__arm64__) && defined(BCM2837) */
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);

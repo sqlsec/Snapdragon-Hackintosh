@@ -116,6 +116,51 @@ if [ "$KCONF" = "DEVELOPMENT" ] && [ -d "$OBJDIR" ]; then
 fi
 # END_ABI_DRIFT_GUARD
 
+# Guard against mixed-ABI incremental builds when 0058 trims BSD_DEV (config_vnguard / pgo):
+# CONFIG_VNGUARD changes internal struct fileglob layout and PGO changes profiling objects,
+# so purge $OBJDIR and re-seed pregenerated iig headers automatically on any drift.
+# BEGIN_BSD_DEV_ABI_DRIFT_GUARD
+if [ "$KCONF" = "DEVELOPMENT" ] && [ -d "$OBJDIR" ] && [ -e "$OBJDIR/bsd/${KCONF}/Makefile" ] && \
+   grep -Eq '^#[[:space:]]*BSD_DEV[[:space:]]*=' "$T/config/MASTER.arm64.bcm2837" 2>/dev/null; then
+  want_vnguard=0
+  want_pgo=0
+  if grep -Eq '^#[[:space:]]*BSD_DEV[[:space:]]*=.*[[:space:]]config_vnguard([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_vnguard=1
+  fi
+  if grep -Eq '^#[[:space:]]*BSD_DEV[[:space:]]*=.*[[:space:]]pgo([[:space:]]|$)' "$T/config/MASTER.arm64.bcm2837"; then
+    want_pgo=1
+  fi
+  has_vnguard=0
+  has_pgo=0
+  grep -Eq '(^|[[:space:]])-DCONFIG_VNGUARD(=1)?([[:space:]]|$)' "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null && has_vnguard=1
+  grep -Eq '(^|[[:space:]])-DPGO(=1)?([[:space:]]|$)' "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null && has_pgo=1
+  bsd_abi_drift=""
+  if [ "$has_vnguard" != "$want_vnguard" ]; then
+    bsd_abi_drift+=" config_vnguard(want=${want_vnguard})"
+  fi
+  if [ "$has_pgo" != "$want_pgo" ]; then
+    bsd_abi_drift+=" pgo(want=${want_pgo})"
+  fi
+  if [ -n "$bsd_abi_drift" ]; then
+    echo "==> Detected XNU BSD_DEV ABI option drift (${bsd_abi_drift# }); purging $OBJDIR for clean rebuild..."
+    rm -rf "$OBJDIR" "$WORK/native-kexts" "$WORK/native-kexts-${KCONF_LC}"
+    if [ "$WORK/platform" != "$PLAT" ]; then
+      rm -rf "$WORK/platform"
+    else
+      rm -f "$WORK/platform"/*/*.o "$WORK/platform"/*/*.a
+    fi
+    mkdir -p "$OBJDIR"
+    ( cd "$DVM/k27/iig" && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do
+      dst_f="${f/DEVELOPMENT_ARM64_BCM2837/${KCONF}_ARM64_BCM2837}"
+      dst_f="${dst_f/\/DEVELOPMENT\//\/${KCONF}\/}"
+      mkdir -p "$OBJ/$(dirname "$dst_f")"
+      cp "$DVM/k27/iig/$f" "$OBJ/$dst_f"
+      touch -c "$OBJ/$dst_f"
+    done
+  fi
+fi
+# END_BSD_DEV_ABI_DRIFT_GUARD
+
 for o in osfmk/${KCONF}/start.o osfmk/${KCONF}/machine_routines.o pexpert/${KCONF}/pe_init.o osfmk/${KCONF}/startup.o \
   osfmk/${KCONF}/copyio.o osfmk/${KCONF}/pcb.o osfmk/${KCONF}/platform_tests.o iokit/${KCONF}/KernelConfigTables.cpo \
   osfmk/${KCONF}/prng_random.o pexpert/${KCONF}/pe_serial.o osfmk/${KCONF}/rtclock.o osfmk/${KCONF}/arm_init.o \

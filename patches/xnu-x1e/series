@@ -49,3 +49,5 @@
 0050-x1e-batched-refmod-clear.patch
 0051-x1e-large-anon-mmap-natural-align.patch
 0052-x1e-sleh-irq-null-guard.patch
+0057-x1e-kern-ssbs-and-isa-exposure.patch
+0058-x1e-dev-trim-perf.patch
