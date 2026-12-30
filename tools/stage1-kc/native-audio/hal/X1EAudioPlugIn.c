@@ -9,6 +9,7 @@
  */
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -53,6 +54,14 @@ static Boolean  gMuted            = false;
 static Float64  gHostTicksPerFrame = 0.0;
 static uint64_t gZeroOrigin       = 0;
 static uint64_t gZeroSeed         = 0;
+
+/*
+ * Set while IO runs without the kernel service (the DSP is not up yet, or not
+ * at all). The device stays the default output, so refusing to start would
+ * stop every player. It keeps time from this anchor and drops the samples.
+ */
+static Boolean  gSilent           = false;
+static uint64_t gSilentAnchor     = 0;
 
 /* ---- Kernel service connection ------------------------------------------ */
 
@@ -113,6 +122,41 @@ static int connectService(void) {
 
 static kern_return_t callSel(uint32_t selector) {
     return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;
+}
+
+/*
+ * The service appeared. If IO is running silently, ask the host to restart it:
+ * StartIO then connects and playback becomes audible without a new client.
+ */
+static void serviceMatched(void *refcon, io_iterator_t it) {
+    (void)refcon;
+    Boolean found = false;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it))) {
+        found = true;
+        IOObjectRelease(svc);
+    }
+    pthread_mutex_lock(&gLock);
+    const Boolean restart = found && gSilent && gIoUsers > 0;
+    pthread_mutex_unlock(&gLock);
+    if (restart && gHost) {
+        os_log(OS_LOG_DEFAULT, "X1EAudioHAL: service appeared, restarting IO");
+        (void)gHost->RequestDeviceConfigurationChange(gHost, kDevice, 0, NULL);
+    }
+}
+
+static void watchService(void) {
+    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!port) return;
+    IONotificationPortSetDispatchQueue(port, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    io_iterator_t it = 0;
+    if (IOServiceAddMatchingNotification(port, kIOFirstMatchNotification,
+                                         IOServiceMatching(X1E_AUDIO_CLASS),
+                                         serviceMatched, NULL, &it) != KERN_SUCCESS) {
+        IONotificationPortDestroy(port);
+        return;
+    }
+    serviceMatched(NULL, it); /* arms the notification */
 }
 
 /* ---- Helpers ------------------------------------------------------------ */
@@ -186,6 +230,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     pthread_mutex_lock(&gLock);
     const int rc = connectService();
     pthread_mutex_unlock(&gLock);
+    watchService();
     os_log(OS_LOG_DEFAULT, "X1EAudioHAL: Initialize done (service %{public}s)", rc == 0 ? "connected" : "deferred");
     return 0;
 }
@@ -519,11 +564,15 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    OSStatus r = 0;
     if (gIoUsers == 0) {
         if (connectService() != 0 || !gControl) {
-            r = kAudioHardwareNotRunningError;
+            gSilent       = true;
+            gSilentAnchor = mach_absolute_time();
+            gZeroOrigin   = 0;
+            gZeroSeed++;
+            os_log(OS_LOG_DEFAULT, "X1EAudioHAL: no service, running silently");
         } else {
+            gSilent = false;
             const uint32_t st = gControl->state;
             if (st & X1EAudioOutputReady) (void)callSel(X1EAudioStartOutput);
             if (st & X1EAudioInputReady)  (void)callSel(X1EAudioStartInput);
@@ -535,9 +584,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             gZeroSeed++;
         }
     }
-    if (r == 0) gIoUsers++;
+    gIoUsers++;
     pthread_mutex_unlock(&gLock);
-    return r;
+    return 0;
 }
 
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
@@ -555,8 +604,8 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client,
                                  Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)o; (void)client;
-    if (!gControl || gHostTicksPerFrame <= 0.0) return kAudioHardwareNotRunningError;
-    const uint64_t anchor = gControl->out_anchor_host;
+    if ((!gSilent && !gControl) || gHostTicksPerFrame <= 0.0) return kAudioHardwareNotRunningError;
+    const uint64_t anchor = gSilent ? gSilentAnchor : gControl->out_anchor_host;
     const uint64_t now    = mach_absolute_time();
     const Float64  period = gHostTicksPerFrame * (Float64)kZeroPeriod;
     const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
@@ -593,7 +642,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                               UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *mainBuf, void *secBuf) {
     (void)d; (void)o; (void)client; (void)secBuf;
-    if (!gControl || !mainBuf) return 0;
+    if (!mainBuf) return 0;
+    if (gSilent || !gControl) {
+        if (op == kAudioServerPlugInIOOperationReadInput)
+            memset(mainBuf, 0, (size_t)frames * 2u * sizeof(Float32));
+        return 0;
+    }
 
     X1EAudioDiag *diag = (X1EAudioDiag *)((uint8_t *)gControl + X1E_AUDIO_DIAG_OFFSET);
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream && gOut) {
