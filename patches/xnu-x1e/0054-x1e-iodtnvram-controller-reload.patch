@@ -1,0 +1,534 @@
+From: X1E Bringup <x1e@local>
+Subject: [PATCH] iokit: native one-shot CHRP boot reload in IONVRAMCHRPHandler::setController
+
+On Snapdragon X Elite (BCM2837), IODTNVRAM initializes before NVMe / X1ENVRAM
+can decrypt the persisted encrypted CHRP bank from iSC A/B slots. Neither
+IODTNVRAM::registerNVRAMController() nor IODTNVRAM::reload() re-unserializes
+variables from IONVRAMController::read(), while external setProperty() calls
+from kernel_task are rejected by verifyPermission() for write-entitlement-gated
+keys (such as 40A0DDD2-...:fmm-mobileme-token-FMM* and bluetooth* keys).
+
+Add a BCM2837-scoped, one-shot boot reload inside
+IONVRAMCHRPHandler::setController() that reads the controller's active CHRP
+bank via _nvramController->read() (RAM-only in X1ENVRAM), validates CHRP
+header + Adler-32 without panicking, and under NVRAMWRITELOCK(_variableLock)
+natively parses entries via convertPropToObject() and merges only missing,
+non-denied, policy-valid variables via setVariableInternal(). Live boot-args
+and already-present variables are preserved atomically, runtime
+verifyPermission() is untouched, and read-only zero-value diagnostic metadata
+is published back on the controller after releasing locks.
+
+diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+index 0cc7f6e..02244fa 100644
+--- a/iokit/Kernel/IONVRAMCHRPHandler.cpp
++++ b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+@@ -92,6 +92,10 @@ private:
+ 
+ 	IOReturn reloadInternal(void);
+ 	IOReturn setVariableInternal(const uuid_t varGuid, const char *variableName, OSObject *object);
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++	bool hydrateFromControllerLocked(uint32_t *outHydrated, uint32_t *outSkipped,
++	    uint32_t *outExisting, uint32_t *outFailed, char *rejCsv, size_t rejCsvCap);
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
+ 
+ 	static OSSharedPtr<OSData> unescapeBytesToData(const uint8_t *bytes, uint32_t length);
+ 	static OSSharedPtr<OSData> escapeDataToData(OSData * value);
+@@ -887,15 +891,463 @@ IONVRAMCHRPHandler::findCurrentBank(uint32_t *gen)
+ 	return currentBank;
+ }
+ 
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++static inline char
++x1eAsciiLower(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
++}
++
++static bool
++x1eStrEqIcase(const char *a, size_t aLen, const char *lit)
++{
++	size_t litLen = strlen(lit);
++	if (aLen != litLen) {
++		return false;
++	}
++	for (size_t i = 0; i < litLen; i++) {
++		if (x1eAsciiLower(a[i]) != x1eAsciiLower(lit[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++x1eStrStartsWithIcase(const char *a, size_t aLen, const char *prefix)
++{
++	size_t pLen = strlen(prefix);
++	if (aLen < pLen) {
++		return false;
++	}
++	for (size_t i = 0; i < pLen; i++) {
++		if (x1eAsciiLower(a[i]) != x1eAsciiLower(prefix[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++x1eStrEndsWithIcase(const char *a, size_t aLen, const char *suffix)
++{
++	size_t sLen = strlen(suffix);
++	if (aLen < sLen) {
++		return false;
++	}
++	const char *tail = a + (aLen - sLen);
++	for (size_t i = 0; i < sLen; i++) {
++		if (x1eAsciiLower(tail[i]) != x1eAsciiLower(suffix[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++x1eIsDeniedHydrateKey(const char *rawKey, const char *bareName)
++{
++	if (!bareName || bareName[0] == '\0') {
++		return true;
++	}
++	size_t bareLen = strlen(bareName);
++	if (x1eStrEqIcase(bareName, bareLen, kIONVRAMBootArgsKey) ||
++	    x1eStrStartsWithIcase(bareName, bareLen, "IONVRAM-") ||
++	    x1eStrEqIcase(bareName, bareLen, "ObliterateNVRam") ||
++	    x1eStrEqIcase(bareName, bareLen, "ResetNVRam") ||
++	    x1eStrEqIcase(bareName, bareLen, "clear-test-vars") ||
++	    x1eStrEqIcase(bareName, bareLen, "nvram-raw") ||
++	    x1eStrEqIcase(bareName, bareLen, "boot-command") ||
++	    x1eStrEqIcase(bareName, bareLen, "recovery-boot-mode") ||
++	    x1eStrEqIcase(bareName, bareLen, "boot-picker-bringup-reason") ||
++	    x1eStrEqIcase(bareName, bareLen, "recovery-broken-seal-uuid")) {
++		return true;
++	}
++	if (rawKey) {
++		size_t rawLen = strlen(rawKey);
++		if (x1eStrEndsWithIcase(rawKey, rawLen, ":boot-args")) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++x1eIsValidChrpRle(const uint8_t *bytes, uint32_t length)
++{
++	for (uint32_t i = 0; i < length; i++) {
++		if (bytes[i] == 0xFFu) {
++			if (i + 1u >= length) {
++				return false;
++			}
++			uint8_t ctrl = bytes[++i];
++			if ((ctrl & 0x7Fu) == 0u) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++static constexpr uint32_t kX1ERejMaxKeys = 8u;
++static constexpr size_t   kX1ERejKeySlot = 64u; // 63 printable chars + NUL
++static constexpr size_t   kX1ERejCsvCap  = 528u;
++
++static void
++x1eAppendRejectedKey(char *rejSlots, uint32_t *rejCount, const char *key)
++{
++	if (!rejSlots || !rejCount || !key || *rejCount >= kX1ERejMaxKeys) {
++		return;
++	}
++	size_t cleanLen = 0;
++	while (key[cleanLen] != '\0') {
++		uint8_t c = (uint8_t)key[cleanLen];
++		if (c == '=' || c < 0x20u || c >= 0x7Fu) {
++			break;
++		}
++		cleanLen++;
++	}
++	if (cleanLen == 0) {
++		return;
++	}
++	char cand[kX1ERejKeySlot];
++	const bool trunc = (cleanLen > (kX1ERejKeySlot - 1u));
++	const size_t copyLen = trunc ? (kX1ERejKeySlot - 4u) : cleanLen;
++	for (size_t i = 0; i < copyLen; i++) {
++		char ch = key[i];
++		if (ch == ',' || ch == ' ') {
++			ch = '_';
++		}
++		cand[i] = ch;
++	}
++	if (trunc) {
++		cand[copyLen] = '.';
++		cand[copyLen + 1u] = '.';
++		cand[copyLen + 2u] = '.';
++		cand[copyLen + 3u] = '\0';
++	} else {
++		cand[copyLen] = '\0';
++	}
++	for (uint32_t i = 0; i < *rejCount; i++) {
++		if (strcmp(rejSlots + (i * kX1ERejKeySlot), cand) == 0) {
++			return;
++		}
++	}
++	strlcpy(rejSlots + (*rejCount * kX1ERejKeySlot), cand, kX1ERejKeySlot);
++	(*rejCount)++;
++}
++
++static void
++x1eFormatRejectedCsv(const char *rejSlots, uint32_t rejCount, char *out, size_t outCap)
++{
++	if (!out || outCap == 0) {
++		return;
++	}
++	if (!rejSlots || rejCount == 0) {
++		strlcpy(out, "none", outCap);
++		return;
++	}
++	size_t pos = 0;
++	uint32_t lim = (rejCount <= kX1ERejMaxKeys) ? rejCount : kX1ERejMaxKeys;
++	for (uint32_t i = 0; i < lim; i++) {
++		const char *entry = rejSlots + (i * kX1ERejKeySlot);
++		size_t eLen = strlen(entry);
++		if (i > 0) {
++			if (pos + 1u >= outCap) {
++				break;
++			}
++			out[pos++] = ',';
++		}
++		size_t avail = (outCap - 1u > pos) ? (outCap - 1u - pos) : 0;
++		if (avail == 0) {
++			break;
++		}
++		size_t n = (eLen < avail) ? eLen : avail;
++		memcpy(out + pos, entry, n);
++		pos += n;
++	}
++	out[pos] = '\0';
++}
++
++bool
++IONVRAMCHRPHandler::hydrateFromControllerLocked(uint32_t *outHydrated, uint32_t *outSkipped,
++    uint32_t *outExisting, uint32_t *outFailed, char *rejCsv, size_t rejCsvCap)
++{
++	uint32_t hydratedCount = 0;
++	uint32_t skippedCount = 0;
++	uint32_t existingCount = 0;
++	uint32_t failedCount = 0;
++	uint32_t rejCount = 0;
++	uint32_t commonOff = 0xFFFFFFFFu;
++	uint32_t commonSize = 0;
++	uint32_t systemOff = 0xFFFFFFFFu;
++	uint32_t systemSize = 0;
++	uint32_t currentOffset = 0;
++	NVRAMVersion imgVer = kNVRAMVersionUnknown;
++	bool reloadedOk = false;
++	uint8_t *bankImg = nullptr;
++	char *rejSlots = nullptr;
++
++	NVRAMLOCKASSERTHELD(_controllerLock);
++
++	if (rejCsv && rejCsvCap > 0) {
++		strlcpy(rejCsv, "none", rejCsvCap);
++	}
++
++	require(_nvramController != nullptr, exit);
++	require(_varDict.get() != nullptr, exit);
++	require(_bankSize >= sizeof(apple_nvram_header_t), exit);
++
++	bankImg = IONewData(uint8_t, _bankSize);
++	require(bankImg != nullptr, exit);
++
++	rejSlots = IONewZeroData(char, kX1ERejMaxKeys * kX1ERejKeySlot);
++
++	_nvramController->select(_currentBank);
++	if (_nvramController->read(0, bankImg, _bankSize) != kIOReturnSuccess) {
++		DEBUG_ERROR("X1E controller reload: read failed (bank=%u size=%u)\n", _currentBank, _bankSize);
++		goto exit;
++	}
++
++	imgVer = validateNVRAMVersion(bankImg, _bankSize, nullptr);
++	if (imgVer == kNVRAMVersionUnknown) {
++		DEBUG_INFO("X1E controller reload: bank has no valid CHRP header\n");
++		goto exit;
++	}
++	if (nvram_get_adler(bankImg, imgVer) != adler32_with_version(bankImg, _bankSize, imgVer)) {
++		DEBUG_ERROR("X1E controller reload: Adler-32 mismatch, skipping reload\n");
++		goto exit;
++	}
++
++	while (currentOffset + sizeof(chrp_nvram_header_t) <= _bankSize) {
++		const chrp_nvram_header_t *header = (const chrp_nvram_header_t *)(bankImg + currentOffset);
++		const uint8_t common_v1_name[sizeof(header->name)] = {NVRAM_CHRP_PARTITION_NAME_COMMON_V1};
++		const uint8_t common_v2_name[sizeof(header->name)] = {NVRAM_CHRP_PARTITION_NAME_COMMON_V2};
++		const uint8_t system_v1_name[sizeof(header->name)] = {NVRAM_CHRP_PARTITION_NAME_SYSTEM_V1};
++		const uint8_t system_v2_name[sizeof(header->name)] = {NVRAM_CHRP_PARTITION_NAME_SYSTEM_V2};
++		uint32_t currentLength = (uint32_t)header->len * NVRAM_CHRP_LENGTH_BLOCK_SIZE;
++
++		if (currentLength < sizeof(chrp_nvram_header_t) || currentLength > (_bankSize - currentOffset)) {
++			break;
++		}
++		if (chrp_checksum(header) == header->cksum) {
++			uint32_t pOff = currentOffset + (uint32_t)sizeof(chrp_nvram_header_t);
++			uint32_t pLen = currentLength - (uint32_t)sizeof(chrp_nvram_header_t);
++			if ((memcmp(header->name, common_v1_name, sizeof(header->name)) == 0) ||
++			    (memcmp(header->name, common_v2_name, sizeof(header->name)) == 0)) {
++				commonOff = pOff;
++				commonSize = pLen;
++			} else if ((memcmp(header->name, system_v1_name, sizeof(header->name)) == 0) ||
++			    (memcmp(header->name, system_v2_name, sizeof(header->name)) == 0)) {
++				systemOff = pOff;
++				systemSize = pLen;
++			}
++		}
++		currentOffset += currentLength;
++	}
++
++	{
++		NVRAMRegionInfo regions[] = {
++			{ kIONVRAMPartitionCommon, commonOff, commonSize },
++			{ kIONVRAMPartitionSystem, systemOff, systemSize },
++		};
++
++		// Lock order matches serializeVariables(): _controllerLock (held) -> _variableLock.
++		NVRAMWRITELOCK(_variableLock);
++		for (uint32_t r = 0; r < ARRAY_SIZE(regions); r++) {
++			NVRAMRegionInfo *reg = &regions[r];
++			if (reg->size == 0 || reg->offset == 0xFFFFFFFFu ||
++			    reg->offset > _bankSize || reg->size > (_bankSize - reg->offset)) {
++				continue;
++			}
++			const uint8_t *imageData = bankImg + reg->offset;
++			uint32_t cnt = 0;
++			while (cnt < reg->size) {
++				if (imageData[cnt] == '\0') {
++					break;
++				}
++				const uint8_t *propName = imageData + cnt;
++				uint32_t propNameLength = 0;
++				for (; (cnt + propNameLength) < reg->size; propNameLength++) {
++					if (imageData[cnt + propNameLength] == '=') {
++						break;
++					}
++				}
++				if ((cnt + propNameLength) >= reg->size) {
++					break;
++				}
++				cnt += propNameLength + 1u;
++
++				const uint8_t *propData = imageData + cnt;
++				uint32_t propDataLength = 0;
++				for (; (cnt + propDataLength) < reg->size; propDataLength++) {
++					if (imageData[cnt + propDataLength] == '\0') {
++						break;
++					}
++				}
++				if ((cnt + propDataLength) >= reg->size) {
++					break;
++				}
++				cnt += propDataLength + 1u;
++
++				if (propNameLength == 0 || propNameLength > 255u) {
++					skippedCount++;
++					continue;
++				}
++				bool printableKey = true;
++				for (uint32_t k = 0; k < propNameLength; k++) {
++					if (propName[k] < 0x20u || propName[k] >= 0x7Fu || propName[k] == '=') {
++						printableKey = false;
++						break;
++					}
++				}
++				if (!printableKey) {
++					skippedCount++;
++					continue;
++				}
++
++				char rawKeyBuf[256];
++				memcpy(rawKeyBuf, propName, propNameLength);
++				rawKeyBuf[propNameLength] = '\0';
++
++				uuid_t srcGuid;
++				const char *bareName = rawKeyBuf;
++				if (!parseVariableName(rawKeyBuf, &srcGuid, &bareName)) {
++					uuid_copy(srcGuid, (reg->type == kIONVRAMPartitionSystem) ?
++					    gAppleSystemVariableGuid : gAppleNVRAMGuid);
++					bareName = rawKeyBuf;
++				}
++
++				if (x1eIsDeniedHydrateKey(rawKeyBuf, bareName)) {
++					skippedCount++;
++					continue;
++				}
++
++				VariablePermission perm = getVariablePermission(bareName);
++				if ((perm.Bits.RestoreModifyOnly && !gRestoreBoot) ||
++				    ((perm.Bits.InternalOnly || perm.Bits.TestingOnly) && !gInternalBuild)) {
++					skippedCount++;
++					continue;
++				}
++
++				uuid_t destGuid;
++				translateGUID(srcGuid, bareName, destGuid, getSystemPartitionActive(), false);
++				OSSharedPtr<const OSSymbol> canonicalKey = keyWithGuidAndCString(destGuid, bareName);
++				if (!canonicalKey) {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, rawKeyBuf);
++					continue;
++				}
++
++				// Atomically preserve any live variable already present in _varDict (incl. boot-args).
++				if (_varDict->getObject(canonicalKey.get()) != nullptr) {
++					existingCount++;
++					continue;
++				}
++
++				IONVRAMVariableType varType = getVariableType(bareName);
++				if (varType == kOFVariableTypeBoolean && propDataLength == 0) {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, canonicalKey->getCStringNoCopy());
++					continue;
++				}
++				if (varType == kOFVariableTypeData && !x1eIsValidChrpRle(propData, propDataLength)) {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, canonicalKey->getCStringNoCopy());
++					continue;
++				}
++
++				OSSharedPtr<const OSSymbol> propSymbol;
++				OSSharedPtr<OSObject> propObject;
++				if (!convertPropToObject((const uint8_t *)bareName, (uint32_t)strlen(bareName),
++				    propData, propDataLength, propSymbol, propObject)) {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, canonicalKey->getCStringNoCopy());
++					continue;
++				}
++
++				size_t decodedSize = 0;
++				if (OSData *dataObj = OSDynamicCast(OSData, propObject.get())) {
++					decodedSize = dataObj->getLength();
++#if defined(XNU_TARGET_OS_OSX)
++					if (decodedSize == 0) {
++						skippedCount++;
++						continue;
++					}
++#endif /* defined(XNU_TARGET_OS_OSX) */
++				} else if (OSString *strObj = OSDynamicCast(OSString, propObject.get())) {
++					decodedSize = strObj->getLength();
++				}
++
++				if (!verifyWriteSizeLimit(destGuid, bareName, decodedSize)) {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, canonicalKey->getCStringNoCopy());
++					continue;
++				}
++
++				IOReturn setRet = setVariableInternal(destGuid, bareName, propObject.get());
++				if (setRet == kIOReturnSuccess) {
++					hydratedCount++;
++				} else {
++					failedCount++;
++					x1eAppendRejectedKey(rejSlots, &rejCount, canonicalKey->getCStringNoCopy());
++				}
++			}
++		}
++		NVRAMRWUNLOCK(_variableLock);
++	}
++
++	reloadedOk = true;
++
++exit:
++	if (rejCsv && rejCsvCap > 0) {
++		x1eFormatRejectedCsv(rejSlots, rejCount, rejCsv, rejCsvCap);
++	}
++	if (rejSlots) {
++		bzero(rejSlots, kX1ERejMaxKeys * kX1ERejKeySlot);
++		IODeleteData(rejSlots, char, kX1ERejMaxKeys * kX1ERejKeySlot);
++	}
++	if (bankImg) {
++		bzero(bankImg, _bankSize);
++		IODeleteData(bankImg, uint8_t, _bankSize);
++	}
++	if (outHydrated) {
++		*outHydrated = hydratedCount;
++	}
++	if (outSkipped) {
++		*outSkipped = skippedCount;
++	}
++	if (outExisting) {
++		*outExisting = existingCount;
++	}
++	if (outFailed) {
++		*outFailed = failedCount;
++	}
++	return reloadedOk;
++}
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
++
+ bool
+ IONVRAMCHRPHandler::setController(IONVRAMController *controller)
+ {
+ 	IOReturn ret;
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++	bool firstController = false;
++	bool reloadedOk = false;
++	uint32_t hydratedCount = 0;
++	uint32_t skippedCount = 0;
++	uint32_t existingCount = 0;
++	uint32_t failedCount = 0;
++	char *rejCsv = nullptr;
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
+ 
+ 	NVRAMLOCK(_controllerLock);
+ 
+ 	if (_nvramController == NULL) {
+ 		_nvramController = controller;
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++		firstController = (controller != NULL);
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
+ 	}
+ 
+ 	DEBUG_INFO("Controller name: %s\n", _nvramController->getName());
+@@ -904,9 +1356,34 @@ IONVRAMCHRPHandler::setController(IONVRAMController *controller)
+ 	if (ret != kIOReturnSuccess) {
+ 		DEBUG_ERROR("reloadInternal failed, ret=0x%08x\n", ret);
+ 	}
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++	if (firstController && ret == kIOReturnSuccess) {
++		rejCsv = IONewZeroData(char, kX1ERejCsvCap);
++		reloadedOk = hydrateFromControllerLocked(&hydratedCount, &skippedCount,
++		    &existingCount, &failedCount, rejCsv, rejCsv ? kX1ERejCsvCap : 0);
++	}
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
+ 
+ 	NVRAMUNLOCK(_controllerLock);
+ 
++#if defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837))
++	if (firstController && controller != NULL) {
++		controller->setProperty("X1ENvramReloaded", reloadedOk);
++		controller->setProperty("X1ENvramHydrated", hydratedCount, 32);
++		controller->setProperty("X1ENvramHydrateSkipped", skippedCount, 32);
++		controller->setProperty("X1ENvramHydrateExist", existingCount, 32);
++		controller->setProperty("X1ENvramHydrateFailed", failedCount, 32);
++		controller->setProperty("X1ENvramHydrateRejKeys", (rejCsv && rejCsv[0] != '\0') ? rejCsv : "none");
++		DEBUG_ALWAYS("X1E controller boot reload: ok=%u hydrated=%u skipped=%u existing=%u failed=%u rej_keys=%s\n",
++		    reloadedOk ? 1u : 0u, hydratedCount, skippedCount, existingCount, failedCount,
++		    (rejCsv && rejCsv[0] != '\0') ? rejCsv : "none");
++	}
++	if (rejCsv) {
++		bzero(rejCsv, kX1ERejCsvCap);
++		IODeleteData(rejCsv, char, kX1ERejCsvCap);
++	}
++#endif /* defined(__arm64__) && (defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)) */
++
+ 	return true;
+ }
+ 

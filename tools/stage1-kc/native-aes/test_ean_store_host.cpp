@@ -727,7 +727,7 @@ void testDualSlotIoErrorFailClosed()
     const std::vector<uint8_t> savedSlot0 = disk.slots[0];
     const uint32_t writesBefore = disk.writeCalls;
 
-    // P2-1: Reboot with transient dual-slot EIO -> fail-closed to read-only RAM mode.
+    // Reboot with transient dual-slot EIO -> fail-closed to read-only RAM mode.
     struct IoErrDisk {
         MockDisk *backing;
         int errMask; // bit0=slot0 EIO, bit1=slot1 EIO

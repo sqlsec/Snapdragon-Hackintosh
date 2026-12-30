@@ -1045,9 +1045,9 @@ public:
 
     // Loads both Slot A (0) and Slot B (1) sequentially using single slotBuf_/plainBuf_,
     // adopting the valid slot with the highest generation.
-    // P1-3: heap-allocates temporary StoreState via alloc_ to keep ARM64 stack frames < 1 KiB.
-    // P2-1: if ALL slots fail with I/O error (SlotStatus::kIoError), fail-closed (nvmeReady_=false)
-    //       so subsequent writes stay in-memory and never overwrite potentially valid on-disk slots.
+    // Heap-allocates temporary StoreState via alloc_ to keep ARM64 stack frames < 1 KiB.
+    // If ALL slots fail with I/O error (SlotStatus::kIoError), fail-closed (nvmeReady_=false)
+    // so subsequent writes stay in-memory and never overwrite potentially valid on-disk slots.
     bool loadBestSlot(StoreState &store, SlotStatus *slotStatuses = nullptr)
     {
         if (!nvmeReady_ || !slotBuf_ || !plainBuf_ || !alloc_.allocFn || !alloc_.freeFn) {
@@ -1231,7 +1231,7 @@ private:
     int32_t lastErr_ = 0;
 };
 
-// P2-2: Pure iSC APFS container superblock ('NXSB') & host write isolation helpers
+// Pure iSC APFS container superblock ('NXSB') & host write isolation helpers
 // shared between X1ENVMeBlock.cpp and host unit tests.
 constexpr uint32_t kApfsNxsbMagic = 0x4253584Eu; // "NXSB" in little-endian
 

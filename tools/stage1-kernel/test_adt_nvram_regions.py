@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Host regression tests for build_x1e_adt.py dual-region CHRP NVRAM bank and display-gamut preservation."""
 import os
+import re
 import struct
 import sys
 import zlib
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_x1e_adt  # noqa: E402
@@ -113,10 +115,82 @@ def test_build_adt_with_srgb_gamut_and_dual_region_nvram() -> None:
     assert product["artwork-display-gamut"] == b"sRGB\0"
 
 
+def _assert_unified_diff_hunks_exact(patch_path: Path) -> int:
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    lines = patch_path.read_text().splitlines()
+    hunks = 0
+    i = 0
+    while i < len(lines):
+        m = hunk_re.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        old_expected = int(m.group(2)) if m.group(2) is not None else 1
+        new_expected = int(m.group(4)) if m.group(4) is not None else 1
+        old_seen = 0
+        new_seen = 0
+        i += 1
+        while i < len(lines) and not lines[i].startswith(("@@ ", "diff --git ")):
+            line = lines[i]
+            if line.startswith("+"):
+                new_seen += 1
+            elif line.startswith("-"):
+                old_seen += 1
+            elif line.startswith(" "):
+                old_seen += 1
+                new_seen += 1
+            elif line == r"\ No newline at end of file":
+                pass
+            else:
+                break
+            i += 1
+        assert old_seen == old_expected, f"{patch_path.name}: hunk old count {old_seen} != {old_expected}"
+        assert new_seen == new_expected, f"{patch_path.name}: hunk new count {new_seen} != {new_expected}"
+        hunks += 1
+    return hunks
+
+
+def test_native_0054_reload_and_nvram_guards() -> None:
+    series = (REPO_ROOT / "patches/xnu-x1e/series").read_text().splitlines()
+    assert "0054-x1e-iodtnvram-controller-reload.patch" in series
+
+    p0054 = REPO_ROOT / "patches/xnu-x1e/0054-x1e-iodtnvram-controller-reload.patch"
+    assert p0054.exists(), "missing 0054-x1e-iodtnvram-controller-reload.patch"
+    assert _assert_unified_diff_hunks_exact(p0054) >= 2
+    p0054_txt = p0054.read_text()
+    assert "hydrateFromControllerLocked(" in p0054_txt
+    assert "convertPropToObject(" in p0054_txt
+    assert "NVRAMWRITELOCK(_variableLock);" in p0054_txt
+    assert "x1eIsDeniedHydrateKey(" in p0054_txt
+    assert "verifyWriteSizeLimit(" in p0054_txt
+    assert "verifyPermission" not in p0054_txt or "verifyPermission() is untouched" in p0054_txt
+    assert "panic(" not in p0054_txt
+
+    nvram_cpp = (REPO_ROOT / "tools/stage1-kc/native-aes/X1ENVRAM.cpp").read_text()
+    load_m = re.search(r"void X1ENVRAM::loadHydrateAndRegister\(.*?\n\}\n", nvram_cpp, re.S)
+    assert load_m
+    load_body = load_m.group(0)
+    assert load_body.index("IOLockUnlock(gPersistLock);") < load_body.index("IONVRAMController::registerService();")
+    assert "IODTNVRAMFormatHandler" not in nvram_cpp and "class IONVRAMCHRPHandler" not in nvram_cpp
+    assert "options->setProperty(" not in nvram_cpp
+
+    assert "registerPrioritySleepWakeInterest(nvramPriorityPowerInterest" in nvram_cpp
+    assert "kIOMessageSystemWillPowerOff" in nvram_cpp and "kIOMessageSystemWillRestart" in nvram_cpp
+    assert "kIOMessageSystemWillSleep" in nvram_cpp
+    assert "(void)PESyncNVRAM();" in nvram_cpp
+    assert "acknowledgeSleepWakeNotification(&" not in nvram_cpp
+    assert "fPowerNotifier->remove();" in nvram_cpp
+    assert "X1ENvramHydrateRejKeys" in nvram_cpp
+    assert "shutdown_syncs=%llu hydrate_fail=%u" in nvram_cpp
+    assert "rej_keys=" in nvram_cpp
+    assert "CTLFLAG_ANYBODY" not in nvram_cpp and "CTLFLAG_RW" not in nvram_cpp
+
+
 def main() -> int:
     test_dual_region_chrp_nvram_bank()
     test_build_adt_with_srgb_gamut_and_dual_region_nvram()
-    print("test_adt_nvram_regions: ALL 2 SUITES PASS")
+    test_native_0054_reload_and_nvram_guards()
+    print("test_adt_nvram_regions: ALL 3 SUITES PASS")
     return 0
 
 

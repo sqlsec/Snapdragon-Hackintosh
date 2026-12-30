@@ -30,6 +30,9 @@ constexpr uint32_t kMaxBankBytes = 16u * 1024u;              // 16384 B ceiling 
 constexpr uint32_t kSlotCount = 2u;
 constexpr uint32_t kMaxKeyLen = 255u;
 constexpr uint32_t kMaxHydrateValueBytes = 4096u;
+constexpr uint32_t kMaxRejectedKeyNames = 8u;
+constexpr uint32_t kMaxRejectedKeyLen = 63u;
+constexpr size_t   kRejKeysCsvCap = 528u; // >= 8 * 63 + 7 commas + NUL
 
 static_assert(kHeaderBytes + kMaxBankBytes <= kSlotBytes,
               "Encrypted NVRAM slot must fit header + max bank");
@@ -42,8 +45,19 @@ constexpr uint16_t kFormatVersion = 1u;
 constexpr uint16_t kFlagEncrypted = 1u << 0;
 constexpr uint32_t kNvramErrBusy = 16u; // POSIX EBUSY
 
+constexpr char kCommonGuidPrefix[] = "7C436110-AB2A-4BBB-A880-FE41995C9F82:";
 constexpr char kSystemGuidPrefix[] = "40A0DDD2-77F8-4392-B4A3-1E7304206516:";
 constexpr size_t kGuidLen = 36u;
+
+// Big-endian RFC 4122 UUID bytes matching XNU gAppleNVRAMGuid & gAppleSystemVariableGuid.
+constexpr uint8_t kCommonGuidBytes[16] = {
+    0x7Cu, 0x43u, 0x61u, 0x10u, 0xABu, 0x2Au, 0x4Bu, 0xBBu,
+    0xA8u, 0x80u, 0xFEu, 0x41u, 0x99u, 0x5Cu, 0x9Fu, 0x82u,
+};
+constexpr uint8_t kSystemGuidBytes[16] = {
+    0x40u, 0xA0u, 0xDDu, 0xD2u, 0x77u, 0xF8u, 0x43u, 0x92u,
+    0xB4u, 0xA3u, 0x1Eu, 0x73u, 0x04u, 0x20u, 0x65u, 0x16u,
+};
 
 struct __attribute__((packed)) SlotHeader {
     uint64_t magic;              // 0x00: kSlotMagic ("X1ENVR01")
@@ -68,6 +82,12 @@ using DeviceKeyInput = x1e_ean::DeviceKeyInput;
 using CryptoOps = x1e_ean::CryptoOps;
 using SlotIoOps = x1e_ean::SlotIoOps;
 
+enum class SyncTrigger : uint8_t {
+    kNormal = 0u,
+    kSleep = 1u,
+    kShutdown = 2u,
+};
+
 struct PersistStats {
     bool     persistEnabled = false;
     bool     nvmeReady = false;
@@ -78,8 +98,12 @@ struct PersistStats {
     uint64_t writes = 0;
     uint64_t flushes = 0;
     uint64_t sleepSyncs = 0;
+    uint64_t shutdownSyncs = 0;
     uint32_t hydratedKeys = 0;
     uint32_t skippedKeys = 0;
+    uint32_t hydrateFailedKeys = 0;
+    uint32_t hydrateReloaded = 0;
+    uint32_t hydrateExistingSkipped = 0;
     int32_t  lastErr = 0;
 };
 
@@ -480,18 +504,23 @@ inline ValueKind classifyHydrateValue(const char *key, size_t keyLen,
         bare = key + kGuidLen + 1u;
         bareLen = keyLen - (kGuidLen + 1u);
     }
-    if (strEq(bare, bareLen, "auto-boot")) {
+    // Aligned with xnu-12377.121.6 gVariableTypes:
+    //   Boolean: auto-boot?, darkboot, ldm, enter-tdm-mode
+    //   String:  security-mode, com.apple.System.boot-nonce
+    //   Data:    auto-boot (no '?'), prev-lang:kbd, com.apple.System.fp-state, fmm-*, bluetooth*
+    if (strEq(bare, bareLen, "auto-boot?") ||
+        strEq(bare, bareLen, "darkboot") ||
+        strEq(bare, bareLen, "ldm") ||
+        strEq(bare, bareLen, "enter-tdm-mode")) {
         if (valLen == 4u && memcmp(val, "true", 4u) == 0)
             return ValueKind::kBoolTrue;
         if (valLen == 5u && memcmp(val, "false", 5u) == 0)
             return ValueKind::kBoolFalse;
     }
-    if (strEq(bare, bareLen, "prev-lang:kbd") ||
-        strEq(bare, bareLen, "security-mode")) {
+    if (strEq(bare, bareLen, "security-mode") ||
+        strEq(bare, bareLen, "com.apple.System.boot-nonce")) {
         return ValueKind::kString;
     }
-    // com.apple.System.fp-state (type=4 kOFVariableTypeData in 26C62), fmm-mobileme-token-FMM,
-    // SystemAudioVolume, and all GUID/arbitrary NVRAM keys map cleanly to OSData.
     return ValueKind::kData;
 }
 
@@ -516,6 +545,197 @@ inline bool formatHydrateKey(Partition part, const char *rawKey, size_t rawKeyLe
     outKey[prefixLen + rawKeyLen] = '\0';
     return true;
 }
+
+// Parses a 36-char RFC 4122 UUID string ("XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX")
+// into 16 big-endian bytes matching XNU uuid_parse() / uuid_t.
+// Strict NUL-safe indexing: validates str[i] before ever reading str[i + 1u] so
+// short strings (including 1-byte heap allocations "") never over-read by 1 byte.
+inline bool parseUuidBytes(const char *str, uint8_t outGuid[16])
+{
+    if (!str || !outGuid)
+        return false;
+    size_t outIdx = 0u;
+    for (size_t i = 0u; i < kGuidLen; ) {
+        if (i == 8u || i == 13u || i == 18u || i == 23u) {
+            if (str[i] != '-')
+                return false;
+            ++i;
+            continue;
+        }
+        const int hi = hexVal(str[i]);
+        if (hi < 0 || outIdx >= 16u)
+            return false;
+        const int lo = hexVal(str[i + 1u]);
+        if (lo < 0)
+            return false;
+        outGuid[outIdx++] = static_cast<uint8_t>((hi << 4) | lo);
+        i += 2u;
+    }
+    return outIdx == 16u;
+}
+
+// Splits a formatted hydrate key into (uuid_t bytes, bare variable name).
+// Explicit GUID prefixes are parsed verbatim; bare keys default to kSystemGuidBytes
+// for Partition::kSystem and kCommonGuidBytes for Partition::kCommon.
+inline bool parseHydrateGuidAndName(Partition part, const char *formattedKey,
+                                    uint8_t outGuid[16], const char *&outBareName)
+{
+    outBareName = nullptr;
+    if (!formattedKey || !outGuid)
+        return false;
+    const size_t keyLen = strlen(formattedKey);
+    if (keyLen == 0u)
+        return false;
+    if (hasGuidPrefix(formattedKey, keyLen)) {
+        if (!parseUuidBytes(formattedKey, outGuid))
+            return false;
+        outBareName = formattedKey + kGuidLen + 1u;
+        return outBareName[0] != '\0';
+    }
+    memcpy(outGuid, (part == Partition::kSystem) ? kSystemGuidBytes : kCommonGuidBytes, 16u);
+    outBareName = formattedKey;
+    return true;
+}
+
+// Formats uppercase "<UUID>:<bareName>" matching XNU IONVRAMCHRPHandler::_varDict keys
+// (produced by XNU uuid_unparse() + ":" + name).
+inline bool formatCanonicalVarKey(const uint8_t guid[16], const char *bareName,
+                                  char *outBuf, size_t outCap)
+{
+    if (!guid || !bareName || bareName[0] == '\0' || !outBuf)
+        return false;
+    const size_t nameLen = strlen(bareName);
+    if (kGuidLen + 1u + nameLen + 1u > outCap)
+        return false;
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t pos = 0u;
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (i == 4u || i == 6u || i == 8u || i == 10u) {
+            outBuf[pos++] = '-';
+        }
+        outBuf[pos++] = kHex[(guid[i] >> 4) & 0x0Fu];
+        outBuf[pos++] = kHex[guid[i] & 0x0Fu];
+    }
+    outBuf[pos++] = ':';
+    memcpy(outBuf + pos, bareName, nameLen);
+    outBuf[pos + nameLen] = '\0';
+    return true;
+}
+
+// Bounded, zero-plaintext-value-leakage diagnostic log of rejected hydrate key names.
+// Stores at most kMaxRejectedKeyNames (8) sanitized key names truncated to kMaxRejectedKeyLen (63).
+// Structurally strips anything at or after '=' or non-printable bytes so secret values can never leak.
+struct RejectedKeyLog {
+    uint32_t count = 0u;
+    char names[kMaxRejectedKeyNames][kMaxRejectedKeyLen + 1u] = {};
+
+    void reset()
+    {
+        count = 0u;
+        x1e_ean::secureZero(names, sizeof(names));
+    }
+
+    void recordKey(const char *key)
+    {
+        if (!key || count >= kMaxRejectedKeyNames)
+            return;
+        // Measure sanitized key-only span (strictly stops at '=', NUL, or non-printable ASCII).
+        size_t cleanLen = 0u;
+        while (key[cleanLen] != '\0') {
+            const uint8_t c = static_cast<uint8_t>(key[cleanLen]);
+            if (c == '=' || c < 0x20u || c >= 0x7fu)
+                break;
+            ++cleanLen;
+        }
+        if (cleanLen == 0u)
+            return;
+
+        char cand[kMaxRejectedKeyLen + 1u];
+        const bool truncated = (cleanLen > kMaxRejectedKeyLen);
+        const size_t copyLen = truncated ? (kMaxRejectedKeyLen - 3u) : cleanLen;
+        for (size_t i = 0u; i < copyLen; ++i) {
+            char ch = key[i];
+            if (ch == ',' || ch == ' ') {
+                ch = '_';
+            }
+            cand[i] = ch;
+        }
+        if (truncated) {
+            cand[copyLen] = '.';
+            cand[copyLen + 1u] = '.';
+            cand[copyLen + 2u] = '.';
+            cand[copyLen + 3u] = '\0';
+        } else {
+            cand[copyLen] = '\0';
+        }
+        // Deduplicate so repeated rejections of the same key cannot starve distinct keys.
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (strcmp(names[i], cand) == 0)
+                return;
+        }
+        memcpy(names[count], cand, kMaxRejectedKeyLen + 1u);
+        ++count;
+    }
+
+    // Ingests a comma-separated key-name list (e.g. from kernel X1ENvramHydrateRejKeys)
+    // while re-enforcing zero-value sanitization, truncation, deduplication, and 8-slot cap.
+    void recordFromCsv(const char *csv)
+    {
+        if (!csv || csv[0] == '\0' || strcmp(csv, "none") == 0)
+            return;
+        size_t pos = 0u;
+        while (csv[pos] != '\0' && count < kMaxRejectedKeyNames) {
+            size_t start = pos;
+            while (csv[pos] != '\0' && csv[pos] != ',') {
+                ++pos;
+            }
+            const size_t tokLen = pos - start;
+            if (tokLen > 0u) {
+                char tok[kMaxKeyLen + sizeof(kSystemGuidPrefix) + 1u];
+                const size_t copyN = (tokLen < sizeof(tok) - 1u) ? tokLen : (sizeof(tok) - 1u);
+                memcpy(tok, csv + start, copyN);
+                tok[copyN] = '\0';
+                if (strcmp(tok, "none") != 0) {
+                    recordKey(tok);
+                }
+            }
+            if (csv[pos] == ',') {
+                ++pos;
+            }
+        }
+    }
+
+    size_t formatCsv(char *out, size_t outCap) const
+    {
+        if (!out || outCap == 0u)
+            return 0u;
+        if (count == 0u) {
+            static const char kNone[] = "none";
+            const size_t n = (sizeof(kNone) - 1u < outCap - 1u) ? (sizeof(kNone) - 1u) : (outCap - 1u);
+            memcpy(out, kNone, n);
+            out[n] = '\0';
+            return n;
+        }
+        size_t pos = 0u;
+        const uint32_t lim = (count <= kMaxRejectedKeyNames) ? count : kMaxRejectedKeyNames;
+        for (uint32_t i = 0u; i < lim; ++i) {
+            const size_t kLen = strlen(names[i]);
+            if (i > 0u) {
+                if (pos + 1u >= outCap)
+                    break;
+                out[pos++] = ',';
+            }
+            const size_t avail = (outCap - 1u > pos) ? (outCap - 1u - pos) : 0u;
+            if (avail == 0u)
+                break;
+            const size_t n = (kLen < avail) ? kLen : avail;
+            memcpy(out + pos, names[i], n);
+            pos += n;
+        }
+        out[pos] = '\0';
+        return pos;
+    }
+};
 
 using HydrateCallback = void (*)(Partition part,
                                  const char *key,
@@ -729,8 +949,8 @@ public:
 
     // Encrypts and atomically commits `plainBank[0..bankBytes-1]` to the inactive A/B slot.
     // Returns 0 on success, EBUSY (16) if NVMe is suspended (keeps dirty latched), or error code.
-    int commitBank(const uint8_t *plainBank, uint32_t bankBytes,
-                   uint64_t snapshotSeq, bool isSleepSync)
+    int commitBankWithTrigger(const uint8_t *plainBank, uint32_t bankBytes,
+                              uint64_t snapshotSeq, SyncTrigger trigger)
     {
         if (!stats_.persistEnabled || !stats_.nvmeReady || !slotBuf_ || !io_.writeSlot)
             return 0;
@@ -756,18 +976,37 @@ public:
         stats_.bankBytes = bankBytes;
         stats_.writes++;
         stats_.flushes++;
-        if (isSleepSync) {
+        if (trigger == SyncTrigger::kSleep) {
             stats_.sleepSyncs++;
+        } else if (trigger == SyncTrigger::kShutdown) {
+            stats_.shutdownSyncs++;
         }
         stats_.lastErr = 0;
         flushedSeq_ = snapshotSeq;
         return 0;
     }
 
-    void noteHydrateCounts(uint32_t hydrated, uint32_t skipped)
+    int commitBank(const uint8_t *plainBank, uint32_t bankBytes,
+                   uint64_t snapshotSeq, bool isSleepSync)
+    {
+        return commitBankWithTrigger(
+            plainBank, bankBytes, snapshotSeq,
+            isSleepSync ? SyncTrigger::kSleep : SyncTrigger::kNormal);
+    }
+
+    void noteShutdownSync()
+    {
+        stats_.shutdownSyncs++;
+    }
+
+    void noteHydrateCounts(uint32_t hydrated, uint32_t skipped, uint32_t failed = 0u,
+                           uint32_t reloaded = 0u, uint32_t existingSkipped = 0u)
     {
         stats_.hydratedKeys = hydrated;
         stats_.skippedKeys = skipped;
+        stats_.hydrateFailedKeys = failed;
+        stats_.hydrateReloaded = reloaded;
+        stats_.hydrateExistingSkipped = existingSkipped;
     }
 
     uint64_t flushedSeq() const { return flushedSeq_; }

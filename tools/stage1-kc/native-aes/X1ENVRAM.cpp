@@ -6,25 +6,34 @@
 // dual-slot A/B storage in iSC tail slack [kLogRingFirstLba + 896 .. +1023]
 // (2 x 32 KiB, strictly disjoint from klog ring and X1EEAN slots).
 //
-// Boot-hydrate & lock contract (verified against macOS 27.3 26C62 com.apple.kernel):
-//   - IODTNVRAM::registerNVRAMController() does NOT reload the in-memory variable
-//     dictionaries from IONVRAMController::read(). Instead, X1ENVRAM loads the
-//     encrypted bank on a short-lived background thread (never blocking IOKit
-//     matching), filters out boot-args & control keys, hydrates /options via
-//     IODTNVRAM::setProperty() under a gHydrating guard, and only then calls
-//     IONVRAMController::registerService() to handle future write()/sync() calls.
+// Boot-hydrate & lock contract (verified against xnu-12377.121.6 + 0054 patch):
+//   - X1ENVRAM loads and decrypts the highest-generation encrypted CHRP bank from iSC A/B
+//     slots on a short-lived background thread (never blocking IOKit matching), validates the
+//     CHRP header + Adler-32, stages it in RAM gBankBuf, releases gPersistLock, and then calls
+//     IONVRAMController::registerService() under a gHydrating guard.
+//   - Synchronously inside registerService(), IODTNVRAM::registerNVRAMController() ->
+//     IONVRAMCHRPHandler::setController() (0054-x1e-iodtnvram-controller-reload.patch) reads
+//     gBankBuf via X1ENVRAM::read() (RAM-only under gStateLock, zero NVMe I/O), natively
+//     decodes entries via XNU convertPropToObject(), atomically merges only missing non-denied
+//     variables under NVRAMWRITELOCK(_variableLock) (preserving live boot-args and existing
+//     variables without touching runtime verifyPermission()), and publishes read-only zero-value
+//     diagnostic metadata back on this controller for debug.x1e_nvram_stats.
 //   - Lock hierarchy: gPersistLock (outer) -> gStateLock (RAM-only) / X1ENVMeBlock::io_lock_.
-//     gStateLock NEVER spans NVMe I/O; write()/sync() NEVER call back into IODTNVRAM.
+//     gStateLock NEVER spans NVMe I/O; read()/write()/sync() NEVER call back into IODTNVRAM.
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/nvram/IONVRAMController.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-#include <libkern/c++/OSSymbol.h>
 #include <libkern/crypto/aes.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextern-c-compat"
@@ -42,10 +51,12 @@ namespace {
 
 // Lock hierarchy:
 //   1. gPersistLock (outer): serializes gSlotBuf, gPlainBuf, gPersist, NVMe slot I/O.
-//   2. gStateLock   (inner): protects gBankBuf, gBankLen, gCurrentBank, gActiveBank, gDirtySeq (RAM-only).
+//   2. gStateLock   (inner): protects gBankBuf, gBankLen, gCurrentBank, gActiveBank, gDirtySeq,
+//      gStatRejKeysCsv (RAM-only).
 //   3. X1ENVMeBlock::io_lock_ (innermost inside nvramReadSlotFn/nvramWriteSlotFn): NEVER under gStateLock.
-//   Boot hydrate releases gPersistLock BEFORE calling IODTNVRAM::setProperty() so lock order
-//   remains strictly one-way (IODTNVRAM -> gPersistLock -> gStateLock / io_lock_).
+//   loadHydrateAndRegister() releases gPersistLock BEFORE calling IONVRAMController::registerService()
+//   so lock order remains strictly one-way (IODTNVRAM::_controllerLock -> gStateLock / _variableLock,
+//   and IODTNVRAM -> gPersistLock -> gStateLock / io_lock_).
 constexpr uint32_t kMaxLogicalBanks = 2u;
 
 IOLock *gStateLock = nullptr;
@@ -73,8 +84,13 @@ volatile uint32_t gStatBytes = 0;
 volatile uint64_t gStatWrites = 0;
 volatile uint64_t gStatFlushes = 0;
 volatile uint64_t gStatSleepSyncs = 0;
+volatile uint64_t gStatShutdownSyncs = 0;
+volatile uint32_t gStatHydrateFail = 0;
+volatile uint32_t gStatHydrateReload = 0;
+volatile uint32_t gStatHydrateExist = 0;
 volatile uint32_t gStatDirty = 0;
 volatile int32_t  gStatLastErr = 0;
+char gStatRejKeysCsv[x1e_nvram::kRejKeysCsvCap] = "none"; // protected by gStateLock (RAM-only)
 bool gSysctlRegistered = false;
 
 int nvramAes256Ctr(const uint8_t key[32], const uint8_t iv[16],
@@ -269,6 +285,10 @@ void publishAtomicStatsLocked(uint64_t latestDirtySeq, uint32_t liveBankBytes)
     __atomic_store_n(&gStatWrites, st.writes, __ATOMIC_RELEASE);
     __atomic_store_n(&gStatFlushes, st.flushes, __ATOMIC_RELEASE);
     __atomic_store_n(&gStatSleepSyncs, st.sleepSyncs, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStatShutdownSyncs, st.shutdownSyncs, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStatHydrateFail, st.hydrateFailedKeys, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStatHydrateReload, st.hydrateReloaded, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStatHydrateExist, st.hydrateExistingSkipped, __ATOMIC_RELEASE);
     __atomic_store_n(&gStatDirty,
                      (st.nvmeReady && latestDirtySeq != gPersist.flushedSeq()) ? 1u : 0u,
                      __ATOMIC_RELEASE);
@@ -298,59 +318,36 @@ void seedInitialBankFromChosen()
     }
 }
 
-void hydrateOptionEntry(x1e_nvram::Partition /*part*/,
-                        const char *key,
-                        const uint8_t *value,
-                        size_t valueLen,
-                        x1e_nvram::ValueKind kind,
-                        void *ctx)
+uint32_t readU32Prop(IORegistryEntry *entry, const char *name)
 {
-    IORegistryEntry *options = static_cast<IORegistryEntry *>(ctx);
-    if (!options || !key) {
-        return;
+    if (!entry || !name) {
+        return 0u;
     }
-    const OSSymbol *sym = OSSymbol::withCString(key);
-    if (!sym) {
-        return;
+    OSObject *obj = entry->copyProperty(name);
+    uint32_t val = 0u;
+    if (OSNumber *num = OSDynamicCast(OSNumber, obj)) {
+        val = num->unsigned32BitValue();
+    } else if (OSBoolean *b = OSDynamicCast(OSBoolean, obj)) {
+        val = b->getValue() ? 1u : 0u;
     }
-    OSObject *valObj = nullptr;
-    switch (kind) {
-        case x1e_nvram::ValueKind::kBoolTrue:
-            valObj = kOSBooleanTrue;
-            valObj->retain();
-            break;
-        case x1e_nvram::ValueKind::kBoolFalse:
-            valObj = kOSBooleanFalse;
-            valObj->retain();
-            break;
-        case x1e_nvram::ValueKind::kString: {
-            const size_t n = (valueLen <= x1e_nvram::kMaxHydrateValueBytes)
-                ? valueLen : x1e_nvram::kMaxHydrateValueBytes;
-            char *strBuf = static_cast<char *>(IOMallocData(n + 1u));
-            if (strBuf) {
-                if (n > 0u && value) {
-                    memcpy(strBuf, value, n);
-                }
-                strBuf[n] = '\0';
-                valObj = OSString::withCString(strBuf);
-                x1e_ean::secureZero(strBuf, n + 1u);
-                IOFreeData(strBuf, n + 1u);
-            }
-            break;
-        }
-        case x1e_nvram::ValueKind::kData:
-        default:
-            valObj = OSData::withBytes(value, static_cast<unsigned int>(valueLen));
-            break;
-    }
-    if (valObj) {
-        (void)options->setProperty(sym, valObj);
-        valObj->release();
-    }
-    sym->release();
+    OSSafeReleaseNULL(obj);
+    return val;
 }
 
-void flushNvramToNvme(bool isSleepSync)
+void readRejKeysProp(IORegistryEntry *entry, const char *name, x1e_nvram::RejectedKeyLog &outLog)
+{
+    outLog.reset();
+    if (!entry || !name) {
+        return;
+    }
+    OSObject *obj = entry->copyProperty(name);
+    if (OSString *str = OSDynamicCast(OSString, obj)) {
+        outLog.recordFromCsv(str->getCStringNoCopy());
+    }
+    OSSafeReleaseNULL(obj);
+}
+
+void flushNvramToNvme(x1e_nvram::SyncTrigger trigger)
 {
     if (!gPersistLock || !gStateLock || !gSlotBuf || !gPlainBuf || !gBankBuf) {
         return;
@@ -386,7 +383,7 @@ void flushNvramToNvme(bool isSleepSync)
         }
 
         // gStateLock is NOT held here; NVMe I/O runs strictly under gPersistLock -> io_lock_.
-        const int rc = gPersist.commitBank(gPlainBuf, snapBytes, snapSeq, isSleepSync);
+        const int rc = gPersist.commitBankWithTrigger(gPlainBuf, snapBytes, snapSeq, trigger);
         x1e_ean::secureZero(gPlainBuf, snapBytes);
 
         IOLockLock(gStateLock);
@@ -411,12 +408,70 @@ void flushNvramToNvme(bool isSleepSync)
 
 void nvramPreSleepSyncBridge(void)
 {
-    flushNvramToNvme(true);
+    flushNvramToNvme(x1e_nvram::SyncTrigger::kSleep);
 }
 
 void nvramPostWakeSyncBridge(void)
 {
-    flushNvramToNvme(true);
+    flushNvramToNvme(x1e_nvram::SyncTrigger::kSleep);
+}
+
+inline void nvramAckPriorityPower(void *messageArgument)
+{
+    // registerPrioritySleepWakeInterest delivers IOPowerStateChangeNotification* via
+    // IOServicePM::pmTellClientWithResponse(); setting returnValue=0 acknowledges
+    // synchronously without passing the stack pointer to acknowledgeSleepWakeNotification().
+    if (IOPowerStateChangeNotification *notify =
+            static_cast<IOPowerStateChangeNotification *>(messageArgument)) {
+        notify->returnValue = 0;
+    }
+}
+
+IOReturn nvramPriorityPowerInterest(void *, void *, UInt32 messageType, IOService *,
+                                    void *messageArgument, vm_size_t)
+{
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+    case kIOMessageCanSystemPowerOff:
+        nvramAckPriorityPower(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillSleep:
+    case kIOMessageSystemWillPowerOff:
+    case kIOMessageSystemWillRestart: {
+        const bool isShutdown =
+            (messageType == kIOMessageSystemWillPowerOff ||
+             messageType == kIOMessageSystemWillRestart);
+        if (__atomic_load_n(&gStatNvmeReady, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gHydrating, __ATOMIC_ACQUIRE) == 0u) {
+            const uint64_t genBefore = __atomic_load_n(&gStatGen, __ATOMIC_ACQUIRE);
+            const uint64_t shutBefore = __atomic_load_n(&gStatShutdownSyncs, __ATOMIC_ACQUIRE);
+            // Pull any rate-limited in-memory dirty IODTNVRAM entries (such as FindMyMacd's
+            // 40A0DDD2-...:fmm-mobileme-token) into X1ENVRAM before NVMe sleeps/powers off.
+            // Lock order remains strictly one-way: IODTNVRAM -> gPersistLock -> gStateLock / io_lock_.
+            (void)PESyncNVRAM();
+            // Backstop: flush any remaining dirty gBankBuf (e.g. write() without sync() or prior EBUSY).
+            flushNvramToNvme(isShutdown ? x1e_nvram::SyncTrigger::kShutdown
+                                        : x1e_nvram::SyncTrigger::kSleep);
+            if (isShutdown &&
+                __atomic_load_n(&gStatGen, __ATOMIC_ACQUIRE) > genBefore &&
+                __atomic_load_n(&gStatShutdownSyncs, __ATOMIC_ACQUIRE) == shutBefore &&
+                gPersistLock && gStateLock) {
+                IOLockLock(gPersistLock);
+                gPersist.noteShutdownSync();
+                IOLockLock(gStateLock);
+                const uint64_t latestSeq = gDirtySeq;
+                const uint32_t curBytes = gBankLen;
+                IOLockUnlock(gStateLock);
+                publishAtomicStatsLocked(latestSeq, curBytes);
+                IOLockUnlock(gPersistLock);
+            }
+        }
+        nvramAckPriorityPower(messageArgument);
+        return kIOReturnSuccess;
+    }
+    default:
+        return kIOReturnSuccess;
+    }
 }
 
 } // namespace
@@ -426,9 +481,14 @@ static int x1eNvramStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
     if (req->newptr) {
         return EPERM;
     }
-    char buf[256] = {};
-    snprintf(buf, sizeof(buf),
-             "persist=%u nvme_ready=%u loaded=%u active_slot=%d gen=%llu bytes=%u writes=%llu flushes=%llu sleep_syncs=%llu dirty=%u last_err=%d\n",
+    constexpr size_t kStatsBufCap = 832u;
+    char *buf = static_cast<char *>(IOMallocData(kStatsBufCap));
+    if (!buf) {
+        return ENOMEM;
+    }
+    memset(buf, 0, kStatsBufCap);
+    int n = snprintf(buf, kStatsBufCap,
+             "persist=%u nvme_ready=%u loaded=%u active_slot=%d gen=%llu bytes=%u writes=%llu flushes=%llu sleep_syncs=%llu dirty=%u last_err=%d shutdown_syncs=%llu hydrate_fail=%u hydrate_reload=%u hydrate_exist=%u rej_keys=",
              __atomic_load_n(&gStatPersist, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gStatNvmeReady, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gStatLoaded, __ATOMIC_ACQUIRE),
@@ -439,8 +499,36 @@ static int x1eNvramStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
              static_cast<unsigned long long>(__atomic_load_n(&gStatFlushes, __ATOMIC_ACQUIRE)),
              static_cast<unsigned long long>(__atomic_load_n(&gStatSleepSyncs, __ATOMIC_ACQUIRE)),
              __atomic_load_n(&gStatDirty, __ATOMIC_ACQUIRE),
-             __atomic_load_n(&gStatLastErr, __ATOMIC_ACQUIRE));
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+             __atomic_load_n(&gStatLastErr, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&gStatShutdownSyncs, __ATOMIC_ACQUIRE)),
+             __atomic_load_n(&gStatHydrateFail, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gStatHydrateReload, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gStatHydrateExist, __ATOMIC_ACQUIRE));
+    size_t pos = 0u;
+    if (n > 0) {
+        pos = (static_cast<size_t>(n) < kStatsBufCap) ? static_cast<size_t>(n) : (kStatsBufCap - 1u);
+    }
+    if (pos + 2u < kStatsBufCap) {
+        const size_t avail = kStatsBufCap - pos - 2u; // leave room for '\n' + '\0'
+        if (gStateLock) {
+            IOLockLock(gStateLock);
+            const size_t rLen = strlen(gStatRejKeysCsv);
+            const size_t copyLen = (rLen < avail) ? rLen : avail;
+            memcpy(buf + pos, gStatRejKeysCsv, copyLen);
+            pos += copyLen;
+            IOLockUnlock(gStateLock);
+        } else {
+            static const char kNone[] = "none";
+            const size_t copyLen = (sizeof(kNone) - 1u < avail) ? (sizeof(kNone) - 1u) : avail;
+            memcpy(buf + pos, kNone, copyLen);
+            pos += copyLen;
+        }
+        buf[pos++] = '\n';
+        buf[pos] = '\0';
+    }
+    const int rc = SYSCTL_OUT(req, buf, pos + 1u);
+    IOFreeData(buf, kStatsBufCap);
+    return rc;
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvram_stats,
@@ -464,6 +552,8 @@ using NvramSyncRet = decltype(static_cast<IONVRAMController *>(nullptr)->sync())
 
 class X1ENVRAM : public IONVRAMController {
     OSDeclareDefaultStructors(X1ENVRAM)
+
+    IONotifier *fPowerNotifier = nullptr;
 
     static void waitAndPublishNvram(void *arg, wait_result_t);
     void loadHydrateAndRegister(bool backendReady);
@@ -581,7 +671,7 @@ static inline R nvramSyncSuccess()
 NvramSyncRet X1ENVRAM::sync(void)
 {
     if (__atomic_load_n(&gHydrating, __ATOMIC_ACQUIRE) == 0u) {
-        flushNvramToNvme(false);
+        flushNvramToNvme(x1e_nvram::SyncTrigger::kNormal);
     }
     return nvramSyncSuccess<NvramSyncRet>();
 }
@@ -590,16 +680,15 @@ void X1ENVRAM::loadHydrateAndRegister(bool backendReady)
 {
     bool persistActive = false;
     bool restored = false;
+    bool validChrp = false;
     uint32_t loadedBytes = 0;
-    x1e_nvram::HydrateSummary hydSummary{};
+    x1e_nvram::SlotStatus st[x1e_nvram::kSlotCount] = {
+        x1e_nvram::SlotStatus::kBadMagic,
+        x1e_nvram::SlotStatus::kBadMagic,
+    };
 
     if (backendReady) {
         uint8_t *loadedBank = static_cast<uint8_t *>(IOMallocData(x1e_nvram::kMaxBankBytes));
-        x1e_nvram::SlotStatus st[x1e_nvram::kSlotCount] = {
-            x1e_nvram::SlotStatus::kBadMagic,
-            x1e_nvram::SlotStatus::kBadMagic,
-        };
-        bool validChrp = false;
 
         IOLockLock(gPersistLock);
         x1e_nvram::SlotIoOps ioOps{};
@@ -623,75 +712,89 @@ void X1ENVRAM::loadHydrateAndRegister(bool backendReady)
         }
         IOLockUnlock(gPersistLock);
 
-        // P2-3: Hydrate /options WITHOUT holding gPersistLock (and before registerService())
-        // so lock ordering stays strictly one-way (IODTNVRAM -> gPersistLock -> gStateLock/io_lock_).
-        if (validChrp && loadedBank) {
-            uint8_t *valScratch = static_cast<uint8_t *>(IOMallocData(x1e_nvram::kMaxHydrateValueBytes));
-            if (valScratch) {
-                __atomic_store_n(&gHydrating, 1u, __ATOMIC_RELEASE);
-                if (IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
-                    hydSummary = x1e_nvram::parseChrpBankForHydrate(
-                        loadedBank, loadedBytes,
-                        valScratch, x1e_nvram::kMaxHydrateValueBytes,
-                        &hydrateOptionEntry, options);
-                    options->release();
-                }
-                __atomic_store_n(&gHydrating, 0u, __ATOMIC_RELEASE);
-                x1e_ean::secureZero(valScratch, x1e_nvram::kMaxHydrateValueBytes);
-                IOFreeData(valScratch, x1e_nvram::kMaxHydrateValueBytes);
-            }
-        }
-
         if (loadedBank) {
             x1e_ean::secureZero(loadedBank, x1e_nvram::kMaxBankBytes);
             IOFreeData(loadedBank, x1e_nvram::kMaxBankBytes);
         }
+    }
 
-        IOLockLock(gPersistLock);
-        if (validChrp) {
-            gPersist.noteHydrateCounts(hydSummary.hydratedCount, hydSummary.skippedCount);
+    // Release gPersistLock BEFORE calling IONVRAMController::registerService() so lock order
+    // remains strictly one-way: IODTNVRAM::_controllerLock -> gStateLock (RAM-only read()) /
+    // _variableLock. Synchronously inside registerService(), 0054's IONVRAMCHRPHandler::setController()
+    // reads the staged CHRP bank from gBankBuf via read() and natively merges missing variables
+    // via XNU convertPropToObject() + setVariableInternal() under _variableLock.
+    __atomic_store_n(&gHydrating, 1u, __ATOMIC_RELEASE);
+    IONVRAMController::registerService();
+    __atomic_store_n(&gHydrating, 0u, __ATOMIC_RELEASE);
+
+    const uint32_t hydrateReloaded = readU32Prop(this, "X1ENvramReloaded");
+    const uint32_t actualHydrated = readU32Prop(this, "X1ENvramHydrated");
+    const uint32_t totalSkipped = readU32Prop(this, "X1ENvramHydrateSkipped");
+    const uint32_t hydrateExistSkipped = readU32Prop(this, "X1ENvramHydrateExist");
+    const uint32_t hydrateFailed = readU32Prop(this, "X1ENvramHydrateFailed");
+
+    x1e_nvram::RejectedKeyLog *rejLog = static_cast<x1e_nvram::RejectedKeyLog *>(
+        IOMallocData(sizeof(x1e_nvram::RejectedKeyLog)));
+    if (rejLog) {
+        readRejKeysProp(this, "X1ENvramHydrateRejKeys", *rejLog);
+    }
+
+    IOLockLock(gPersistLock);
+    gPersist.noteHydrateCounts(
+        actualHydrated,
+        totalSkipped,
+        hydrateFailed,
+        hydrateReloaded,
+        hydrateExistSkipped);
+    IOLockLock(gStateLock);
+    if (rejLog) {
+        rejLog->formatCsv(gStatRejKeysCsv, sizeof(gStatRejKeysCsv));
+    } else {
+        memcpy(gStatRejKeysCsv, "none", 5u);
+    }
+    const uint64_t curSeq = gDirtySeq;
+    const uint32_t curBytes = gBankLen;
+    IOLockUnlock(gStateLock);
+    publishAtomicStatsLocked(curSeq, curBytes);
+
+    const int32_t activeSlot = gPersist.activeSlot();
+    const uint64_t gen = gPersist.generation();
+    IOLockUnlock(gPersistLock);
+
+    if (rejLog) {
+        x1e_ean::secureZero(rejLog, sizeof(x1e_nvram::RejectedKeyLog));
+        IOFreeData(rejLog, sizeof(x1e_nvram::RejectedKeyLog));
+    }
+
+    if (persistActive) {
+        if (X1EPlatformShared *shared = x1ePlatformShared()) {
+            __atomic_store_n(&shared->nvramPreSleepSyncFn, &nvramPreSleepSyncBridge, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->nvramPostWakeSyncFn, &nvramPostWakeSyncBridge, __ATOMIC_RELEASE);
         }
-        IOLockLock(gStateLock);
-        const uint64_t curSeq = gDirtySeq;
-        const uint32_t curBytes = gBankLen;
-        IOLockUnlock(gStateLock);
-        publishAtomicStatsLocked(curSeq, curBytes);
-
-        const int32_t activeSlot = gPersist.activeSlot();
-        const uint64_t gen = gPersist.generation();
-        IOLockUnlock(gPersistLock);
-
-        if (persistActive) {
-            if (X1EPlatformShared *shared = x1ePlatformShared()) {
-                __atomic_store_n(&shared->nvramPreSleepSyncFn, &nvramPreSleepSyncBridge, __ATOMIC_RELEASE);
-                __atomic_store_n(&shared->nvramPostWakeSyncFn, &nvramPostWakeSyncBridge, __ATOMIC_RELEASE);
-            }
+        if (!fPowerNotifier) {
+            fPowerNotifier = registerPrioritySleepWakeInterest(nvramPriorityPowerInterest, this, nullptr);
         }
+    }
 
-        IOLog("[x1e-nvram] persistent load done: restored=%u valid_chrp=%u nvme_ready=%u active_slot=%d gen=%llu bytes=%u hydrated=%u skipped=%u slot_st=(%d,%d)\n",
+    if (backendReady) {
+        IOLog("[x1e-nvram] persistent load done: restored=%u valid_chrp=%u nvme_ready=%u active_slot=%d gen=%llu bytes=%u reload=%u hydrated=%u skipped=%u hydrate_exist=%u hydrate_fail=%u slot_st=(%d,%d)\n",
               restored ? 1u : 0u,
               validChrp ? 1u : 0u,
               persistActive ? 1u : 0u,
               activeSlot,
               static_cast<unsigned long long>(gen),
               curBytes,
-              hydSummary.hydratedCount,
-              hydSummary.skippedCount,
+              hydrateReloaded,
+              actualHydrated,
+              totalSkipped,
+              hydrateExistSkipped,
+              hydrateFailed,
               static_cast<int>(st[0]),
               static_cast<int>(st[1]));
-    } else {
-        IOLockLock(gPersistLock);
-        IOLockLock(gStateLock);
-        const uint64_t curSeq = gDirtySeq;
-        const uint32_t curBytes = gBankLen;
-        IOLockUnlock(gStateLock);
-        publishAtomicStatsLocked(curSeq, curBytes);
-        IOLockUnlock(gPersistLock);
     }
-
-    IONVRAMController::registerService();
-    IOLog("[x1e-nvram] IONVRAMController registered (%s)\n",
-          persistActive ? "iSC A/B persistent NVRAM" : "in-memory fallback NVRAM");
+    IOLog("[x1e-nvram] IONVRAMController registered (%s, shutdown_hook=%u)\n",
+          persistActive ? "iSC A/B persistent NVRAM" : "in-memory fallback NVRAM",
+          fPowerNotifier ? 1u : 0u);
 }
 
 void X1ENVRAM::waitAndPublishNvram(void *arg, wait_result_t)
@@ -784,6 +887,10 @@ bool X1ENVRAM::start(IOService *provider)
 
 void X1ENVRAM::free()
 {
+    if (fPowerNotifier) {
+        fPowerNotifier->remove();
+        fPowerNotifier = nullptr;
+    }
     if (X1EPlatformShared *shared = x1ePlatformShared()) {
         __atomic_store_n(&shared->nvramPreSleepSyncFn, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&shared->nvramPostWakeSyncFn, nullptr, __ATOMIC_RELEASE);
@@ -792,6 +899,7 @@ void X1ENVRAM::free()
         sysctl_unregister_oid(&sysctl__debug_x1e_nvram_stats);
         gSysctlRegistered = false;
     }
+    x1e_ean::secureZero(gStatRejKeysCsv, sizeof(gStatRejKeysCsv));
     gPersist.scrubKeys();
     if (gBankBuf) {
         x1e_ean::secureZero(gBankBuf, x1e_nvram::kMaxBankBytes);
