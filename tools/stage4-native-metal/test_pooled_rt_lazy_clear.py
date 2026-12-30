@@ -52,6 +52,11 @@ def check_prepared_sources(frontend_mm: Path) -> None:
     assert "kNMV2LazyZeroClean = 0u;" in fe
     assert "kNMV2LazyZeroPending = 1u;" in fe
     assert "kNMV2LazyZeroInProgress = 2u;" in fe
+    assert "static inline BOOL nm_v2_cpu_zero_texture_holding_in_progress(" in fe
+    assert "if (zrc != NM_V2_OK || zFaulted)" in fe
+    assert "lazy-zero prefix GPU clear wait failed" in fe
+    assert "lazy-zero fallback clear failed" in fe
+    assert "lazy-zero CPU fallback clear failed" in fe
     assert "nm_v2_cb_prepare_lazy_zero_before_submit(" in fe
     assert "std::sort(sortedPrefix.begin(), sortedPrefix.end()," in fe
     assert "sortedPrefix.erase(std::unique(sortedPrefix.begin(), sortedPrefix.end()), sortedPrefix.end());" in fe
@@ -81,12 +86,26 @@ def check_prepared_sources(frontend_mm: Path) -> None:
     print("  [PASS] 01_prepared_sources_and_depth_plus_photos_frontend_patches_0_fuzz")
 
 
-def run_objc_e2e_asan_test(tmp: Path, src: Path, frontend_mm: Path, pm4_dir: Path, sdk: str) -> None:
+def run_objc_e2e_test(
+    tmp: Path, src: Path, frontend_mm: Path, pm4_dir: Path, sdk: str, sanitizer: str = "asan_ubsan"
+) -> None:
     schema_inc = src / "schema/include"
     pm4_inc = src / "cpp/pm4-a740/include"
     pm4_base = src / "cpp/pm4-a740/src"
     mesa_inc = src / "cpp/pm4-a740/third_party/mesa-registers"
     mesa_gen = mesa_inc / "generated"
+
+    if sanitizer == "asan_ubsan":
+        san_flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        tag = "02_pooled_rt_lazy_clear_objc_e2e_asan_ubsan"
+    elif sanitizer == "tsan":
+        san_flags = ["-fsanitize=thread"]
+        tag = "03_pooled_rt_lazy_clear_objc_e2e_tsan"
+    else:
+        raise ValueError(f"unsupported sanitizer: {sanitizer}")
+
+    san_tmp = tmp / sanitizer
+    san_tmp.mkdir(parents=True, exist_ok=True)
 
     pm4_objs: list[str] = []
     for fname in (
@@ -98,7 +117,7 @@ def run_objc_e2e_asan_test(tmp: Path, src: Path, frontend_mm: Path, pm4_dir: Pat
         "ubwc_a740.cpp",
     ):
         unit = pm4_dir / fname if (pm4_dir / fname).is_file() else pm4_base / fname
-        obj = tmp / f"pm4_{fname[:-4]}.o"
+        obj = san_tmp / f"pm4_{fname[:-4]}.o"
         subprocess.run(
             [
                 "xcrun",
@@ -107,8 +126,7 @@ def run_objc_e2e_asan_test(tmp: Path, src: Path, frontend_mm: Path, pm4_dir: Pat
                 "-O1",
                 "-g",
                 "-Wno-unused-variable",
-                "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all",
+                *san_flags,
                 "-fno-omit-frame-pointer",
                 "-isysroot",
                 sdk,
@@ -151,7 +169,7 @@ def run_objc_e2e_asan_test(tmp: Path, src: Path, frontend_mm: Path, pm4_dir: Pat
     ffi_a = target_dir / "debug/libnative_metal_v2_ffi.a"
     assert ffi_a.is_file(), f"missing {ffi_a}"
 
-    harness_mm = tmp / "test_lazy_clear_e2e.mm"
+    harness_mm = san_tmp / "test_lazy_clear_e2e.mm"
     harness_mm.write_text(
         r"""// SPDX-License-Identifier: MIT
 #import <Foundation/Foundation.h>
@@ -189,6 +207,7 @@ extern "C" void nm_v2_host_test_lazy_zero_stats(uint64_t *outPoolSkips,
                                                 uint64_t *outCpuMaterializes);
 extern "C" void *nm_v2_host_test_texture_cpu_ptr(id<MTLTexture> tex, uint64_t *outBytes);
 extern "C" void nm_v2_host_test_set_texture_lazy_zero_state(id<MTLTexture> tex, uint8_t state);
+extern "C" BOOL nm_v2_host_test_verify_lazy_zero_failure_restores_pending(id<MTLDevice> device);
 
 int main() {
     @autoreleasepool {
@@ -779,9 +798,16 @@ int main() {
                 }
             }
         }
+
+        // 10. Failure rollback hardening: ensure unmappable CPU fallback, mixed-batch fallback,
+        //     st==nil fallback, zFaulted GPU commit, wait_fence failure, and compressed-format
+        //     guard all roll back claimed roots to Pending rather than falsely marking Clean.
+        assert(nm_v2_host_test_verify_lazy_zero_failure_restores_pending(dev) == YES);
     }
     const char *ss = std::getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    std::printf("  [PASS] 02_pooled_rt_lazy_clear_objc_e2e_asan_ubsan (NATIVE_METAL_SINGLE_SAMPLE=%s)\n",
+    const char *tag = std::getenv("X1E_LAZY_CLEAR_TEST_TAG");
+    std::printf("  [PASS] %s (NATIVE_METAL_SINGLE_SAMPLE=%s)\n",
+                tag ? tag : "02_pooled_rt_lazy_clear_objc_e2e_asan_ubsan",
                 ss ? ss : "default");
     return 0;
 }
@@ -789,7 +815,7 @@ int main() {
         encoding="utf-8",
     )
 
-    e2e_exe = tmp / "test_lazy_clear_e2e"
+    e2e_exe = san_tmp / "test_lazy_clear_e2e"
     subprocess.run(
         [
             "xcrun",
@@ -801,8 +827,7 @@ int main() {
             "-Wno-deprecated-declarations",
             "-DNM_V2_HOST_TEST=1",
             "-DNM_V2_NO_AIR_COMPILER=1",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
+            *san_flags,
             "-fno-omit-frame-pointer",
             "-isysroot",
             sdk,
@@ -838,9 +863,11 @@ int main() {
         ],
         check=True,
     )
-    subprocess.run([str(e2e_exe)], check=True)
-    hw_msaa_env = os.environ.copy()
-    hw_msaa_env["NATIVE_METAL_SINGLE_SAMPLE"] = "0"
+    run_env = os.environ.copy()
+    run_env["X1E_LAZY_CLEAR_TEST_TAG"] = tag
+    run_env.pop("NATIVE_METAL_SINGLE_SAMPLE", None)
+    subprocess.run([str(e2e_exe)], check=True, env=run_env)
+    hw_msaa_env = dict(run_env, NATIVE_METAL_SINGLE_SAMPLE="0")
     subprocess.run([str(e2e_exe)], check=True, env=hw_msaa_env)
 
 
@@ -873,7 +900,9 @@ def main() -> None:
             check=True,
         )
         check_prepared_sources(frontend_mm)
-        run_objc_e2e_asan_test(tmp, src, frontend_mm, out_pm4, sdk)
+        run_objc_e2e_test(tmp, src, frontend_mm, out_pm4, sdk, sanitizer="asan_ubsan")
+        if os.environ.get("X1E_SKIP_TSAN", "0") != "1":
+            run_objc_e2e_test(tmp, src, frontend_mm, out_pm4, sdk, sanitizer="tsan")
     print("ALL_POOLED_RT_LAZY_CLEAR_TESTS_PASSED")
 
 
