@@ -1354,11 +1354,10 @@
      const uint64_t rawPlaneBytes = (uint64_t)bpr * (uint64_t)planeHeight;
      const uint64_t planeBytes = (rawPlaneBytes <= planeRegionLimit) ? rawPlaneBytes : planeRegionLimit;
      if (planeBytes == 0) {
-@@ -33122,7 +33810,36 @@
+@@ -33122,17 +33810,46 @@
          return nil;
      }
  
--    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
 +    // Limited to full 2D views, exactly matching XR storage. No global feature claim.
 +    const bool xrRead = xrReceiptRead ||
 +        (rawMtlFmt>=552 && rawMtlFmt<=555 && desc.usage==MTLTextureUsageShaderRead &&
@@ -1387,12 +1386,23 @@
 +                  (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModeManaged) ||
 +                  desc.arrayLength!=1 || desc.mipmapLevelCount!=1 ||
 +                  desc.depth!=1 || desc.sampleCount!=1)) return nil;
-+    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(
-+        xrFmt ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
+     // On macOS 27, the RGB plane of a b3a8 swapchain is requested as
+     // RGB10A8_2P_XR10 (550). Do not alias the A8 plane or unrelated surfaces.
+     // &b38 is accepted only with a linear stride, after any tile-row fixup.
+     const bool x1eRgbPlane = rawMtlFmt == 550u && plane == 0 && planeCount <= 2 &&
+         (surfFourCC == 0x62336138u || surfFourCC == 0x26623338u) &&
+         desc.width > 0 && desc.width <= UINT32_MAX && desc.height > 0 &&
+         desc.width <= IOSurfaceGetWidth(iosurface) && desc.height <= planeHeight &&
+         bpr >= desc.width * 4u && desc.height <= planeRegionLimit / bpr &&
+         (surfFourCC != 0x26623338u || bpr <= ((IOSurfaceGetWidth(iosurface) * 4u + 63u) & ~(size_t)63u));
+     const uint16_t fmt = x1eRgbPlane ? (uint16_t)NM_FMT_BGR10A2_UNORM :
+-        (bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt));
++        (bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(
++            xrFmt ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt));
      const uint32_t surfId = IOSurfaceGetID(iosurface);
      const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
      const NMV2PhysRange p0PhysRange =
-@@ -33162,7 +33879,7 @@
+@@ -33172,7 +33889,7 @@
          p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
      }
  
@@ -1401,7 +1411,7 @@
      const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
-@@ -33185,7 +33902,7 @@
+@@ -33195,7 +33912,7 @@
      {
          const uint32_t p0Bpp = bindBiPlanarYCbCr
              ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
@@ -1410,7 +1420,7 @@
          if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
                                                   p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
              if (p0NeedsShadow || p1NeedsShadow) {
-@@ -33371,7 +34088,7 @@
+@@ -33381,7 +34098,7 @@
                          tex->_hwSampleCount = 1u;
                          tex->_gpuReadOnly = NO;
                          nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
@@ -1419,7 +1429,7 @@
                      }
                      nm_v2_oslog_err("G4e scanout UBWC view failed: sid=%u fmt=%u vrc=%d", surfId, (unsigned)fmt, vrc);
                      sidecarRoot->_refCount.fetch_sub(1u, std::memory_order_acq_rel);
-@@ -33465,7 +34182,7 @@
+@@ -33475,7 +34192,7 @@
          tex->_nmPixelFormat = fmt;
          tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
          nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
@@ -1428,7 +1438,7 @@
      }
  
      // ========================================================================
-@@ -33532,7 +34249,7 @@
+@@ -33542,7 +34259,7 @@
                                               physRange:p0PhysRange
                                                   plane:plane
                                                   slice:0
@@ -1437,7 +1447,7 @@
                                             planeHeight:planeHeight
                                        lastRowCopyBytes:p0LastRowBytes
                                                   outRc:&srRc];
-@@ -33584,7 +34301,7 @@
+@@ -33594,7 +34311,7 @@
                                                   physRange:p1PhysRange
                                                       plane:1
                                                       slice:0
@@ -1446,7 +1456,7 @@
                                                 planeHeight:plane1Height
                                            lastRowCopyBytes:p1LastRowBytes
                                                       outRc:&sr1Rc];
-@@ -33623,8 +34340,24 @@
+@@ -33633,8 +34350,24 @@
      NMV2Texture *tex = [[NMV2Texture alloc] init];
      tex->_device = (id<MTLDevice>)self;
      tex->_backendBox = st->_backendBox;
@@ -1471,7 +1481,7 @@
      tex->_iosurfaceShadowRoot = p0ShadowRoot;
      tex->_plane1ShadowRoot = p1ShadowRoot;
      tex->_ownsShadowRootRef = (p0ShadowRoot != nil || p1ShadowRoot != nil);
-@@ -33640,9 +34373,9 @@
+@@ -33650,9 +34383,9 @@
      tex->_bytesPerImage = activeViewBytes;
      tex->_bufferOffset = activeBufOffset;
      tex->_nmPixelFormat = fmt;
@@ -1483,7 +1493,7 @@
  }
  
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
-@@ -33650,7 +34383,7 @@
+@@ -33660,7 +34393,7 @@
                                       plane:(NSUInteger)plane
                                       slice:(NSUInteger)slice {
      if (slice == 0) {
@@ -1492,7 +1502,7 @@
      }
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
-@@ -33781,7 +34514,7 @@
+@@ -33791,7 +34524,7 @@
                                                          physRange:slicePhysRange
                                                              plane:plane
                                                              slice:slice
@@ -1501,11 +1511,10 @@
                                                        planeHeight:planeHeight
                                                   lastRowCopyBytes:sliceLastRowBytes
                                                              outRc:&srRc];
-@@ -36769,7 +37502,22 @@
+@@ -36779,10 +37512,25 @@
      for (NSUInteger i = 0; i < 8; ++i) {
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
          if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
--        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
 +        const uint64_t targetFormat = (uint64_t)ca.pixelFormat;
 +        const bool xrTarget = photos_receipt::known(targetFormat) &&
 +                              st->_devInfo.chip_id==photos_policy::adrenoX185 && photos_policy::localXR();
@@ -1520,12 +1529,16 @@
 +                @"XR requires single-sample, single-source rendering without alpha coverage");
 +            return nil;
 +        }
-+        const uint16_t mapped = nm_v2_map_mtl_pixel_format(
-+            (xrTarget) ? (uint64_t)MTLPixelFormatRGBA16Float : targetFormat);
+         // Match the physical format used by the b3a8 RGB target. Leave
+         // allocations, views, sampling formats and depth/stencil mapping alone.
+         const uint16_t mapped = (uint64_t)ca.pixelFormat == 550u
+-            ? (uint16_t)NM_FMT_BGR10A2_UNORM : nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++            ? (uint16_t)NM_FMT_BGR10A2_UNORM : nm_v2_map_mtl_pixel_format(
++                xrTarget ? (uint64_t)MTLPixelFormatRGBA16Float : targetFormat);
          if (mapped == NM_FMT_NONE) {
              nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
                              (unsigned long)i, (unsigned long)ca.pixelFormat,
-@@ -36794,6 +37542,22 @@
+@@ -36807,6 +37555,22 @@
          ms.src_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceAlphaBlendFactor);
          ms.dst_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationAlphaBlendFactor);
          ms.alpha_blend_op = (uint8_t)nm_v2_map_blend_op(ca.alphaBlendOperation);
@@ -1548,7 +1561,7 @@
          uint32_t regid = fsFn->_fsMrtRegid[i];
          if (i == 0 && regid == 0xFCu && fsFn->_psOutputRegid != 0xFCu) {
              regid = fsFn->_psOutputRegid;
-@@ -37893,6 +38657,8 @@
+@@ -37906,6 +38670,8 @@
          unsigned count = 0;
          Method *methods = class_copyMethodList([NMV2DeviceMethods class], &count);
          for (unsigned i = 0; i < count; ++i) {

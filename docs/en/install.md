@@ -243,6 +243,15 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 If WindowServer aborts in a loop of about 5 seconds and its crash report names a `b3a8` framebuffer (menu bar blank, no desktop), rebuild with `X1E_ADT_GAMUT=sRGB`. Leave it unset otherwise: the default gamut is Rec2020 on 27.3. The workaround comes from the community (#63) and was not needed on our 83ED.
 
+**Diagnose 10-bit output.** If texture or render pipeline creation fails for format `550`, run the following probe on a test Mac that can reach the desktop. It writes a gradient to the RGB plane of temporary `b3a8` surfaces and checks the 10-bit codes and the untouched A8 plane. A pass covers the linear surface and pipeline only. WindowServer, extended-range color and alpha compositing need separate validation.
+
+```bash
+probe_dir="$(mktemp -d)" &&
+  xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework Metal \
+    tools/stage4-native-metal/probes/test_b3a8.m -o "$probe_dir/test_b3a8" &&
+  "$probe_dir/test_b3a8"
+```
+
 For the control, set `profile` to `26C60-control` and repeat both commands with the input from step 4.1. Each profile writes to `build/xnu-x1e/<profile>/efi/`. Back up as in step 2 and use `sudo tools/deploy-esp.sh --kc-profile 26C60` in step 7 to select the experimental build. To roll back, boot Linux and use the default command with a prepared `legacy` build. The first hardware boot had an unexpected reset. See [measurements](benchmarks.md).
 
 - **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. To query or adjust charge thresholds from the CLI, compile and ad-hoc sign `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` on the Yoga. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.

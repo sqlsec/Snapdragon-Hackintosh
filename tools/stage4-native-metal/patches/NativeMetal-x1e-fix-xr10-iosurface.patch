@@ -1,0 +1,42 @@
+Import the RGB plane of macOS 27 b3a8 swapchains and allow matching PSOs.
+
+An exact MTLPixelFormat mapping is unavailable for the two-plane format.
+Use the packed BGR10A2 physical layout for a bounded RGB attachment only.
+This does not implement A8 synthesis, extended-range conversion or lossless
+compression. The separate alpha plane must remain untouched.
+Regression test: probes/test_b3a8.m
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -32597,7 +32597,17 @@
+         return nil;
+     }
+ 
+-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
++    // On macOS 27, the RGB plane of a b3a8 swapchain is requested as
++    // RGB10A8_2P_XR10 (550). Do not alias the A8 plane or unrelated surfaces.
++    // &b38 is accepted only with a linear stride, after any tile-row fixup.
++    const bool x1eRgbPlane = rawMtlFmt == 550u && plane == 0 && planeCount <= 2 &&
++        (surfFourCC == 0x62336138u || surfFourCC == 0x26623338u) &&
++        desc.width > 0 && desc.width <= UINT32_MAX && desc.height > 0 &&
++        desc.width <= IOSurfaceGetWidth(iosurface) && desc.height <= planeHeight &&
++        bpr >= desc.width * 4u && desc.height <= planeRegionLimit / bpr &&
++        (surfFourCC != 0x26623338u || bpr <= ((IOSurfaceGetWidth(iosurface) * 4u + 63u) & ~(size_t)63u));
++    const uint16_t fmt = x1eRgbPlane ? (uint16_t)NM_FMT_BGR10A2_UNORM :
++        (bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt));
+     const uint32_t surfId = IOSurfaceGetID(iosurface);
+     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
+     const NMV2PhysRange p0PhysRange =
+@@ -36048,7 +36058,10 @@
+     for (NSUInteger i = 0; i < 8; ++i) {
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        // Match the physical format used by the b3a8 RGB target. Leave
++        // allocations, views, sampling formats and depth/stencil mapping alone.
++        const uint16_t mapped = (uint64_t)ca.pixelFormat == 550u
++            ? (uint16_t)NM_FMT_BGR10A2_UNORM : nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,
