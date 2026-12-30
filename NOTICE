@@ -10,6 +10,8 @@ file's header or in the upstream project, for example:
 - tools/stage4-native-metal/: patches to UniXNU NativeMetal (MIT, NativeMetal-x1e-v59.patch,
   NativeMetal-x1e-compat.patch and NativeMetal-x1e-fix-*.patch against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch;
   mesa-85fda3b-loop-fmad.patch by GuangYiDing, from UniXNU cd5d1f5d)
+- tools/stage1-kc/native-gpu/turnip-kernel/: TurnipMetal kernel scheduling core and ArmSmmu4K
+  (MIT, from https://github.com/yzddmr6/TurnipMetal)
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream

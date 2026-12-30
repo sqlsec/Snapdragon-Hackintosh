@@ -87,7 +87,10 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	setProperty("device_type", kDeviceTypeSgx, sizeof(kDeviceTypeSgx));
 	uint32_t useNativeMetal = 0;
 	PE_parse_boot_argn("x1e-native-metal", &useNativeMetal, sizeof(useNativeMetal));
-	if (useNativeMetal) {
+	if (useNativeMetal == 2u) {
+		setProperty("MetalPluginName", "TurnipMetal");
+		setProperty("MetalPluginClassName", "TurnipMetalDevice");
+	} else if (useNativeMetal) {
 		setProperty("MetalPluginName", "NativeAdrenoMetalV2");
 		setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	} else {
@@ -159,6 +162,18 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 			fPerfTimer->setTimeoutMS(500);
 		}
 	}
+	if (useNativeMetal == 2u) {
+		if (!fAdrenoSvc) {
+			if (OSDictionary *match = IOService::serviceMatching("NativeAdrenoGpuPublished")) {
+				fAdrenoSvc = IOService::copyMatchingService(match);
+				match->release();
+			}
+		}
+		if (fAdrenoSvc) {
+			(void)fAdrenoSvc->callPlatformFunction("X1EGpuBindAccelerator", false,
+			                                       this, nullptr, nullptr, nullptr);
+		}
+	}
 	return true;
 }
 
@@ -177,6 +192,37 @@ void XnuCpuMetalAccelerator::stop(IOService *provider)
 IOReturn XnuCpuMetalAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
                                                OSDictionary *properties, IOUserClient **handler)
 {
+	// Phase 2 (x1e-native-metal=2): Forward TurnipMetal gpu_abi.h v2 (0x41330002) and OpenGL
+	// window client (0x20) opens directly to NativeAdrenoGpuPublished -> GpuNewUserClient.
+	if (type == 0x41330002u || type == 0x20u) {
+		if (!fAdrenoSvc) {
+			if (OSDictionary *match = IOService::serviceMatching("NativeAdrenoGpuPublished")) {
+				fAdrenoSvc = IOService::copyMatchingService(match);
+				match->release();
+			}
+		}
+		if (!fAdrenoSvc) return kIOReturnNotReady;
+		struct TurnipNewUcArgs {
+			uint32_t       magic;
+			uint32_t       type;
+			IOService     *provider;
+			task_t         task;
+			void          *securityID;
+			OSDictionary  *properties;
+			IOUserClient **handler;
+		};
+		TurnipNewUcArgs req{
+			0x544D5543u, /* 'TMUC' */
+			static_cast<uint32_t>(type),
+			this,
+			owningTask,
+			securityID,
+			properties,
+			handler,
+		};
+		return fAdrenoSvc->callPlatformFunction("X1EGpuNewTurnipUserClient", false,
+		                                        &req, nullptr, nullptr, nullptr);
+	}
 	// Forward UniXNU NativeMetal 0x4147 ('AG') tunnel opens directly to NativeAdrenoGpuPublished.
 	if (type == 0x4147u) {
 		if (!fAdrenoSvc) {

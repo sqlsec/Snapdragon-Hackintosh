@@ -180,4 +180,18 @@ bool     x1eGpuWakeFromSlumber();
 void     x1eGpuPrepareForSystemSleep();
 void     x1eGpuResumeFromSystemSleep();
 
+// Phase 2 (x1e-native-metal=2): TurnipMetal kernel core hardware primitives
+bool     x1eGpuIsTurnipMode();
+uint64_t x1eGpuReadAlwaysOnRaw();
+IOReturn x1eGpuTurnipTlbFlush(uint64_t iova, uint64_t bytes);
+bool     x1eGpuTurnipTlbStill();
+IOReturn x1eGpuTurnipTlbSettle();
+void     x1eGpuTurnipSmmuFaultDisable();
+IOReturn x1eGpuTurnipSetPrr(uint64_t phys);
+IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTicks, uint64_t *outCpuAbs);
+void     x1eGpuTurnipPowerRelease();
+bool     x1eGpuTurnipPowerAwake();
+bool     x1eGpuTurnipIrqEnabled();
+bool     x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *outCpuAbs, uint32_t *outRing0Wptr);
+
 #endif // X1E_ADRENO_CP_H

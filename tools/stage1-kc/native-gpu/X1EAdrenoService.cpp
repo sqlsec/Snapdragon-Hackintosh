@@ -8,6 +8,7 @@
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
+#include "X1ETurnipHw.h"
 #include "NativeAdrenoABI.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
@@ -523,13 +524,15 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
     if (functionName) {
         if (functionName->isEqualTo("X1EGpuLastFence")) {
             if (!param1) return kIOReturnBadArgument;
-            *static_cast<uint64_t *>(param1) = x1eGpuLastSubmittedFence();
+            *static_cast<uint64_t *>(param1) = x1eGpuIsTurnipMode() ? 0ULL : x1eGpuLastSubmittedFence();
             return kIOReturnSuccess;
         }
         if (functionName->isEqualTo("X1EGpuWaitFence")) {
             uint64_t fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1));
             uint64_t timeoutNs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
             x1eGmuNotifySwap();
+            if (x1eGpuIsTurnipMode())
+                return kIOReturnSuccess;
             return x1eGpuWaitFence(fence, timeoutNs);
         }
         if (functionName->isEqualTo("X1EGpuScanMark")) {   // F0-1: param1 = first physical page, param2 = 1 flip / 2 latched
@@ -540,6 +543,10 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
         if (functionName->isEqualTo("X1EGpuSurfaceFence")) {   // 4.51: param1 = firstPa, param2 = X1ESurfaceFenceReply*
             if (!param2) return kIOReturnBadArgument;
             auto *reply = static_cast<x1e_gpu::X1ESurfaceFenceReply *>(param2);
+            if (x1eGpuIsTurnipMode()) {
+                memset(reply, 0, sizeof(*reply));
+                return kIOReturnSuccess;
+            }
             if (gScanLock) {
                 IOSimpleLockLock(gScanLock);
                 X1EGpuRecoveryStats rec{};
@@ -561,8 +568,25 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
         if (functionName->isEqualTo("X1EGpuReadPerfStats")) {
             if (!param1 || !param2 || !param3) return kIOReturnBadArgument;
             *static_cast<bool *>(param3) = x1eGmuReadBusyNs(static_cast<uint64_t *>(param1));
-            *static_cast<uint64_t *>(param2) = __atomic_load_n(&gLiveAllocBytes, __ATOMIC_RELAXED);
+            *static_cast<uint64_t *>(param2) = x1eGpuIsTurnipMode()
+                ? x1eTurnipLiveAllocBytes()
+                : __atomic_load_n(&gLiveAllocBytes, __ATOMIC_RELAXED);
             return kIOReturnSuccess;
+        }
+        if (functionName->isEqualTo("X1EGpuBindAccelerator")) {
+            auto *accel = static_cast<IOService *>(param1);
+            if (!accel) return kIOReturnBadArgument;
+            if (!x1eGpuIsTurnipMode()) return kIOReturnSuccess;
+            return x1eTurnipBindAccelerator(accel);
+        }
+        if (functionName->isEqualTo("X1EGpuNewTurnipUserClient")) {
+            auto *req = static_cast<X1ETurnipNewUcArgs *>(param1);
+            if (!req || req->magic != kX1ETurnipNewUcMagic || !req->provider || !req->handler)
+                return kIOReturnBadArgument;
+            if (!x1eGpuIsTurnipMode())
+                return kIOReturnUnsupported;
+            return x1eTurnipNewUserClient(req->provider, req->task, req->securityID,
+                                          req->type, req->properties, req->handler);
         }
         if (functionName->isEqualTo("X1EGpuNewUserClient")) {
             auto owningTask = reinterpret_cast<task_t>(param1);
@@ -2207,8 +2231,17 @@ void x1eAdrenoServicePublish()
         gGpuSysctlsRegistered = true;
     }
     x1eAdrenoServiceRefreshTelemetry();
-    IOLog("[x1e-gpu] *** NativeAdrenoGpuPublished registered on IOResources (ABI v%u, chip 0x43050c01) ***\n",
-          NativeAdrenoAbiVersion);
+    if (x1eGpuIsTurnipMode()) {
+        if (OSDictionary *match = IOService::nameMatching("sgx")) {
+            if (IOService *accel = IOService::copyMatchingService(match)) {
+                (void)x1eTurnipBindAccelerator(accel);
+                accel->release();
+            }
+            match->release();
+        }
+    }
+    IOLog("[x1e-gpu] *** NativeAdrenoGpuPublished registered on IOResources (ABI v%u, turnip=%d, chip 0x43050c01) ***\n",
+          NativeAdrenoAbiVersion, x1eGpuIsTurnipMode() ? 1 : 0);
 }
 
 void x1eAdrenoServiceRefreshTelemetry()
