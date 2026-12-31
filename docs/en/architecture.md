@@ -38,7 +38,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | Directory | Driver | Covers |
 | --- | --- | --- |
 | `native-nvme/` | X1ENVMeBlock | NVMe block device, GPT write whitelist, kernel log ring, online APFS grow |
-| `native-display/` | X1EGopDisplay | DPU scanout, 90 Hz, HiDPI, PCC color, 10-bit, backlight, ambient light, battery, CPU and memory DVFS, Type-C DP |
+| `native-display/` | X1EGopDisplay | DPU scanout, 90 Hz, HiDPI, PCC color, 10-bit, backlight, ambient light, battery, CPU and memory DVFS, Type-C DP, [USB 3 lanes of the USB-C ports](usb3-orientation.md) |
 | `native-gpu/` | X1EAdreno* | Adreno X1-85: GMU, CP ring, page tables, preemption, DCVS, slumber, UBWC scanout |
 | `native-input/` | X1EI2CHID | GENI I²C + HID: keyboard, precision trackpad, Goodix touchscreen (based on Snapintosh SnapI2CHID, MIT) |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
@@ -55,13 +55,14 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 
 ### USB4, ThunderboltIP and DisplayPort on the same port
 
-**Driver design.** The USB4 driver is optional (`X1E_USB4=0` by default). The Type-C controller reports the negotiated mode for each port. `X1EUsb4` claims only the ports carrying USB4, saving the PHY and sideband pin settings. When the cable changes to DP Alt Mode, the driver stops USB4, restores the saved settings and releases that port. It holds the MISC resets before powering down the PHY so that the controller can start again.
+**Driver design.** The USB4 driver is optional (`X1E_USB4=0` by default). The Type-C controller reports the negotiated mode for each port. `X1EUsb4` claims only the ports carrying USB4, saving the PHY and sideband pin settings. When the port is then used for DP Alt Mode or USB3, or stays empty for 3 s, the driver stops USB4, restores the saved settings and releases that port. It holds the MISC resets before powering down the PHY so that the controller can start again.
 
 - **External display.** `X1ETypecDp.h` reads the monitor’s EDID, selects a timing within the link bandwidth and trains each segment of the DisplayPort link. On Port 1, if the first USB4 Gen3 attempt after display use stalls in `CLd`, the driver checks that the port is idle and the cable and clocks are valid before resetting the PS8830 retimer once. Ports 0 and 2 use normal negotiation.
 - **Storage.** For the tested ASM246x enclosure, `X1EUsb4UsbHold` temporarily reserves the USB storage interface while Type-C negotiates. The USB4 driver discovers the downstream router, establishes a PCIe tunnel and publishes the SSD through `X1EUsb4NvmeBlock`. The separate Wi-Fi component protects DMA allocation metadata and defers AWDL operations during firmware recovery after a disconnect.
+- **Thunderbolt 3.** PHY and retimer need different values than for USB4, so a port in standby restarts when the other kind is plugged in. A Thunderbolt 3 router has no USB4 registers and does not know its upstream port, which the driver takes from the reply instead. If the device does not answer at 20 Gb/s per lane, the driver stays at 10 Gb/s until the cable is unplugged.
 - **Networking.** XDomain discovers the peer and its network service. ThunderboltIP negotiates end-to-end flow control and uses a default transmit payload of 2032 bytes per fragment.
 
-**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
+**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. A Thunderbolt 3 NVMe enclosure (JHL7440) was tested on the right port. USB4 display tunnels, USB3 tunnels, the display outputs of docks (USB3 with two-lane DP), and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
 ### Speakers
 

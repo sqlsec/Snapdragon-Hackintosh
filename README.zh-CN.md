@@ -58,7 +58,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island)（可选），[压低菜单栏、保留灵动岛](docs/zh-CN/install.md#compact-menubar)（可选） |
 | NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
 | 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
-| USB（xHCI） | ✅ | USB 2/3 外设 |
+| USB（xHCI） | ✅ | USB 2/3 外设。三个 USB-C 口正反面插扩展坞，实测均为 5 Gb/s。[说明](docs/zh-CN/usb3-orientation.md) |
 | Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，菜单栏选网，开机自动连接 |
 | 蓝牙 | ✅ | 耳机、鼠标等外设 |
 | 隔空投送 | ✅ | 与 Mac 双向高速传输 |
@@ -69,7 +69,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
 | 外接显示器（USB-C DP） | ✅ | 三个口均实测 3840×2400 60 Hz 扩展桌面，内屏保持 90 Hz。左上口另外实测了 **3840×2400 120 Hz**。2560×1600 屏支持镜像与扩展、60 / 120 / 144 Hz 切换和 10 档 HiDPI。 |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 | 🔧 | 26C60 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
+| 雷电 / USB4 | 🔧 | 26C60 可选构建。三口实测 **40 Gb/s** NVMe 硬盘盒（PCIe Gen3 x4），支持热插拔和同口换屏。右侧口另外实测了雷电 3 硬盘盒。雷电网桥直连 MacBook Pro，单流实测 **17.1 Gb/s**。 [安装](docs/zh-CN/install.md#usb4) · [实测](docs/zh-CN/benchmarks.md#dec23) |
 | 睡眠与唤醒 | ⏳ | 待验证 |
 | iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
 | App Store iOS / iPadOS 应用 | ⏳ | 社区实测可下载安装，启动阶段因 FairPlay `-42004` 失败（尚未验证可用，跟踪在 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
