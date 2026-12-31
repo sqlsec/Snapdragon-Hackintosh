@@ -1044,9 +1044,29 @@ int controlSocketSend(uint64_t session, const void *bytes, size_t length)
     const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
     if (!result)
         return NW_CONTROL_SEND_OK;
-    if (result == ENOBUFS || result == EWOULDBLOCK)
+    // ENOMEM: no packet buffer right now (ctl_enqueuedata allocates without waiting), the reader is still there.
+    if (result == ENOBUFS || result == EWOULDBLOCK || result == ENOMEM)
         return NW_CONTROL_SEND_AGAIN;
     return NW_CONTROL_SEND_CLOSED;
+}
+// The driver can drop a session on its own (queue overflow), which the reader of the socket does not notice: it would wait for
+// events forever while every scan and join request times out. A message too short to be one makes it exit; launchd starts it anew.
+void controlSocketEndDropped()
+{
+    if (!gControlLock)
+        return;
+    IOLockLock(gControlLock);
+    const uint64_t session = gControlClient ? gControlClient->session : 0;
+    const uint32_t unit = gControlClient ? gControlClient->unit : 0;
+    IOLockUnlock(gControlLock);
+    nw_control_stats stats = {};
+    nw_wifi_control_stats_get(&stats);
+    if (!session || stats.active_session == session)
+        return;
+    uint8_t runt[8] = {};
+    static_assert(sizeof(runt) < NW_CONTROL_HEADER_SIZE, "not a message");
+    const errno_t result = ctl_enqueuedata(gControlRef, unit, runt, sizeof(runt), CTL_DATA_EOR);
+    xlog("ctl socket: session %llu was dropped (tx full %llu), told the reader -> %d\n", session, stats.tx_full, result);
 }
 int controlSocketStart()
 {
@@ -1253,8 +1273,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD 
                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
 
 // W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
-char gStatsText[2048] = "initializing\n";
-size_t gStatsLen = 13;
+// Allocated with the lock: the collection has little room left for the __DATA of a native kext.
+constexpr size_t kStatsTextMax = 2048;
+char *gStatsText = nullptr;
+size_t gStatsLen = 0;
 IOSimpleLock *gStatsLock = nullptr;
 
 int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1263,7 +1285,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         return EPERM;
     if (!gStatsLock)
         return ENOENT;
-    char copy[sizeof(gStatsText)];
+    char copy[kStatsTextMax];
     IOSimpleLockLock(gStatsLock);
     const size_t n = gStatsLen < sizeof(copy) ? gStatsLen : sizeof(copy);
     memcpy(copy, gStatsText, n);
@@ -1315,7 +1337,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
-    char buf[sizeof(gStatsText)];
+    char buf[kStatsTextMax];
     const int n = snprintf(
         buf, sizeof(buf),
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu\n"
@@ -1362,7 +1384,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
     if (n <= 0)
         return;
-    const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+    const size_t len = static_cast<size_t>(n) < kStatsTextMax ? static_cast<size_t>(n) : kStatsTextMax - 1;
     IOSimpleLockLock(gStatsLock);
     memcpy(gStatsText, buf, len);
     gStatsText[len] = '\0';
@@ -1397,7 +1419,11 @@ void worker(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "x1e-wifi");
     xlog("worker: nw_wifi_start\n");
     gControlLock = IOLockAlloc();
-    gStatsLock = IOSimpleLockAlloc();
+    if (auto *text = static_cast<char *>(IOMallocZeroData(kStatsTextMax))) {
+        gStatsLen = strlcpy(text, "initializing\n", kStatsTextMax);
+        gStatsText = text;
+        gStatsLock = IOSimpleLockAlloc();
+    }
     nw_wifi_set_platform(&gPlat);
     nw_wifi_set_events(&gEvents);
     gCtl.context = nullptr;
@@ -1432,7 +1458,7 @@ void worker(void *, wait_result_t)
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
     joinLoad();
-    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
+    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0, nextControlCheck = 0;
     unsigned scans = 0, joinRounds = 0;
     bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
     uint32_t lastState = 0xffffffffu;
@@ -1480,6 +1506,10 @@ void worker(void *, wait_result_t)
         if (radioOn && !awdlRadioSynced) {
             awdlRadioSynced = true;
             x1e_wifi_awdl_radio_power(1);
+        }
+        if (now >= nextControlCheck) {
+            controlSocketEndDropped();
+            nextControlCheck = now + 1000;
         }
         const bool supplicant = supplicantOnSocket();
         if (supplicant != sawSupplicant) {

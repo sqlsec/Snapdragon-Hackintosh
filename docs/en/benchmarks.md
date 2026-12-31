@@ -39,6 +39,29 @@ Yoga Slim 7x 83ED, macOS 27.3 (26C60). All values are measured. The two undervol
 
 The lowest voltage read from the amplifiers was about 6.2 V. On AC power neither setting failed. The final driver then ran on battery from 40% to 37% with two lid-close sleeps of 158 s and 655 s (the test kernel also had the deep sleep of #29). It had no failed start in 3 playbacks and no shut-off in 179 checks. A build without the supply settings had 6 shut-offs in about 5 minutes of playback. Full load below 20% charge has not been tested.
 
+<a id="dec25-airdrop"></a>
+
+### December 25: AirDrop transfers
+
+A Yoga Slim 7x (26C60) next to a MacBook, both joined to the same 5 GHz network (channel 149, 80 MHz). Boot arguments: `x1e-awdl-dp=4 x1e-awdl-dpbulk=24 x1e-awdl-cc=CN`. All times are measured.
+
+| Test | Direction | Earlier build | This build |
+| --- | --- | --- | --- |
+| AirDrop | Yoga → Mac | 135 MB in 89.8 s (1.5 MB/s) | 108.7 MB in 2.2 s (about 50 MB/s) |
+| AirDrop | Mac → Yoga | 135 MB in 172.8 s (0.8 MB/s) | 108.7 MB in 2.0 s (about 54 MB/s) |
+| 135 MB over TCP, 3 s apart | Yoga → Mac | – | 15 of 15 completed, median 2.8 s (2.3–10.5 s) |
+| 135 MB over TCP, 3 s apart | Mac → Yoga | – | 9 of 9 completed, median 4.8 s (2.6–6.2 s) |
+| 135 MB over TCP, 1 s apart | Yoga → Mac | – | 4 of 4 completed, median 1.8 s (1.8–4.1 s) |
+
+- The earlier build is from the morning of the same day. It already had the discovery changes, but not the data path changes. Each AirDrop figure is a single transfer.
+- AirDrop times are the upload durations in the `sharingd` log. The TCP rows come from a test program that sends one stream over `awdl0` with a new connection each time.
+- **Slowest run:** 6.4 of the 10.5 s passed before the connection was up, because a handshake packet was lost. The data itself took 4.1 s. This is not fixed.
+- **Reference:** the same TCP test between an iMac and the MacBook completed three out of three, in 5.0–6.8 s.
+- **Discovery:** the MacBook answered 1.4–4.5 s after the AirDrop window opened, in nine rounds on a still earlier build of that morning.
+- **Effect on Wi-Fi:** `en0` lost about one second in one of nine test rounds. On the earlier builds, downloads over `en0` fell from 30–62 MB/s to about 8 MB/s while AWDL was on. This has not been measured again.
+- **Firmware crashes:** a diagnostic build forced four kinds of crash. Wi-Fi came back on its own each time, after about 8–38 s.
+- **Not tested with this build:** iPhone transfers, other channels, and long uptime.
+
 <a id="release-26c60"></a>
 
 ### December 23: external display at 3840×2400 120 Hz

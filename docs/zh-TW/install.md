@@ -490,6 +490,8 @@ system_profiler SPDisplaysDataType
 - **「系統設定 → 使用者與群組」變更登入密碼報 `5103`（實測）**。由於缺少 Apple SEP，`SecureToken` 無法使用，屬於目前架構限制而非裝機損壞。
   新增帳號或變更密碼後，登入一直顯示密碼錯誤時，用管理員帳號執行 `sudo bash tools/macos/x1e-fix-user.sh 使用者名稱`，依提示重新設定密碼。它會先備份原記錄，失敗時還原。
 - **Apple 帳號登入卡住並逾時（`akd` 回傳 `-7029`）或 iCloud 照片不同步（[社群實測 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驅動必須回報 en0 鏈路品質；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 檢查（應回傳 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步還需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放進 `k27-deny-exec`（預設 `config/unixnu.toml` 已不包含它）。
+- **隔空投送互相搜尋不到，或要等很久**。先看 `sysctl -b debug.x1e_wifi_awdl_stats` 裡的 `cc=`。驅動依訊號最強的 AP 廣播的國家碼選社交頻道：`US` 以 44 為主，`CN` 只用 149 和 6。AP 廣播的國家碼與所在地不符或經常變動時，Yoga 會和周圍的 Apple 裝置錯開。在啟動項裡加上 `x1e-awdl-cc=CN`（或所在地的國家碼，也可寫成 `awdl-cc=CN`）即可固定；狀態會顯示 `cc=CN(locked)`。預設不加，維持原行為。
+- <a id="airdrop-slow"></a>**AirDrop 能找到裝置，但傳得慢**。保留 `x1e-awdl-dp=4`，再在啟動項裡加上 `x1e-awdl-dpbulk=24`，與[實測設定](benchmarks.md#dec25-airdrop)一致。全部開機參數加起來不能超過 1023 位元組。傳輸期間，`sysctl -b debug.x1e_wifi_awdl_stats` 的 `hwdp:` 一行應顯示 `active=1`。日常使用請移除 `x1e-wifi-debug=1`，詳細日誌會拖慢傳輸（實測）。
 - **已知預期現象（勿誤判為故障）**。冷開機 Wi-Fi 自動連線約需 90–100 秒；開機偶發一次 `locationd` 報告（系統自動重啟）與日誌中的 `MTLAssetUpgraderD` / `akd BAA failed` 皆屬已知背景雜訊，不影響日常使用。
 - **Chromium / Electron 大記憶體保留區自然對齊（39-bit VA）**：補丁 `0051-x1e-large-anon-mmap-natural-align.patch` 預設對 `>= 256 MiB` 的非固定 64 位元 `PROT_NONE` 匿名 `mmap()` 依最大 2 的冪因數（上限 128 GiB）自然對齊，並在碎片化時逐級減半退回原版 16 KiB 對齊，避免 V8 / Oilpan / PartitionAlloc 觸發 2 倍超額保留導致 448 GiB VA 耗盡崩潰。如需暫時退回原版配置策略，可執行 `sudo sysctl -w debug.x1e_mmap_large_align=0`（可用 `sysctl debug.x1e_mmap_large_align_hits` 查看命中次數）。
 - **macOS 卡住或黑畫面**：長按電源鍵關機，再開機就會依原本的 BootOrder 回到 Windows 或 Linux。
