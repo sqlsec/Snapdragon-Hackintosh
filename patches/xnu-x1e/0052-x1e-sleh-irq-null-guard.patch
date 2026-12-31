@@ -1,13 +1,15 @@
 Subject: [PATCH] x1e: guard null interrupt_handler in sleh_irq to prevent PAC panic
 
-On X1P-64-100 (10-core) boot paths, an IRQ can fire before
-cdp->interrupt_handler is registered, causing an IA-key PAC branch fault
-with x8=0. Guard the indirect call and mask ICC_IGRPEN1_EL1 when SRE=1.
+On early boot paths, an IRQ can fire before cdp->interrupt_handler is
+registered, causing an IA-key PAC branch fault with x8=0. Guard the indirect
+call with __probable(), count guarded hits in a relaxed atomic counter, and
+under #if defined(BCM2837) mask GICv3 ICC_IGRPEN1_EL1 when ICC_SRE_EL1.SRE=1
+(using \n\t instead of ';' so Mach-O arm64 clang does not comment out isb).
 
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -3332,10 +3332,18 @@ sleh_irq(arm_saved_state_t *state)
+@@ -3332,10 +3332,22 @@ sleh_irq(arm_saved_state_t *state)
  	PE_handle_ext_interrupt();
  #else
  	/* Run the registered interrupt handler. */
@@ -21,11 +23,15 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +		    cdp->interrupt_nub,
 +		    cdp->interrupt_source);
 +	} else {
++		static uint64_t x1e_sleh_irq_null_cnt = 0;
++		__atomic_fetch_add(&x1e_sleh_irq_null_cnt, 1ULL, __ATOMIC_RELAXED);
++#if defined(BCM2837)
 +		uint64_t sre = 0;
 +		__asm__ volatile ("mrs %0, S3_0_C12_C12_5" : "=r" (sre));
-+		if (sre & 1) {
++		if (sre & 1ULL) {
 +			__asm__ volatile ("msr S3_0_C12_C12_7, xzr\n\tisb" ::: "memory");
 +		}
++#endif /* defined(BCM2837) */
 +	}
  #endif
  
