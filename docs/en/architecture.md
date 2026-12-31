@@ -51,7 +51,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
 | `native-usb4/` | X1EUsb4 | Three USB4 host routers, PCIe tunneling to an external NVMe drive, XDomain discovery, ThunderboltIP and System Information reporting |
 
-The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
+The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT base and BSD-2-Clause-Patent backports) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
 
 ### USB4, ThunderboltIP and DisplayPort on the same port
 

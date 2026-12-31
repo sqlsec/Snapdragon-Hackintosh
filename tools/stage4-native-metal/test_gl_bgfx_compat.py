@@ -62,6 +62,13 @@ def check_prepared_sources(frontend_mm: Path, pm4_dir: Path) -> None:
     assert "NM_EXT2_FLAG_HAS_SAMPLE_MASK" in sysmem
     assert ".sample_mask = hw_sample_mask," in sysmem
 
+    # Just like build-bundle-on-mac.sh, apply depth support before Photos.
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", str(ROOT / "NativeMetal-depth-frontend.patch")],
+        cwd=frontend_mm.parent,
+        check=True,
+    )
+
     # Verify photos/frontend.patch applies cleanly with zero fuzz.
     patch_file = ROOT / "photos" / "frontend.patch"
     subprocess.run(

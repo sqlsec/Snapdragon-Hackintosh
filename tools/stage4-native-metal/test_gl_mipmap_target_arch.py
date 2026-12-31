@@ -247,7 +247,6 @@ def check_staged_source_tree(src_root: Path, tmp: Path) -> None:
     )
     for hdr in (
         "X1EMetalPackCache.hpp",
-        "X1EAirCompilerPool.hpp",
         "X1ENpuOffload.hpp",
         "X1EMpsGraphNpuCompiler.hpp",
         "X1EMpsGraphNpuProfile.hpp",
@@ -257,6 +256,13 @@ def check_staged_source_tree(src_root: Path, tmp: Path) -> None:
         "X1EFreeWakeup.hpp",
     ):
         (obj_dir / hdr).write_bytes((tool_dir / hdr).read_bytes())
+
+    # Mirror the generated build order before checking the optional XR patch.
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")],
+        cwd=obj_dir,
+        check=True,
+    )
 
     # 1. Verify photos/frontend.patch applies with 0 fuzz.
     subprocess.run(

@@ -12,8 +12,7 @@
 # trackA-rt-pass-opt.patch, ui-smoothness-6layer-b1-b4.patch and air-absdiff-and-opencl.patch, which are kept
 # only as history in history/.
 #
-# NativeMetal-x1e-fix-*.patch hold one defect each on top of v59 + compat. They touch separate lines, so they apply in
-# any order and one can be left out by deleting its file.
+# Apply the fix patches in filename order. Some fixes depend on changes made in earlier patches.
 #
 # Needs on the Mac: Xcode (macOS 27 SDK), Homebrew python (>= 3.10) meson ninja bison llvm@22, rustup nightly with rust-src.
 # Usage: MAC_HOST=<ssh alias of your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh [--force]
@@ -46,8 +45,10 @@ if [ ! -d src ]; then
 fi
 
 # Keep an old source directory intact if it lacks the paired API changes or one of the fixes. Checked as one stream
-# because a fix may change a line that compat added.
+# because a fix may change a line that compat added. Omit ordinary-file index metadata only
+# for this dry run. Recent Git versions can flag repeated reversed entries as a mode change.
 if ! cat "$WORK/patches/NativeMetal-x1e-compat.patch" "$WORK/patches/"NativeMetal-x1e-fix-*.patch |
+    sed '/^index .* 100644$/d' |
     git -C src apply -R --check; then
   echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
   exit 1
