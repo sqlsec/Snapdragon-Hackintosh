@@ -977,6 +977,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = accept_library_paths_without_scheme(text)
     text = fix_gl_mipmap_and_target_arch(text)
     text = upgrade_gl_bgfx_compat(text)
+    text = upgrade_dynamic_scanout_ubwc_and_bga(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3595,6 +3596,381 @@ extern "C" int nm_v2_host_test_yflip_format_class(uint64_t mtlPixelFormat) {
     return 0;
 }""",
     )
+    return text
+
+
+def upgrade_dynamic_scanout_ubwc_and_bga(text):
+    """Enable dynamic UBWC 4.0 scanout layout calculation, 1/2-plane '&BGA'
+    hardware compression support, surface pre-screening, bounded negative cache,
+    and in-flight concurrency race guard for WindowServer BGRA scanout surfaces."""
+    # 1. Allow both 1-plane and 2-plane '&BGA' (Apple lossless BGRA, 16-line tile-row stride)
+    #    to decode linear pitch = bpr / 16 and expand tile-row planeHeight (< targetH).
+    text = replace_once(
+        text,
+        """    if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
+        (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (pw > 0 && linear >= pw * 4u && linear < ((pw + 15u) & ~(size_t)15u) * 4u + 64u && planeRel0 < (uint64_t)allocSize &&
+            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }""",
+        """    if (surfFourCC == 0x26424741u /* '&BGA' */ && (planeCount == 1 || planeCount == 2) && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
+        (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t surfH = IOSurfaceGetHeight(iosurface);
+        const size_t linear = bpr / 16u;
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (pw > 0 && linear >= pw * 4u && linear < ((pw + 15u) & ~(size_t)15u) * 4u + 64u && planeRel0 < (uint64_t)allocSize &&
+            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+            const size_t targetH = (surfH > 0u && (size_t)desc.height > surfH) ? surfH : (size_t)desc.height;
+            if (targetH > 0u && planeHeight < targetH &&
+                (uint64_t)linear <= UINT64_MAX / (uint64_t)targetH &&
+                (uint64_t)linear * (uint64_t)targetH <= (uint64_t)allocSize - planeRel0) {
+                planeHeight = targetH;
+            }
+        }
+    }""",
+    )
+
+    # 2. Dynamic UBWC 4.0 scanout layout validation, surface eligibility pre-screen,
+    #    bounded 16-slot negative cache, and _scanoutUbwcInFlightIds concurrency guard.
+    text = replace_once(
+        text,
+        """// G4e: Sidecar GPU-owned UBWC 4.0 root BO bound to a WindowServer 2944x1840 BGRA IOSurfaceID.
+@interface NMV2ScanoutUbwcRoot : NSObject {""",
+        """// Sidecar GPU-owned UBWC 4.0 root BO bound to a WindowServer BGRA/'&BGA' scanout IOSurfaceID.
+static inline BOOL nm_v2_validate_scanout_ubwc4_layout(uint32_t width, uint32_t height,
+                                                       NmA740Ubwc4Layout *outLayout) {
+    if (!outLayout) return NO;
+    // Match kernel macrotile/page/SMMU CB4 scanout UBWC geometry rules.
+    if (width < 64u || height < 16u || (width % 64u) != 0u || (height % 16u) != 0u) return NO;
+    NmA740Ubwc4Layout ubwc{};
+    if (nm_a740_compute_ubwc4_layout(width, height, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
+        return NO;
+    }
+    if (ubwc.pixel_offset < 4096ULL || (ubwc.pixel_offset & 0xFFFULL) != 0ULL ||
+        ubwc.pixel_offset > UINT32_MAX) {
+        return NO;
+    }
+    if (ubwc.pixel_pitch < width * 4u || (ubwc.pixel_pitch & 0x3Fu) != 0u ||
+        ubwc.pixel_pitch > 0xFFFFu) {
+        return NO;
+    }
+    if (ubwc.flag_pitch < 64u || (ubwc.flag_pitch & 0x3Fu) != 0u || ubwc.flag_pitch > 0xFFFFu) {
+        return NO;
+    }
+    const uint64_t flagHeight = ((static_cast<uint64_t>(height) / 4ULL) + 15ULL) & ~15ULL;
+    const uint64_t flagMinBytes =
+        (static_cast<uint64_t>(ubwc.flag_pitch) * flagHeight + 4095ULL) & ~4095ULL;
+    if (ubwc.pixel_offset < flagMinBytes) return NO;
+    const uint64_t needed = ubwc.pixel_offset +
+                            static_cast<uint64_t>(ubwc.pixel_pitch) * static_cast<uint64_t>(height);
+    static constexpr uint64_t kMaxSmmuSlotBytes = (32ULL << 20);
+    if (ubwc.total_bo_bytes < needed || ubwc.total_bo_bytes > kMaxSmmuSlotBytes) return NO;
+    *outLayout = ubwc;
+    return YES;
+}
+
+// User-space scanout UBWC pre-screen + bounded negative cache + diagnostic counters.
+// Reject small offscreen RTs (<640x480) and surfaces explicitly marked non-displayable
+// (kCFBooleanFalse or CFNumber(0)) before allocating a sidecar BO; real display
+// eligibility is enforced by kernel bind_scanout_ubwc (graceful linear fallback +
+// 16-slot 2 s bounded negative cache on rejection to avoid per-frame BO churn).
+static std::atomic<uint64_t> g_x1eScanoutUbwcPrescreenSkips{0ULL};
+static std::atomic<uint64_t> g_x1eScanoutUbwcBindRejects{0ULL};
+static std::atomic<uint64_t> g_x1eScanoutUbwcBindSuccesses{0ULL};
+static std::atomic<uint64_t> g_x1eScanoutUbwcNegCacheHits{0ULL};
+#if NM_V2_HOST_TEST
+static std::atomic<int> g_x1eHostTestScanoutForceWindowServer{0};
+static std::atomic<int32_t> g_x1eHostTestScanoutBindRc{0};
+#endif
+
+static inline BOOL nm_v2_scanout_ubwc_surface_eligible(IOSurfaceRef iosurface,
+                                                       uint32_t width,
+                                                       uint32_t height) {
+    if (!iosurface || IOSurfaceGetID(iosurface) == 0u) return NO;
+    // No primary display mode is smaller than 640x480; skip small offscreen RTs.
+    if (width < 640u || height < 480u) return NO;
+    CFTypeRef dispVal = IOSurfaceCopyValue(iosurface, CFSTR("IOSurfaceIsDisplayable"));
+    if (dispVal) {
+        BOOL explicitlyNonDisplayable = (dispVal == kCFBooleanFalse);
+        if (!explicitlyNonDisplayable && CFGetTypeID(dispVal) == CFNumberGetTypeID()) {
+            int64_t num = 1;
+            if (CFNumberGetValue((CFNumberRef)dispVal, kCFNumberSInt64Type, &num) && num == 0) {
+                explicitlyNonDisplayable = YES;
+            }
+        }
+        CFRelease(dispVal);
+        if (explicitlyNonDisplayable) return NO;
+    }
+    return YES;
+}
+
+@interface NMV2ScanoutUbwcRoot : NSObject {""",
+    )
+    text = replace_once(
+        text,
+        """    NSMutableArray<NMV2ScanoutUbwcRoot *> *_scanoutUbwcRoots;
+    uint64_t _scanoutUbwcSeq;""",
+        """    NSMutableArray<NMV2ScanoutUbwcRoot *> *_scanoutUbwcRoots;
+    uint64_t _scanoutUbwcSeq;
+    struct {
+        uint32_t surfId;
+        uint32_t width;
+        uint32_t height;
+        uint64_t expireNs;
+    } _scanoutUbwcNegCache[16];
+    uint32_t _scanoutUbwcNegCursor;
+    std::unordered_set<uint32_t> _scanoutUbwcInFlightIds;""",
+    )
+    # Replace the hardcoded 2944x1840 scanout UBWC path with dynamic layout + 1/2-plane '&BGA'
+    # + pre-screen + bounded negative cache + _scanoutUbwcInFlightIds race guard.
+    start_marker = "    // ========================================================================\n    // G4e SIDECAR UBWC 4.0 SCANOUT PATH (WindowServer 2944x1840 BGRA main framebuffers)\n    // ========================================================================"
+    end_marker = """                if (sidecarRoot) {
+                    NmV2ResourceInfo viewInfo{};
+                    const int32_t vrc = nm_v2_resource_create_view_with_layout(
+                        st->_dev, sidecarRoot->_res.token_id, sidecarRoot->_res.token_generation,
+                        sidecarRoot->_res.token_kind, sidecarRoot->_res.token_flags,
+                        NM_RES_TEXTURE_VIEW, NM_LAYOUT_UBWC_4,
+                        0ULL, sidecarRoot->_res.size_bytes,
+                        fmt, 2944u, 1840u, sidecarRoot->_pixelStride, &viewInfo);"""
+    i0 = text.find(start_marker)
+    i1 = text.find(end_marker)
+    if i0 < 0 or i1 < 0 or i1 <= i0 or text.count(start_marker) != 1 or text.count(end_marker) != 1:
+        raise ValueError("prepare-frontend.py: could not locate unique hardcoded scanout UBWC block")
+    new_scanout_block = """    // ========================================================================
+    // SIDECAR UBWC 4.0 SCANOUT PATH (dynamic WindowServer BGRA / '&BGA' scanout)
+    // ========================================================================
+    {
+        static BOOL sDisableScanoutUbwc = NO;
+        static dispatch_once_t sDisableScanoutUbwcOnce;
+        dispatch_once(&sDisableScanoutUbwcOnce, ^{
+            const char *e1 = getenv("NATIVE_METAL_DISABLE_UBWC");
+            const char *e2 = getenv("NATIVE_METAL_DISABLE_SCANOUT_UBWC");
+            sDisableScanoutUbwc = (e1 && e1[0] == '1') || (e2 && e2[0] == '1');
+        });
+        const size_t surfW = IOSurfaceGetWidth(iosurface);
+        const size_t surfH = IOSurfaceGetHeight(iosurface);
+#if NM_V2_HOST_TEST
+        const BOOL scanoutProcEligible =
+            nm_v2_is_window_server_proc() ||
+            (g_x1eHostTestScanoutForceWindowServer.load(std::memory_order_acquire) != 0);
+#else
+        const BOOL scanoutProcEligible = nm_v2_is_window_server_proc();
+#endif
+        const BOOL scanPlaneOk =
+            (plane == 0u) && !bindBiPlanarYCbCr &&
+            ((surfFourCC == 0x42475241u /* 'BGRA' */ && planeCount <= 1u) ||
+             (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount <= 2u));
+        if (!sDisableScanoutUbwc && scanoutProcEligible &&
+            !p0NeedsShadow && !p1NeedsShadow &&
+            surfId != 0u && scanPlaneOk &&
+            surfW >= 64u && surfH >= 16u && surfW <= UINT32_MAX && surfH <= UINT32_MAX &&
+            desc.width == surfW && desc.height == surfH &&
+            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {
+            const uint32_t scanW = (uint32_t)surfW;
+            const uint32_t scanH = (uint32_t)surfH;
+#if NM_V2_HOST_TEST
+            const BOOL kernelUbwcOn =
+                (g_x1eHostTestScanoutForceWindowServer.load(std::memory_order_acquire) != 0) ||
+                (nm_v2_device_scanout_ubwc_enabled(st->_dev) != 0u);
+#else
+            const BOOL kernelUbwcOn = (nm_v2_device_scanout_ubwc_enabled(st->_dev) != 0u);
+#endif
+            NMV2ScanoutUbwcRoot *sidecarRoot = nil;
+            NSMutableArray<NMV2ScanoutUbwcRoot *> *evictList = nil;
+            if (!kernelUbwcOn) {
+                NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
+                    memset(st->_scanoutUbwcNegCache, 0, sizeof(st->_scanoutUbwcNegCache));
+                    st->_scanoutUbwcNegCursor = 0u;
+                    if (st->_scanoutUbwcRoots.count > 0) {
+                        for (NSInteger i = (NSInteger)st->_scanoutUbwcRoots.count - 1; i >= 0; --i) {
+                            NMV2ScanoutUbwcRoot *r = st->_scanoutUbwcRoots[(NSUInteger)i];
+                            if (r->_refCount.load(std::memory_order_acquire) == 0u) {
+                                if (!evictList) evictList = [[NSMutableArray alloc] init];
+                                [evictList addObject:r];
+                                [st->_scanoutUbwcRoots removeObjectAtIndex:(NSUInteger)i];
+                            }
+                        }
+                    }
+                }
+                evictList = nil; // ARC releases outside lock
+            } else {
+                BOOL negCached = NO;
+                BOOL inFlightOther = NO;
+                const uint64_t scanNowNs = nm_v2_uptime_ns();
+                const BOOL eligibleUsageForSidecar =
+                    !nm_v2_is_strict_ro_texture_usage(desc.usage) &&
+                    (desc.usage == MTLTextureUsageUnknown || (desc.usage & MTLTextureUsageRenderTarget) != 0);
+                NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
+                    for (NMV2ScanoutUbwcRoot *r in st->_scanoutUbwcRoots) {
+                        if (r->_iosurfaceId == surfId && r->_width == scanW && r->_height == scanH) {
+                            r->_refCount.fetch_add(1u, std::memory_order_acq_rel);
+                            r->_lastUsedSeq = ++st->_scanoutUbwcSeq;
+                            sidecarRoot = r;
+                            break;
+                        }
+                    }
+                    if (!sidecarRoot) {
+                        for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                            auto &ne = st->_scanoutUbwcNegCache[ni];
+                            if (ne.surfId == surfId && ne.width == scanW && ne.height == scanH &&
+                                scanNowNs < ne.expireNs) {
+                                negCached = YES;
+                                break;
+                            }
+                        }
+                        // Prevent concurrent double-bind / loser-unbind race for the same surfId.
+                        if (!negCached && eligibleUsageForSidecar) {
+                            if (st->_scanoutUbwcInFlightIds.find(surfId) != st->_scanoutUbwcInFlightIds.end()) {
+                                inFlightOther = YES;
+                            } else {
+                                st->_scanoutUbwcInFlightIds.insert(surfId);
+                            }
+                        }
+                    }
+                }
+                struct ScanoutInFlightGuard {
+                    NMV2DeviceState *devState;
+                    uint32_t sid;
+                    bool active;
+                    ~ScanoutInFlightGuard() {
+                        if (active && devState) {
+                            NMV2_LOCK_RAW(devState->_scanoutUbwcLock) {
+                                devState->_scanoutUbwcInFlightIds.erase(sid);
+                            }
+                        }
+                    }
+                } inFlightGuard{st, surfId, (sidecarRoot == nil) && !negCached && eligibleUsageForSidecar && !inFlightOther};
+                if (negCached) {
+                    g_x1eScanoutUbwcNegCacheHits.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+                const BOOL canAllocSidecar = inFlightGuard.active;
+                if (canAllocSidecar) {
+                    if (!nm_v2_scanout_ubwc_surface_eligible(iosurface, scanW, scanH)) {
+                        g_x1eScanoutUbwcPrescreenSkips.fetch_add(1ULL, std::memory_order_relaxed);
+                    } else {
+                        NmA740Ubwc4Layout ubwc{};
+                        if (nm_v2_validate_scanout_ubwc4_layout(scanW, scanH, &ubwc)) {
+                            NmV2ResourceInfo rootInfo{};
+                            int32_t arc = nm_v2_resource_alloc_with_layout(
+                                st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096u,
+                                NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, scanW, scanH, ubwc.pixel_pitch, 0ULL, &rootInfo);
+                            if (arc != NM_V2_OK) {
+                                [st _reclaimGpuMemoryForAllocFailure];
+                                rootInfo = NmV2ResourceInfo{};
+                                arc = nm_v2_resource_alloc_with_layout(
+                                    st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096u,
+                                    NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, scanW, scanH, ubwc.pixel_pitch, 0ULL, &rootInfo);
+                            }
+                            if (arc == NM_V2_OK && rootInfo.token_id != 0) {
+#if NM_V2_HOST_TEST
+                                const int32_t forcedRc = g_x1eHostTestScanoutBindRc.load(std::memory_order_acquire);
+                                const int32_t brc = (forcedRc != 0)
+                                    ? forcedRc
+                                    : nm_v2_resource_bind_scanout_ubwc(
+                                          st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                          rootInfo.token_kind, rootInfo.token_flags,
+                                          surfId, scanW, scanH,
+                                          (uint32_t)ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch);
+#else
+                                const int32_t brc = nm_v2_resource_bind_scanout_ubwc(
+                                    st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                    rootInfo.token_kind, rootInfo.token_flags,
+                                    surfId, scanW, scanH,
+                                    (uint32_t)ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch);
+#endif
+                                if (brc == NM_V2_OK) {
+                                    g_x1eScanoutUbwcBindSuccesses.fetch_add(1ULL, std::memory_order_relaxed);
+                                    NMV2ScanoutUbwcRoot *nr = [[NMV2ScanoutUbwcRoot alloc] init];
+                                    nr->_backendBox = st->_backendBox;
+                                    nr->_res = rootInfo;
+                                    nr->_iosurfaceId = surfId;
+                                    nr->_width = scanW;
+                                    nr->_height = scanH;
+                                    nr->_pixelOffset = (uint32_t)ubwc.pixel_offset;
+                                    nr->_pixelStride = ubwc.pixel_pitch;
+                                    nr->_metaStride = ubwc.flag_pitch;
+                                    nr->_totalBytes = ubwc.total_bo_bytes;
+                                    nr->_refCount.store(1u, std::memory_order_release);
+                                    nr->_bound = YES;
+                                    NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
+                                        for (NMV2ScanoutUbwcRoot *ex in st->_scanoutUbwcRoots) {
+                                            if (ex->_iosurfaceId == surfId && ex->_width == scanW && ex->_height == scanH) {
+                                                ex->_refCount.fetch_add(1u, std::memory_order_acq_rel);
+                                                ex->_lastUsedSeq = ++st->_scanoutUbwcSeq;
+                                                sidecarRoot = ex;
+                                                break;
+                                            }
+                                        }
+                                        if (!sidecarRoot) {
+                                            nr->_lastUsedSeq = ++st->_scanoutUbwcSeq;
+                                            [st->_scanoutUbwcRoots addObject:nr];
+                                            sidecarRoot = nr;
+                                            while (st->_scanoutUbwcRoots.count > 8u) {
+                                                NSInteger victim = -1;
+                                                uint64_t oldest = UINT64_MAX;
+                                                for (NSUInteger i = 0; i < st->_scanoutUbwcRoots.count; ++i) {
+                                                    NMV2ScanoutUbwcRoot *c = st->_scanoutUbwcRoots[i];
+                                                    if (c != sidecarRoot &&
+                                                        c->_refCount.load(std::memory_order_acquire) == 0u &&
+                                                        c->_lastUsedSeq < oldest) {
+                                                        oldest = c->_lastUsedSeq;
+                                                        victim = (NSInteger)i;
+                                                    }
+                                                }
+                                                if (victim < 0) break;
+                                                if (!evictList) evictList = [[NSMutableArray alloc] init];
+                                                [evictList addObject:st->_scanoutUbwcRoots[(NSUInteger)victim]];
+                                                [st->_scanoutUbwcRoots removeObjectAtIndex:(NSUInteger)victim];
+                                            }
+                                        }
+                                    }
+                                    if (sidecarRoot != nr) {
+                                        // Lost race: release nr outside lock without unbinding surfId.
+                                        nr->_bound = NO;
+                                        nr = nil;
+                                    }
+                                    evictList = nil;
+                                } else {
+                                    // Kernel rejected non-scanout IOSurface: release sidecar BO silently
+                                    // without evicting primary swapchain LRU, and negative-cache for 2 s.
+                                    g_x1eScanoutUbwcBindRejects.fetch_add(1ULL, std::memory_order_relaxed);
+                                    nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                                           rootInfo.token_kind, rootInfo.token_flags);
+                                    const uint64_t negExpireNs = nm_v2_uptime_ns() + 2000000000ULL;
+                                    NMV2_LOCK_RAW(st->_scanoutUbwcLock) {
+                                        uint32_t slot = st->_scanoutUbwcNegCursor++ & 15u;
+                                        for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                                            if (st->_scanoutUbwcNegCache[ni].surfId == surfId &&
+                                                st->_scanoutUbwcNegCache[ni].width == scanW &&
+                                                st->_scanoutUbwcNegCache[ni].height == scanH) {
+                                                slot = ni;
+                                                break;
+                                            }
+                                        }
+                                        st->_scanoutUbwcNegCache[slot] = {surfId, scanW, scanH, negExpireNs};
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sidecarRoot) {
+                    NmV2ResourceInfo viewInfo{};
+                    const int32_t vrc = nm_v2_resource_create_view_with_layout(
+                        st->_dev, sidecarRoot->_res.token_id, sidecarRoot->_res.token_generation,
+                        sidecarRoot->_res.token_kind, sidecarRoot->_res.token_flags,
+                        NM_RES_TEXTURE_VIEW, NM_LAYOUT_UBWC_4,
+                        0ULL, sidecarRoot->_res.size_bytes,
+                        fmt, sidecarRoot->_width, sidecarRoot->_height, sidecarRoot->_pixelStride, &viewInfo);"""
+    text = text[:i0] + new_scanout_block + text[i1 + len(end_marker):]
     return text
 
 
