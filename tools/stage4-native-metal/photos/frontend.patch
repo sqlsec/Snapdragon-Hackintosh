@@ -898,9 +898,9 @@ index 9d4e663..fc5e945 100644
 +    const auto startXR=nm_v2_uptime_ns();
 +#endif
      const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
-     if ([self status] < MTLCommandBufferStatusCommitted) {
-         if (_queue) {
-@@ -23052,6 +23438,9 @@ - (void)waitUntilScheduled {
+     [self _ensureSubmittedIfOnSubmitQueue];
+     NMV2DeviceState *st = nm_v2_state(_device);
+@@ -23045,6 +23431,9 @@ - (void)waitUntilScheduled {
          [_waitCond wait];
      }
      [_waitCond unlock];
@@ -910,7 +910,7 @@ index 9d4e663..fc5e945 100644
      if (x1eFinish && x1e_cg_surface_wait_caller(x1eCaller)) [self waitUntilCompleted];
  }
  - (void)waitUntilCompleted {
-@@ -23241,6 +23630,57 @@ - (void)waitUntilCompleted {
+@@ -23234,6 +23623,57 @@ - (void)waitUntilCompleted {
              return nil;
          }
          NMV2Texture *tex = (NMV2Texture *)texObj;
