@@ -977,6 +977,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = accept_library_paths_without_scheme(text)
     text = fix_gl_mipmap_and_target_arch(text)
     text = upgrade_gl_bgfx_compat(text)
+    text = upgrade_pooled_rt_lazy_clear(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -3596,6 +3597,1368 @@ extern "C" int nm_v2_host_test_yflip_format_class(uint64_t mtlPixelFormat) {
 }""",
     )
     return text
+
+
+def upgrade_pooled_rt_lazy_clear(text):
+    """Pooled Private/Memoryless RenderTarget Lazy Zero-Init with Serial Commit-Time Prefix Clear.
+
+    Replaces unconditional pool-hit zero-skip on Private/Memoryless RenderTargets with a sound
+    3-state atomic state machine (0=Clean, 1=Pending, 2=InProgress) and commit-time resolution:
+    - On single-mip single-slice Private/Memoryless RenderTarget pool hit (TILED_6_3 or Linear),
+      skip synchronous CPU memset(0) + dc cvac and set tex->_x1eNeedsZeroInit = Pending (1).
+    - During CB encoding, never mutate root->_x1eNeedsZeroInit and never bake an unconditional
+      GPU clear into cb->_batch:
+        * First full-overwrite access (full-size MTLLoadActionClear, Memoryless MTLLoadActionDontCare,
+          storeAction-verified full MultisampleResolve, validated full-root Blit copy/B2T) records
+          root in cb->_x1eLazyZeroPendingRoots.
+        * First non-full-overwrite access (Load, Private DontCare, partial Clear, shader sampling,
+          compute bind, useResource, blit src / partial blit dst) records root in
+          cb->_x1eLazyZeroNeedsPrefixRoots.
+        * Uncommitted/dropped/errored CBs never promote root->_x1eNeedsZeroInit to Clean.
+    - At serial submission in _executeCommitOnSubmitQueue (strictly outside _queueCond and
+      NMV2_LOCK(self), after MTLEvent waits and before any GPU segment/batch submits):
+        * Sort and deduplicate prefixRoots by pointer address (uintptr_t) before claiming
+          Pending -> InProgress to prevent dual-queue AB-BA deadlocks across concurrent queues.
+        * Submit a minimal GPU A2D Clear prefix batch (or CPU fallback) only for roots still
+          Pending at commit time, then release-store Clean.
+        * For elideRoots, wait if any concurrent CPU zeroing holds InProgress, then CAS
+          Pending -> Clean.
+    - Pure host/CPU paths without a CB (getBytes:, partial replaceRegion:, gpuResourceID)
+      run synchronous 3-state atomic CPU Pending -> InProgress -> memset(0)+mark_cpu_written -> Clean.
+    """
+    # 1. Add 3-state atomic _x1eNeedsZeroInit ivar at the end of NMV2Texture (zero conflict with
+    #    photos/frontend.patch) and per-CB deferred lazy-zero lists at the end of NMV2CommandBuffer.
+    text = replace_once(
+        text,
+        """    uint32_t _tier2TexSlot;
+    pid_t _responsiblePid;
+}""",
+        """    uint32_t _tier2TexSlot;
+    pid_t _responsiblePid;
+    uint8_t _x1eNeedsZeroInit; // 0=Clean, 1=Pending, 2=InProgress (3-state atomic)
+}""",
+    )
+    text = replace_once(
+        text,
+        """    double _profSubmitT0;
+    std::vector<NMV2ProfDispatch> _profDispatches;
+}""",
+        """    double _profSubmitT0;
+    std::vector<NMV2ProfDispatch> _profDispatches;
+    // Per-CB lazy-zero tracking resolved strictly at serial submit time in
+    // _executeCommitOnSubmitQueue outside _queueCond; never mutates root during encode or dealloc.
+    NSMutableArray<NMV2Texture *> *_x1eLazyZeroNeedsPrefixRoots;
+    NSMutableArray<NMV2Texture *> *_x1eLazyZeroPendingRoots;
+}""",
+    )
+
+    # 2. Add lazy-zero state machine & commit-time prefix clear helpers right before nm_v2_cb_retain_fast().
+    text = replace_once(
+        text,
+        """static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,
+                                        __unsafe_unretained id obj) {""",
+        """static constexpr uint8_t kNMV2LazyZeroClean = 0u;
+static constexpr uint8_t kNMV2LazyZeroPending = 1u;
+static constexpr uint8_t kNMV2LazyZeroInProgress = 2u;
+
+static std::atomic<uint64_t> g_x1eLazyZeroPoolSkips{0ULL};
+static std::atomic<uint64_t> g_x1eLazyZeroClearElisions{0ULL};
+static std::atomic<uint64_t> g_x1eLazyZeroGpuMaterializes{0ULL};
+static std::atomic<uint64_t> g_x1eLazyZeroCpuMaterializes{0ULL};
+
+static inline NMV2Texture *nm_v2_lazy_zero_root(NMV2Texture *tex) {
+    while (tex && tex->_parentTexture) tex = tex->_parentTexture;
+    return tex;
+}
+
+static inline BOOL nm_v2_texture_covers_full_root(NMV2Texture *tex, NMV2Texture *root) {
+    if (!tex || !root) return NO;
+    if (tex == root) return YES;
+    if (!tex->_desc || !root->_desc) return NO;
+    // Never treat a single-plane Depth32Float or X32_Stencil8 view of a combined
+    // Depth32Float_Stencil8 root as covering the full root.
+    if (root->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+        tex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        return NO;
+    }
+    const NSUInteger tMips = tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1;
+    const NSUInteger rMips = root->_desc.mipmapLevelCount ? root->_desc.mipmapLevelCount : 1;
+    return tex->_baseMipLevel == 0 && tex->_baseArrayLayer == 0 &&
+           tex->_desc.width == root->_desc.width && tex->_desc.height == root->_desc.height &&
+           tMips == rMips &&
+           nm_v2_total_slices_for_desc(tex->_desc) == nm_v2_total_slices_for_desc(root->_desc);
+}
+
+static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,
+                                        __unsafe_unretained id obj);
+
+static inline uint8_t nm_v2_wait_lazy_zero_in_progress(NMV2Texture *root) {
+    uint32_t spins = 0u;
+    for (;;) {
+        const uint8_t st = __atomic_load_n(&root->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+        if (st != kNMV2LazyZeroInProgress) return st;
+        if (spins < 64u) {
+            ++spins;
+            sched_yield();
+        } else {
+            usleep(50u);
+        }
+    }
+}
+
+static inline BOOL nm_v2_cpu_zero_texture_holding_in_progress(NMV2Texture *root) {
+    if (root && root->_res.cpu_ptr && root->_res.size_bytes > 0ULL) {
+        memset(root->_res.cpu_ptr, 0, (size_t)root->_res.size_bytes);
+        NmV2Device *dev = nm_v2_dev_ptr(root->_device, root->_backendBox);
+        if (dev) {
+            nm_v2_resource_mark_cpu_written(dev, root->_res.token_id, root->_res.token_generation,
+                                            root->_res.token_kind, root->_res.token_flags);
+        }
+        g_x1eLazyZeroCpuMaterializes.fetch_add(1ULL, std::memory_order_relaxed);
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL nm_v2_encode_gpu_a2d_zero_into_batch(NmV2CommandBatch *batch, NMV2Texture *root) {
+    if (!batch || !root || !root->_desc || root->_res.token_id == 0) {
+        return NO;
+    }
+    if (root->_gpuReadOnly || root->_isImmutableGpuRo) return NO;
+    const uint32_t w = (uint32_t)root->_desc.width;
+    const uint32_t h = (uint32_t)root->_desc.height;
+    const NSUInteger mips = root->_desc.mipmapLevelCount ? root->_desc.mipmapLevelCount : 1;
+    const NSUInteger slices = nm_v2_total_slices_for_desc(root->_desc);
+    if (w == 0u || h == 0u || mips != 1u || slices != 1u ||
+        root->_desc.textureType == MTLTextureType3D) {
+        return NO;
+    }
+    const uint16_t fmt = root->_nmPixelFormat;
+    NMV2FormatBlockInfo zbi{};
+    if (nm_v2_get_format_block_info(fmt, &zbi) && zbi.isCompressed) return NO;
+    const uint32_t hwSamples = nm_v2_tex_hw_sample_count(root);
+    if (hwSamples != 1u && hwSamples != 2u && hwSamples != 4u) return NO;
+    NmV2RenderPassDesc zrp{};
+    zrp.render_width = w;
+    zrp.render_height = h;
+    zrp.sample_count = hwSamples;
+    zrp.render_mode = NM_RENDER_MODE_SYSMEM;
+    if (nm_v2_is_depth_stencil_format(fmt)) {
+        if (root->_layout != NM_LAYOUT_TILED_6_3 && root->_layout != NM_LAYOUT_UBWC_4) return NO;
+        zrp.has_depth_stencil = 1u;
+        zrp.depth_stencil.token_id = root->_res.token_id;
+        zrp.depth_stencil.token_generation = root->_res.token_generation;
+        zrp.depth_stencil.token_kind = root->_res.token_kind;
+        zrp.depth_stencil.token_flags = root->_res.token_flags;
+        if (fmt == NM_FMT_STENCIL8) {
+            zrp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+            zrp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            zrp.stencil_clear_value = 0u;
+            zrp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                                ((NM_LOAD_ACTION_CLEAR & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                                ((NM_STORE_ACTION_STORE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+        } else {
+            zrp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            zrp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            zrp.depth_stencil.clear_value[0] = 0u;
+            if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                zrp.stencil_clear_value = 0u;
+                zrp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                                    ((NM_LOAD_ACTION_CLEAR & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                                    ((NM_STORE_ACTION_STORE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+            }
+        }
+    } else {
+        zrp.color_count = 1u;
+        zrp.colors[0].token_id = root->_res.token_id;
+        zrp.colors[0].token_generation = root->_res.token_generation;
+        zrp.colors[0].token_kind = root->_res.token_kind;
+        zrp.colors[0].token_flags = root->_res.token_flags;
+        zrp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        zrp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    }
+    if (nm_v2_batch_begin_render_pass_mrt_ex(batch, &zrp, nullptr, 0u, 0u) != NM_V2_OK) {
+        return NO;
+    }
+    if (nm_v2_batch_end_render_pass(batch) != NM_V2_OK) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL nm_v2_cb_has_covered_lazy_zero_root(NMV2CommandBuffer *cb, NMV2Texture *root) {
+    if (!cb || !root) return NO;
+    BOOL found = NO;
+    NMV2_LOCK(cb) {
+        if (cb->_x1eLazyZeroPendingRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroPendingRoots) {
+                if (r == root) {
+                    found = YES;
+                    break;
+                }
+            }
+        }
+        if (!found && cb->_x1eLazyZeroNeedsPrefixRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroNeedsPrefixRoots) {
+                if (r == root) {
+                    found = YES;
+                    break;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+static void nm_v2_cb_record_lazy_zero_prefix(NMV2CommandBuffer *cb, NMV2Texture *root) {
+    if (!cb || !root) return;
+    NMV2_LOCK(cb) {
+        if (cb->_x1eLazyZeroPendingRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroPendingRoots) {
+                if (r == root) return;
+            }
+        }
+        if (cb->_x1eLazyZeroNeedsPrefixRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroNeedsPrefixRoots) {
+                if (r == root) return;
+            }
+        } else {
+            cb->_x1eLazyZeroNeedsPrefixRoots = [[NSMutableArray alloc] initWithCapacity:4u];
+        }
+        [cb->_x1eLazyZeroNeedsPrefixRoots addObject:root];
+    }
+}
+
+static void nm_v2_cb_record_lazy_zero_elide(NMV2CommandBuffer *cb, NMV2Texture *root) {
+    if (!cb || !root) return;
+    NMV2_LOCK(cb) {
+        // If this CB already read/partially-wrote root earlier, keep it in NeedsPrefixRoots.
+        if (cb->_x1eLazyZeroNeedsPrefixRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroNeedsPrefixRoots) {
+                if (r == root) return;
+            }
+        }
+        if (cb->_x1eLazyZeroPendingRoots) {
+            for (NMV2Texture *r in cb->_x1eLazyZeroPendingRoots) {
+                if (r == root) return;
+            }
+        } else {
+            cb->_x1eLazyZeroPendingRoots = [[NSMutableArray alloc] initWithCapacity:4u];
+        }
+        [cb->_x1eLazyZeroPendingRoots addObject:root];
+    }
+}
+
+#ifdef NM_V2_HOST_TEST
+static std::atomic<uint32_t> g_x1eHostTestLazyZeroFaultInject{0u};
+#endif
+
+static int32_t nm_v2_cb_prepare_lazy_zero_before_submit(
+    NMV2CommandBuffer *cb,
+    NMV2DeviceState *st,
+    NSArray<NMV2Texture *> *prefixRoots,
+    NSArray<NMV2Texture *> *elideRoots,
+    BOOL waitPrefixFence,
+    uint64_t waitTimeoutNs,
+    NSError **outErr) {
+    // 1. Prefix-clear any root in prefixRoots that is STILL Pending at this serial submit point.
+    //    Sort and deduplicate by pointer address (uintptr_t) before claiming Pending -> InProgress
+    //    so concurrent multi-queue commits with opposite root order ([T1, T2] vs [T2, T1]) follow
+    //    a strict global total order and can never AB-BA deadlock.
+    if (prefixRoots.count > 0) {
+        std::vector<NMV2Texture *> sortedPrefix;
+        sortedPrefix.reserve(prefixRoots.count);
+        for (NMV2Texture *r in prefixRoots) {
+            if (r) sortedPrefix.push_back(r);
+        }
+        std::sort(sortedPrefix.begin(), sortedPrefix.end(),
+                  [](NMV2Texture *a, NMV2Texture *b) {
+                      return (uintptr_t)(__bridge void *)a < (uintptr_t)(__bridge void *)b;
+                  });
+        sortedPrefix.erase(std::unique(sortedPrefix.begin(), sortedPrefix.end()), sortedPrefix.end());
+
+        std::vector<NMV2Texture *> claimed;
+        claimed.reserve(sortedPrefix.size());
+        for (NMV2Texture *r : sortedPrefix) {
+            for (;;) {
+                const uint8_t cur = nm_v2_wait_lazy_zero_in_progress(r);
+                if (cur == kNMV2LazyZeroClean) break;
+                uint8_t expected = kNMV2LazyZeroPending;
+                if (__atomic_compare_exchange_n(&r->_x1eNeedsZeroInit, &expected, kNMV2LazyZeroInProgress,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    claimed.push_back(r);
+                    break;
+                }
+            }
+        }
+        if (!claimed.empty()) {
+            if (st && st->_dev) {
+                NmV2CommandBatch *zbatch = nullptr;
+                const int32_t brc = nm_v2_batch_create(st->_dev, &zbatch);
+                std::vector<NMV2Texture *> encodedGpu;
+                encodedGpu.reserve(claimed.size());
+                for (size_t ci = 0; ci < claimed.size(); ++ci) {
+                    NMV2Texture *r = claimed[ci];
+                    if (brc == NM_V2_OK && zbatch && nm_v2_encode_gpu_a2d_zero_into_batch(zbatch, r)) {
+                        encodedGpu.push_back(r);
+                        if (cb) nm_v2_cb_retain_fast(cb, r);
+                    } else if (nm_v2_cpu_zero_texture_holding_in_progress(r)) {
+                        __atomic_store_n(&r->_x1eNeedsZeroInit, kNMV2LazyZeroClean, __ATOMIC_RELEASE);
+                    } else {
+                        // Roll back all claimed roots so none are left wedged InProgress or falsely Clean.
+                        for (NMV2Texture *er : encodedGpu) {
+                            __atomic_store_n(&er->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+                        }
+                        for (size_t cj = ci; cj < claimed.size(); ++cj) {
+                            __atomic_store_n(&claimed[cj]->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+                        }
+                        if (zbatch) {
+                            nm_v2_batch_destroy(zbatch);
+                            zbatch = nullptr;
+                        }
+                        if (outErr) {
+                            *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"lazy-zero fallback clear failed");
+                        }
+                        return NM_V2_ERR_BACKEND;
+                    }
+                }
+                if (zbatch) {
+                    if (!encodedGpu.empty()) {
+                        uint64_t zFence = 0ULL;
+                        BOOL zFaulted = NO;
+                        const int32_t zrc = [st _commitBatchWithDirectLease:0ULL
+                                                                      batch:zbatch
+                                                                   outFence:&zFence
+                                                                 outFaulted:&zFaulted];
+#ifdef NM_V2_HOST_TEST
+                        if ((g_x1eHostTestLazyZeroFaultInject.load(std::memory_order_acquire) & 1u) != 0u) {
+                            zFaulted = YES;
+                        }
+#endif
+                        nm_v2_batch_destroy(zbatch);
+                        zbatch = nullptr;
+                        if (zrc != NM_V2_OK || zFaulted) {
+                            // Never leave any root wedged at InProgress or falsely Clean on submit error or fault.
+                            for (NMV2Texture *r : encodedGpu) {
+                                __atomic_store_n(&r->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+                            }
+                            const int32_t effRc = (zrc != NM_V2_OK) ? zrc : NM_V2_ERR_BACKEND;
+                            if (outErr) {
+                                *outErr = nm_make_error(effRc, @"lazy-zero prefix GPU clear commit failed");
+                            }
+                            return effRc;
+                        }
+                        if (waitPrefixFence && zFence != 0ULL) {
+                            int32_t wrc = nm_v2_wait_fence(st->_dev, zFence, waitTimeoutNs);
+#ifdef NM_V2_HOST_TEST
+                            if ((g_x1eHostTestLazyZeroFaultInject.load(std::memory_order_acquire) & 2u) != 0u) {
+                                wrc = NM_V2_ERR_TIMEOUT;
+                            }
+#endif
+                            if (wrc != NM_V2_OK) {
+                                for (NMV2Texture *r : encodedGpu) {
+                                    __atomic_store_n(&r->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+                                }
+                                if (outErr) {
+                                    *outErr = nm_make_error(wrc, @"lazy-zero prefix GPU clear wait failed");
+                                }
+                                return wrc;
+                            }
+                        }
+                        for (NMV2Texture *r : encodedGpu) {
+                            g_x1eLazyZeroGpuMaterializes.fetch_add(1ULL, std::memory_order_relaxed);
+                            __atomic_store_n(&r->_x1eNeedsZeroInit, kNMV2LazyZeroClean, __ATOMIC_RELEASE);
+                        }
+                    } else {
+                        nm_v2_batch_destroy(zbatch);
+                        zbatch = nullptr;
+                    }
+                }
+            } else {
+                for (size_t ci = 0; ci < claimed.size(); ++ci) {
+                    NMV2Texture *r = claimed[ci];
+                    if (nm_v2_cpu_zero_texture_holding_in_progress(r)) {
+                        __atomic_store_n(&r->_x1eNeedsZeroInit, kNMV2LazyZeroClean, __ATOMIC_RELEASE);
+                    } else {
+                        for (size_t cj = ci; cj < claimed.size(); ++cj) {
+                            __atomic_store_n(&claimed[cj]->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+                        }
+                        if (outErr) {
+                            *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"lazy-zero CPU fallback clear failed");
+                        }
+                        return NM_V2_ERR_BACKEND;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. For full-overwrite elisions: wait if any concurrent CPU memset holds InProgress,
+    //    then atomically advance Pending -> Clean before submitting cb->_batch.
+    if (elideRoots.count > 0) {
+        for (NMV2Texture *r in elideRoots) {
+            if (!r) continue;
+            for (;;) {
+                const uint8_t cur = nm_v2_wait_lazy_zero_in_progress(r);
+                if (cur == kNMV2LazyZeroClean) break;
+                uint8_t expected = kNMV2LazyZeroPending;
+                if (__atomic_compare_exchange_n(&r->_x1eNeedsZeroInit, &expected, kNMV2LazyZeroClean,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    g_x1eLazyZeroClearElisions.fetch_add(1ULL, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    }
+    return NM_V2_OK;
+}
+
+static void nm_v2_ensure_zero_initialized(NMV2Texture *tex, NMV2CommandBuffer *cb, BOOL allowGpuClear) {
+    NMV2Texture *root = nm_v2_lazy_zero_root(tex);
+    if (!root) return;
+    if (__atomic_load_n(&root->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) == kNMV2LazyZeroClean) return;
+    if (cb && nm_v2_cb_has_covered_lazy_zero_root(cb, root)) return;
+    if (allowGpuClear && cb != nil) {
+        nm_v2_cb_record_lazy_zero_prefix(cb, root);
+        return;
+    }
+    for (;;) {
+        const uint8_t st = nm_v2_wait_lazy_zero_in_progress(root);
+        if (st == kNMV2LazyZeroClean) return;
+        uint8_t expected = kNMV2LazyZeroPending;
+        if (!__atomic_compare_exchange_n(&root->_x1eNeedsZeroInit, &expected, kNMV2LazyZeroInProgress,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        const BOOL zeroed = nm_v2_cpu_zero_texture_holding_in_progress(root);
+        __atomic_store_n(&root->_x1eNeedsZeroInit,
+                         zeroed ? kNMV2LazyZeroClean : kNMV2LazyZeroPending,
+                         __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+static inline void nm_v2_elide_lazy_zero_full_overwrite(NMV2Texture *tex, NMV2CommandBuffer *cb) {
+    NMV2Texture *root = nm_v2_lazy_zero_root(tex);
+    if (!root || !nm_v2_texture_covers_full_root(tex, root)) return;
+    if (cb != nil) {
+        if (__atomic_load_n(&root->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) == kNMV2LazyZeroClean) return;
+        nm_v2_cb_record_lazy_zero_elide(cb, root);
+        return;
+    }
+    for (;;) {
+        const uint8_t st = nm_v2_wait_lazy_zero_in_progress(root);
+        if (st == kNMV2LazyZeroClean) return;
+        uint8_t expected = kNMV2LazyZeroPending;
+        if (__atomic_compare_exchange_n(&root->_x1eNeedsZeroInit, &expected, kNMV2LazyZeroClean,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            g_x1eLazyZeroClearElisions.fetch_add(1ULL, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,
+                                        __unsafe_unretained id obj) {""",
+    )
+
+    # 2b. Resolve lazy-zero prefix clears and full-overwrite elisions strictly inside
+    #     _executeCommitOnSubmitQueue (outside _queueCond and NMV2_LOCK(self), after MTLEvent waits
+    #     and before any GPU segment or tail batch submits).
+    text = replace_once(
+        text,
+        """    NSArray<NMV2PendingEventOp *> *waits = nil;
+    NSArray<NMV2CmdSegment *> *segs = nil;
+    NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;""",
+        """    NSArray<NMV2PendingEventOp *> *waits = nil;
+    NSArray<NMV2CmdSegment *> *segs = nil;
+    NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
+    NSArray<NMV2Texture *> *lazyZeroPrefixRoots = nil;
+    NSArray<NMV2Texture *> *lazyZeroElideRoots = nil;
+    BOOL cbHadGpuCommandsAtSubmit = NO;""",
+    )
+    text = replace_once(
+        text,
+        """        sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
+    }""",
+        """        // Transfer ownership without dropping ARC refs under NMV2_LOCK(self) or _queueCond.
+        lazyZeroPrefixRoots = _x1eLazyZeroNeedsPrefixRoots;
+        _x1eLazyZeroNeedsPrefixRoots = nil;
+        lazyZeroElideRoots = _x1eLazyZeroPendingRoots;
+        _x1eLazyZeroPendingRoots = nil;
+        cbHadGpuCommandsAtSubmit = _hasGpuCommands;
+        sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
+    // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+    if (!hasExistingError && segs.count > 0) {""",
+        """    // Serial commit-time lazy-zero prefix clear & elision promotion
+    // (strictly outside _queueCond and NMV2_LOCK(self), after MTLEvent waits, before GPU submit).
+    if (!hasExistingError && (lazyZeroPrefixRoots.count > 0 || lazyZeroElideRoots.count > 0)) {
+        BOOL hasDeferredCpuSeg = NO;
+        for (NMV2CmdSegment *seg in segs) {
+            if (seg && seg->_kind != kNMV2SegGpuBatch) {
+                hasDeferredCpuSeg = YES;
+                break;
+            }
+        }
+        const BOOL needWaitPrefixFence = hasDeferredCpuSeg || !cbHadGpuCommandsAtSubmit;
+        NSError *lzErr = nil;
+        const int32_t lzRc = nm_v2_cb_prepare_lazy_zero_before_submit(
+            self, st, lazyZeroPrefixRoots, lazyZeroElideRoots,
+            needWaitPrefixFence, remainingWaitNs(), &lzErr);
+        if (lzRc != NM_V2_OK) {
+            hasExistingError = YES;
+            commitRc = lzRc;
+            NMV2_LOCK(self) {
+                if (!_error) _error = lzErr ?: nm_make_error(lzRc, @"lazy-zero prefix clear failed");
+            }
+        }
+    }
+
+    // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
+    // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+    if (!hasExistingError && segs.count > 0) {""",
+    )
+
+    # 3. OwnedTexPool hits: defer zeroing via _x1eNeedsZeroInit = Pending for single-mip single-slice
+    #    Private/Memoryless RenderTargets (TILED_6_3 and Linear). Keep sync memset for Shared/non-RT.
+    text = replace_once(
+        text,
+        """        } else if (info.cpu_ptr) {
+            // R7 Fix 2: Private/Memoryless render targets are cleared or discarded by their render pass
+            // and cannot be CPU-mapped; skip redundant memset(0) + dc cvac on pool hit (keep zeroing
+            // for Shared or non-RT textures so partial uploads / CPU reads never see stale bytes).
+            const BOOL skipPoolZero =
+                (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+            if (!skipPoolZero) {
+                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                    ? info.size_bytes
+                    : tiled.total_bo_bytes;
+                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            }
+        }""",
+        """        } else if (info.cpu_ptr) {
+            const BOOL lazyZeroEligible =
+                (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+                (mips == 1u && layers == 1u);
+            if (!lazyZeroEligible) {
+                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                    ? info.size_bytes
+                    : tiled.total_bo_bytes;
+                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            } else {
+                g_x1eLazyZeroPoolSkips.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }""",
+    )
+    text = replace_once(
+        text,
+        """        if (poolEligible && poolEpoch != 0ULL) {
+            tex->_ownedPoolEpoch = poolEpoch;
+            tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+        }
+        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        return tex;""",
+        """        if (poolEligible && poolEpoch != 0ULL) {
+            tex->_ownedPoolEpoch = poolEpoch;
+            tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+        }
+        if (gotBo &&
+            (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+            ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+            (mips == 1u && layers == 1u)) {
+            __atomic_store_n(&tex->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+        }
+        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        return tex;""",
+    )
+    text = replace_once(
+        text,
+        """    } else if (info.cpu_ptr) {
+        // R7 Fix 2: Skip redundant memset(0) + dc cvac on pool hit for Private/Memoryless render targets
+        // (keep zeroing for Shared and non-RT textures so partial uploads / CPU reads never see stale bytes).
+        const BOOL skipPoolZero =
+            (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+            ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+        if (!skipPoolZero) {
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+                ? info.size_bytes
+                : totalBytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+        }
+    }""",
+        """    } else if (info.cpu_ptr) {
+        const BOOL lazyZeroEligible =
+            (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+            ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+            (!is3D && zOrLayers == 1u && mips == 1u);
+        if (!lazyZeroEligible) {
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+                ? info.size_bytes
+                : totalBytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+        } else {
+            g_x1eLazyZeroPoolSkips.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    if (poolEligible && poolEpoch != 0ULL) {
+        tex->_ownedPoolEpoch = poolEpoch;
+        tex->_ownedPoolAllocBytes = totalBytes;
+    }
+    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    return tex;""",
+        """    if (poolEligible && poolEpoch != 0ULL) {
+        tex->_ownedPoolEpoch = poolEpoch;
+        tex->_ownedPoolAllocBytes = totalBytes;
+    }
+    if (gotBo &&
+        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+        ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+        (!is3D && zOrLayers == 1u && mips == 1u)) {
+        __atomic_store_n(&tex->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+    }
+    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    return tex;""",
+    )
+
+    # 4. RenderPass attachment handling: elide on full-size Clear / Memoryless DontCare /
+    #    storeAction-verified full MSAA resolve; materialize prefix clear before pass otherwise.
+    text = replace_once(
+        text,
+        """    // X1E_TRACKA_T2_3DCLEAR: convert WindowServer 1x color-only single-MRT CLEAR passes""",
+        """    // Pooled RT Lazy Clear: materialize any attachment whose first use is NOT a full-size
+    // MTLLoadActionClear (or Memoryless DontCare), and record full-size Clear/Resolve attachments
+    // to elide once begin_render_pass succeeds.
+    NMV2Texture *lazyZeroElideList[18]{};
+    uint32_t lazyZeroElideCount = 0u;
+    {
+        for (int i = 0; i < 8; ++i) {
+            NMV2Texture *ct = colorTextures[i];
+            if (ct) {
+                NMV2Texture *croot = nm_v2_lazy_zero_root(ct);
+                if (croot && __atomic_load_n(&croot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+                    !nm_v2_cb_has_covered_lazy_zero_root(self, croot)) {
+                    const BOOL memorylessDontCare =
+                        (croot->_desc && croot->_desc.storageMode == MTLStorageModeMemoryless) &&
+                        (rp.colors[i].load_action == NM_LOAD_ACTION_DONT_CARE);
+                    const BOOL fullClear =
+                        (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR) &&
+                        nm_v2_texture_covers_full_root(ct, croot) &&
+                        (derivedWidth == (uint32_t)croot->_desc.width) &&
+                        (derivedHeight == (uint32_t)croot->_desc.height);
+                    if (fullClear || memorylessDontCare) {
+                        if (lazyZeroElideCount < 18u) lazyZeroElideList[lazyZeroElideCount++] = ct;
+                    } else {
+                        nm_v2_ensure_zero_initialized(ct, self, YES);
+                    }
+                }
+            }
+            NMV2Texture *rt = resolveTextures[i];
+            if (rt) {
+                // Only elide resolveTextures[i] when storeAction strictly writes the resolve target.
+                const BOOL resolveStoreWrites =
+                    (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                     rp.colors[i].store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+                NMV2Texture *rroot = nm_v2_lazy_zero_root(rt);
+                if (resolveStoreWrites && rroot &&
+                    __atomic_load_n(&rroot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+                    !nm_v2_cb_has_covered_lazy_zero_root(self, rroot)) {
+                    const BOOL fullResolve =
+                        nm_v2_texture_covers_full_root(rt, rroot) &&
+                        (derivedWidth == (uint32_t)rroot->_desc.width) &&
+                        (derivedHeight == (uint32_t)rroot->_desc.height);
+                    if (fullResolve) {
+                        if (lazyZeroElideCount < 18u) lazyZeroElideList[lazyZeroElideCount++] = rt;
+                    } else {
+                        nm_v2_ensure_zero_initialized(rt, self, YES);
+                    }
+                }
+            }
+        }
+        if (depth0Tex) {
+            NMV2Texture *droot = nm_v2_lazy_zero_root(depth0Tex);
+            if (droot && __atomic_load_n(&droot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+                !nm_v2_cb_has_covered_lazy_zero_root(self, droot)) {
+                const BOOL isCombinedD32S8 = (droot->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                const BOOL stencilClears =
+                    !isCombinedD32S8 ||
+                    ((rp.stencil_flags & NM_V2_STENCIL_FLAG_HAS_ACTIONS) != 0u &&
+                     (((rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_CLEAR));
+                const BOOL memorylessDepthDontCare =
+                    (droot->_desc && droot->_desc.storageMode == MTLStorageModeMemoryless) &&
+                    (rp.depth_stencil.load_action == NM_LOAD_ACTION_DONT_CARE) &&
+                    (!isCombinedD32S8 ||
+                     ((rp.stencil_flags & NM_V2_STENCIL_FLAG_HAS_ACTIONS) != 0u &&
+                      (((rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_DONT_CARE)));
+                const BOOL fullDepthClear =
+                    (rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) &&
+                    stencilClears &&
+                    nm_v2_texture_covers_full_root(depth0Tex, droot) &&
+                    (derivedWidth == (uint32_t)droot->_desc.width) &&
+                    (derivedHeight == (uint32_t)droot->_desc.height);
+                if (fullDepthClear || memorylessDepthDontCare) {
+                    if (lazyZeroElideCount < 18u) lazyZeroElideList[lazyZeroElideCount++] = depth0Tex;
+                } else {
+                    nm_v2_ensure_zero_initialized(depth0Tex, self, YES);
+                }
+            }
+        }
+        if (stencil0Tex && stencil0Tex != depth0Tex) {
+            NMV2Texture *sroot = nm_v2_lazy_zero_root(stencil0Tex);
+            if (sroot && __atomic_load_n(&sroot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+                !nm_v2_cb_has_covered_lazy_zero_root(self, sroot)) {
+                const BOOL memorylessStencilDontCare =
+                    (sroot->_desc && sroot->_desc.storageMode == MTLStorageModeMemoryless) &&
+                    ((rp.stencil_flags & NM_V2_STENCIL_FLAG_HAS_ACTIONS) != 0u) &&
+                    (((rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_DONT_CARE);
+                const BOOL sOnlyClear =
+                    (sroot->_nmPixelFormat == NM_FMT_STENCIL8) &&
+                    ((rp.stencil_flags & NM_V2_STENCIL_FLAG_HAS_ACTIONS) != 0u) &&
+                    (((rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_CLEAR) &&
+                    nm_v2_texture_covers_full_root(stencil0Tex, sroot) &&
+                    (derivedWidth == (uint32_t)sroot->_desc.width) &&
+                    (derivedHeight == (uint32_t)sroot->_desc.height);
+                if (sOnlyClear || memorylessStencilDontCare) {
+                    if (lazyZeroElideCount < 18u) lazyZeroElideList[lazyZeroElideCount++] = stencil0Tex;
+                } else {
+                    nm_v2_ensure_zero_initialized(stencil0Tex, self, YES);
+                }
+            }
+        }
+    }
+    // X1E_TRACKA_T2_3DCLEAR: convert WindowServer 1x color-only single-MRT CLEAR passes""",
+    )
+    text = replace_once(
+        text,
+        """    for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
+        nm_v2_cb_retain_fast(self, passTextures[pi]);
+    }""",
+        """    for (uint32_t zi = 0u; zi < lazyZeroElideCount; ++zi) {
+        nm_v2_elide_lazy_zero_full_overwrite(lazyZeroElideList[zi], self);
+    }
+    for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
+        nm_v2_cb_retain_fast(self, passTextures[pi]);
+    }""",
+    )
+
+    # 4b. Deferred MTLStoreActionUnknown -> MultisampleResolve and single-plane D32S8 resolve copy.
+    text = replace_once(
+        text,
+        """    const int32_t rc = nm_v2_batch_set_color_store_action(
+        _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
+    }""",
+        """    const int32_t rc = nm_v2_batch_set_color_store_action(
+        _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
+    if (rc != NM_V2_OK) {
+        [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
+    } else if (!handledSingleSample && wantsResolve) {
+        NMV2Texture *rtex = _resolveAttachments[colorAttachmentIndex];
+        if (rtex) {
+            NMV2Texture *rroot = nm_v2_lazy_zero_root(rtex);
+            if (rroot && __atomic_load_n(&rroot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+                !nm_v2_cb_has_covered_lazy_zero_root(_cmdBuf, rroot)) {
+                const BOOL fullResolve =
+                    nm_v2_texture_covers_full_root(rtex, rroot) &&
+                    (_renderWidth == (uint32_t)rroot->_desc.width) &&
+                    (_renderHeight == (uint32_t)rroot->_desc.height);
+                if (fullResolve) {
+                    nm_v2_elide_lazy_zero_full_overwrite(rtex, _cmdBuf);
+                } else {
+                    nm_v2_ensure_zero_initialized(rtex, _cmdBuf, YES);
+                }
+            }
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """                const BOOL singlePlaneD32S8 =
+                    (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.src->_layout == NM_LAYOUT_TILED_6_3 && c.dst->_layout == NM_LAYOUT_TILED_6_3 &&
+                     (c.aspectMask == 1u || c.aspectMask == 2u));
+                if (singlePlaneD32S8) {""",
+        """                const BOOL singlePlaneD32S8 =
+                    (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.src->_layout == NM_LAYOUT_TILED_6_3 && c.dst->_layout == NM_LAYOUT_TILED_6_3 &&
+                     (c.aspectMask == 1u || c.aspectMask == 2u));
+                if (singlePlaneD32S8) {
+                    // Direct nm_v2_batch_blit_copy_buffer writes only one plane of D32S8;
+                    // always materialize both src and dst (never elide).
+                    nm_v2_ensure_zero_initialized(c.src, _cmdBuf, YES);
+                    nm_v2_ensure_zero_initialized(c.dst, _cmdBuf, YES);""",
+    )
+
+    # 5. Materialize on shader sampling (vertex/fragment/compute), useResource, argument buffer /
+    #    gpuResourceID, blit src/partial-dst, and CPU getBytes/replaceRegion.
+    text = replace_once(
+        text,
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    if (_slots->vertexTextures[index] == t) return;""",
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    nm_v2_ensure_zero_initialized(t, _cmdBuf, YES);
+    if (_slots->vertexTextures[index] == t) return;""",
+    )
+    text = replace_once(
+        text,
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    if (_slots->fragmentTextures[index] == t) return;""",
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    nm_v2_ensure_zero_initialized(t, _cmdBuf, YES);
+    if (_slots->fragmentTextures[index] == t) return;""",
+    )
+    text = replace_once(
+        text,
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    if (_boundTextures[index] == t) return;""",
+        """    __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+    if (!t) return;
+    nm_v2_ensure_zero_initialized(t, _cmdBuf, YES);
+    if (_boundTextures[index] == t) return;""",
+    )
+    text = replace_once(
+        text,
+        """    } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
+        if (t->_res.token_id != 0) {""",
+        """    } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
+        nm_v2_ensure_zero_initialized(t, _cmdBuf, YES);
+        if (t->_res.token_id != 0) {""",
+    )
+    text = replace_once(
+        text,
+        """    } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *t = (NMV2Texture *)resource;
+        if (t->_res.token_id == 0) return;""",
+        """    } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *t = (NMV2Texture *)resource;
+        nm_v2_ensure_zero_initialized(t, _cmdBuf, YES);
+        if (t->_res.token_id == 0) return;""",
+    )
+    text = replace_once(
+        text,
+        """    if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
+    const uint64_t rid = [(NMV2Texture *)texture gpuResourceID]._impl;""",
+        """    if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
+    nm_v2_ensure_zero_initialized((NMV2Texture *)texture, nil, NO);
+    const uint64_t rid = [(NMV2Texture *)texture gpuResourceID]._impl;""",
+    )
+    text = replace_once(
+        text,
+        """- (MTLResourceID)gpuResourceID {
+    uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);""",
+        """- (MTLResourceID)gpuResourceID {
+    nm_v2_ensure_zero_initialized(self, nil, NO);
+    uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);""",
+    )
+    # Blit copyFromTexture:toTexture: (only elide dst AFTER all validation + backend success).
+    text = replace_once(
+        text,
+        """    const NSUInteger sSamples = nm_v2_tex_hw_sample_count(s);
+    const NSUInteger dSamples = nm_v2_tex_hw_sample_count(d);
+    const uint16_t sFmtFast = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);""",
+        """    const NSUInteger sSamples = nm_v2_tex_hw_sample_count(s);
+    const NSUInteger dSamples = nm_v2_tex_hw_sample_count(d);
+    auto x1eFinishTexCopyLazyZero = [&]() {
+        nm_v2_ensure_zero_initialized(s, _cmdBuf, YES);
+        NMV2Texture *droot = nm_v2_lazy_zero_root(d);
+        if (!droot || __atomic_load_n(&droot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) == kNMV2LazyZeroClean ||
+            nm_v2_cb_has_covered_lazy_zero_root(_cmdBuf, droot)) {
+            return;
+        }
+        const BOOL fullDstWrite =
+            nm_v2_texture_covers_full_root(d, droot) &&
+            destinationSlice == 0 && destinationLevel == 0 &&
+            destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+            sourceSize.width == droot->_desc.width && sourceSize.height == droot->_desc.height &&
+            sourceSize.depth == 1;
+        if (fullDstWrite) {
+            nm_v2_elide_lazy_zero_full_overwrite(d, _cmdBuf);
+        } else {
+            nm_v2_ensure_zero_initialized(d, _cmdBuf, YES);
+        }
+    };
+    const uint16_t sFmtFast = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);""",
+    )
+    text = replace_once(
+        text,
+        """            if (crc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS texture) failed");
+                }
+                return;
+            }
+            _cmdBuf->_hasGpuCommands = YES;
+            return;""",
+        """            if (crc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS texture) failed");
+                }
+                return;
+            }
+            _cmdBuf->_hasGpuCommands = YES;
+            x1eFinishTexCopyLazyZero();
+            return;""",
+    )
+    text = replace_once(
+        text,
+        """        if (crc != NM_V2_OK) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_texture failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        return;""",
+        """        if (crc != NM_V2_OK) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_texture failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        x1eFinishTexCopyLazyZero();
+        return;""",
+    )
+    text = replace_once(
+        text,
+        """        if (rc != NM_V2_OK) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(rc, @"staged tiled->RO copyFromTexture detile failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;""",
+        """        if (rc != NM_V2_OK) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(rc, @"staged tiled->RO copyFromTexture detile failed");
+            }
+            return;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        x1eFinishTexCopyLazyZero();""",
+    )
+    text = replace_once(
+        text,
+        """    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice
+                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+        return;
+    }""",
+        """    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice
+                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+        BOOL stagedErr = NO;
+        NMV2_LOCK(_cmdBuf) { stagedErr = (_cmdBuf->_error != nil); }
+        if (!stagedErr) x1eFinishTexCopyLazyZero();
+        return;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """                    if (rc2 == NM_V2_OK) {
+                        _cmdBuf->_hasGpuCommands = YES;
+                        return;
+                    }""",
+        """                    if (rc2 == NM_V2_OK) {
+                        _cmdBuf->_hasGpuCommands = YES;
+                        x1eFinishTexCopyLazyZero();
+                        return;
+                    }""",
+    )
+    text = replace_once(
+        text,
+        """    [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
+                                   iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
+                                  srcPhysRange:(hasSPr ? &sPr : nullptr)
+                                  dstPhysRange:(hasDPr ? &dPr : nullptr)
+                               readShadowRoots:readShadows
+                              writeShadowRoots:writeShadows
+                                         block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+        if (!st || !st->_dev) {
+            if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred copyFromTexture unavailable");
+            return NO;
+        }""",
+        """    x1eFinishTexCopyLazyZero();
+    [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
+                                   iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
+                                  srcPhysRange:(hasSPr ? &sPr : nullptr)
+                                  dstPhysRange:(hasDPr ? &dPr : nullptr)
+                               readShadowRoots:readShadows
+                              writeShadowRoots:writeShadows
+                                         block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+        if (!st || !st->_dev) {
+            if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred copyFromTexture unavailable");
+            return NO;
+        }""",
+    )
+    # Blit copyFromTexture:toBuffer:
+    text = replace_once(
+        text,
+        """    if (d->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+        }
+        return;
+    }
+    if (s->_res.token_id == 0 || d->_res.token_id == 0) return;""",
+        """    if (d->_isGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+        }
+        return;
+    }
+    if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    nm_v2_ensure_zero_initialized(s, _cmdBuf, YES);""",
+    )
+    # Blit copyFromBuffer:toTexture: (hook all 3 successful write exit paths via x1eFinishB2TDstLazyZero).
+    text = replace_once(
+        text,
+        """    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];
+    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);
+    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];""",
+        """    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];
+    auto x1eFinishB2TDstLazyZero = [&]() {
+        NMV2Texture *droot = nm_v2_lazy_zero_root(d);
+        if (!droot || __atomic_load_n(&droot->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) == kNMV2LazyZeroClean ||
+            nm_v2_cb_has_covered_lazy_zero_root(_cmdBuf, droot)) {
+            return;
+        }
+        const BOOL fullDstWrite =
+            nm_v2_texture_covers_full_root(d, droot) &&
+            options == MTLBlitOptionNone &&
+            destinationSlice == 0 && destinationLevel == 0 &&
+            destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+            sourceSize.width == droot->_desc.width && sourceSize.height == droot->_desc.height &&
+            sourceSize.depth == 1;
+        if (fullDstWrite) {
+            nm_v2_elide_lazy_zero_full_overwrite(d, _cmdBuf);
+        } else {
+            nm_v2_ensure_zero_initialized(d, _cmdBuf, YES);
+        }
+    };
+    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);
+    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];""",
+    )
+    text = replace_once(
+        text,
+        """            if (rc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_buffer_to_texture failed");
+                }
+                return;
+            }
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        return;""",
+        """            if (rc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_buffer_to_texture failed");
+                }
+                return;
+            }
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        x1eFinishB2TDstLazyZero();
+        return;""",
+    )
+    text = replace_once(
+        text,
+        """        [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
+                                       iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
+                                      srcPhysRange:(hasSSubPr ? &sSubPr : nullptr)
+                                      dstPhysRange:(hasDPr ? &dPr : nullptr)
+                                   readShadowRoots:nil
+                                  writeShadowRoots:writeShadows
+                                             block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+            NMV2IoSurfaceShadowRoot *dSr = d->_iosurfaceShadowRoot;
+            if (!st || !st->_dev || !s->_res.cpu_ptr || (!dSr && !d->_res.cpu_ptr)) {
+                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred buffer->texture unavailable");
+                return NO;
+            }""",
+        """        x1eFinishB2TDstLazyZero();
+        [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
+                                       iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
+                                      srcPhysRange:(hasSSubPr ? &sSubPr : nullptr)
+                                      dstPhysRange:(hasDPr ? &dPr : nullptr)
+                                   readShadowRoots:nil
+                                  writeShadowRoots:writeShadows
+                                             block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+            NMV2IoSurfaceShadowRoot *dSr = d->_iosurfaceShadowRoot;
+            if (!st || !st->_dev || !s->_res.cpu_ptr || (!dSr && !d->_res.cpu_ptr)) {
+                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred buffer->texture unavailable");
+                return NO;
+            }""",
+    )
+    text = replace_once(
+        text,
+        """    if (rc != NM_V2_OK) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(rc, @"staged nm_v2_batch_blit_copy_buffer_to_texture failed");
+        }
+        return;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+}""",
+        """    if (rc != NM_V2_OK) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(rc, @"staged nm_v2_batch_blit_copy_buffer_to_texture failed");
+        }
+        return;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+    x1eFinishB2TDstLazyZero();
+}""",
+    )
+    # Blit generateMipmapsForTexture:
+    text = replace_once(
+        text,
+        """- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Texture *tex = (NMV2Texture *)texture;""",
+        """- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Texture *tex = (NMV2Texture *)texture;
+    nm_v2_ensure_zero_initialized(tex, _cmdBuf, YES);""",
+    )
+    # CPU replaceRegion: (placed after all validation and outside photos/frontend.patch context) and getBytes:.
+    text = replace_once(
+        text,
+        """    if (copyRow > srcStride || xByteOff > dstPitch || copyRow > dstPitch - xByteOff) {
+        return;
+    }
+    const uint64_t srcImageStride = bytesPerImage""",
+        """    if (copyRow > srcStride || xByteOff > dstPitch || copyRow > dstPitch - xByteOff) {
+        return;
+    }
+    {
+        NMV2Texture *r = nm_v2_lazy_zero_root(self);
+        if (r && __atomic_load_n(&r->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean &&
+            !_iosurfaceShadowRoot) {
+            const BOOL fullWrite =
+                nm_v2_texture_covers_full_root(self, r) &&
+                level == 0 && slice == 0 &&
+                region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
+                region.size.width == r->_desc.width && region.size.height == r->_desc.height &&
+                region.size.depth == 1;
+            if (fullWrite) {
+                nm_v2_elide_lazy_zero_full_overwrite(self, nil);
+            } else {
+                nm_v2_ensure_zero_initialized(self, nil, NO);
+            }
+        }
+    }
+    const uint64_t srcImageStride = bytesPerImage""",
+    )
+    text = replace_once(
+        text,
+        """    if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
+        region.size.depth == 0) {
+        return;
+    }
+    uint64_t baseOff = 0;
+    NSUInteger srcPitch = 0, lw = 0, lh = 0;""",
+        """    if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
+        region.size.depth == 0) {
+        return;
+    }
+    nm_v2_ensure_zero_initialized(self, nil, NO);
+    uint64_t baseOff = 0;
+    NSUInteger srcPitch = 0, lw = 0, lh = 0;""",
+    )
+
+    # 6. Host-test introspection helpers for _x1eNeedsZeroInit and lazy-zero stats.
+    text = replace_once(
+        text,
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}""",
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}
+
+extern "C" BOOL nm_v2_host_test_texture_needs_zero_init(id<MTLTexture> tex) {
+    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return NO;
+    NMV2Texture *r = nm_v2_lazy_zero_root((NMV2Texture *)tex);
+    return (r && __atomic_load_n(&r->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroClean) ? YES : NO;
+}
+
+extern "C" void nm_v2_host_test_lazy_zero_stats(uint64_t *outPoolSkips,
+                                                uint64_t *outClearElisions,
+                                                uint64_t *outGpuMaterializes,
+                                                uint64_t *outCpuMaterializes) {
+    if (outPoolSkips) *outPoolSkips = g_x1eLazyZeroPoolSkips.load(std::memory_order_relaxed);
+    if (outClearElisions) *outClearElisions = g_x1eLazyZeroClearElisions.load(std::memory_order_relaxed);
+    if (outGpuMaterializes) *outGpuMaterializes = g_x1eLazyZeroGpuMaterializes.load(std::memory_order_relaxed);
+    if (outCpuMaterializes) *outCpuMaterializes = g_x1eLazyZeroCpuMaterializes.load(std::memory_order_relaxed);
+}
+
+extern "C" void *nm_v2_host_test_texture_cpu_ptr(id<MTLTexture> tex, uint64_t *outBytes) {
+    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return nullptr;
+    NMV2Texture *t = (NMV2Texture *)tex;
+    if (outBytes) *outBytes = t->_res.size_bytes;
+    return t->_res.cpu_ptr;
+}
+
+extern "C" void nm_v2_host_test_set_texture_lazy_zero_state(id<MTLTexture> tex, uint8_t state) {
+    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return;
+    NMV2Texture *r = nm_v2_lazy_zero_root((NMV2Texture *)tex);
+    if (r) {
+        __atomic_store_n(&r->_x1eNeedsZeroInit, state, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" BOOL nm_v2_host_test_verify_lazy_zero_failure_restores_pending(id<MTLDevice> device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st || !st->_dev) return NO;
+    struct FaultInjectGuard {
+        ~FaultInjectGuard() {
+            g_x1eHostTestLazyZeroFaultInject.store(0u, std::memory_order_release);
+        }
+    } guard;
+
+    auto makeUnmappable = [](uint64_t tok, BOOL gpuRo, uint16_t nmFmt, MTLTextureDescriptor *desc) {
+        NMV2Texture *t = [[NMV2Texture alloc] init];
+        t->_res.token_id = tok;
+        t->_res.cpu_ptr = nullptr;
+        t->_res.size_bytes = 65536ULL;
+        t->_layout = NM_LAYOUT_LINEAR;
+        t->_gpuReadOnly = gpuRo;
+        t->_nmPixelFormat = nmFmt;
+        t->_desc = desc;
+        __atomic_store_n(&t->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+        return t;
+    };
+
+    // 1. Direct synchronous fallback (cpu_ptr == nullptr) must fail cleanly and restore Pending.
+    NMV2Texture *bad1 = makeUnmappable(0xDEAD0001ULL, YES, NM_FMT_BGRA8_UNORM, nil);
+    NMV2Texture *bad2 = makeUnmappable(0xDEAD0002ULL, YES, NM_FMT_BGRA8_UNORM, nil);
+    const uint64_t cpu0 = g_x1eLazyZeroCpuMaterializes.load(std::memory_order_relaxed);
+    const uint64_t gpu0 = g_x1eLazyZeroGpuMaterializes.load(std::memory_order_relaxed);
+    nm_v2_ensure_zero_initialized(bad1, nil, NO);
+    if (__atomic_load_n(&bad1->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE) != kNMV2LazyZeroPending ||
+        g_x1eLazyZeroCpuMaterializes.load(std::memory_order_relaxed) != cpu0 ||
+        g_x1eLazyZeroGpuMaterializes.load(std::memory_order_relaxed) != gpu0) {
+        bad1->_res.token_id = 0;
+        bad2->_res.token_id = 0;
+        return NO;
+    }
+
+    // 2. Mixed st != nil fallback failure (with valid GPU-encodable siblings) must roll back
+    //    every encodedGpu and remaining claimed root to Pending without incrementing counters.
+    MTLTextureDescriptor *gd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    gd.storageMode = MTLStorageModePrivate;
+    gd.usage = MTLTextureUsageRenderTarget;
+    NMV2Texture *goodA = (NMV2Texture *)[device newTextureWithDescriptor:gd];
+    NMV2Texture *goodB = (NMV2Texture *)[device newTextureWithDescriptor:gd];
+    if (!goodA || !goodB) {
+        bad1->_res.token_id = 0;
+        bad2->_res.token_id = 0;
+        return NO;
+    }
+    __atomic_store_n(&goodA->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+    __atomic_store_n(&goodB->_x1eNeedsZeroInit, kNMV2LazyZeroPending, __ATOMIC_RELEASE);
+    NSError *err1 = nil;
+    const int32_t rc1 = nm_v2_cb_prepare_lazy_zero_before_submit(
+        nil, st, @[goodA, bad1, goodB], nil, NO, 0ULL, &err1);
+    const uint8_t gaSt1 = __atomic_load_n(&goodA->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+    const uint8_t gbSt1 = __atomic_load_n(&goodB->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+    const uint8_t b1St1 = __atomic_load_n(&bad1->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+
+    // 3. st == nil CPU fallback failure must roll back both failing and subsequent claimed roots.
+    NSError *err2 = nil;
+    const int32_t rc2 = nm_v2_cb_prepare_lazy_zero_before_submit(
+        nil, nil, @[bad1, bad2], nil, NO, 0ULL, &err2);
+    const uint8_t b1St2 = __atomic_load_n(&bad1->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+    const uint8_t b2St2 = __atomic_load_n(&bad2->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+
+    // 4. Prefix GPU commit returning zFaulted = YES must roll back encodedGpu to Pending.
+    g_x1eHostTestLazyZeroFaultInject.store(1u, std::memory_order_release);
+    NSError *err3 = nil;
+    const int32_t rc3 = nm_v2_cb_prepare_lazy_zero_before_submit(
+        nil, st, @[goodA], nil, NO, 0ULL, &err3);
+    g_x1eHostTestLazyZeroFaultInject.store(0u, std::memory_order_release);
+    const uint8_t gaSt3 = __atomic_load_n(&goodA->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+
+    // 5. Prefix GPU fence wait failure (waitPrefixFence = YES) must roll back encodedGpu to Pending.
+    g_x1eHostTestLazyZeroFaultInject.store(2u, std::memory_order_release);
+    NSError *err4 = nil;
+    const int32_t rc4 = nm_v2_cb_prepare_lazy_zero_before_submit(
+        nil, st, @[goodA], nil, YES, 1000000ULL, &err4);
+    g_x1eHostTestLazyZeroFaultInject.store(0u, std::memory_order_release);
+    const uint8_t gaSt4 = __atomic_load_n(&goodA->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+
+    // 6. Compressed format texture must not be GPU A2D-cleared; with cpu_ptr == nullptr it must roll back.
+    MTLTextureDescriptor *bcD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                                                   width:64
+                                                                                  height:64
+                                                                               mipmapped:NO];
+    bcD.storageMode = MTLStorageModePrivate;
+    bcD.usage = MTLTextureUsageShaderRead;
+    NMV2Texture *bcRef = (NMV2Texture *)[device newTextureWithDescriptor:bcD];
+    BOOL compOk = NO;
+    if (bcRef) {
+        NMV2Texture *badComp = makeUnmappable(0xDEAD0003ULL, NO, bcRef->_nmPixelFormat, bcD);
+        NSError *err5 = nil;
+        const int32_t rc5 = nm_v2_cb_prepare_lazy_zero_before_submit(
+            nil, st, @[badComp], nil, NO, 0ULL, &err5);
+        const uint8_t bcSt = __atomic_load_n(&badComp->_x1eNeedsZeroInit, __ATOMIC_ACQUIRE);
+        badComp->_res.token_id = 0;
+        compOk = (rc5 == NM_V2_ERR_BACKEND && err5 != nil && bcSt == kNMV2LazyZeroPending);
+    }
+
+    const uint64_t cpu1 = g_x1eLazyZeroCpuMaterializes.load(std::memory_order_relaxed);
+    const uint64_t gpu1 = g_x1eLazyZeroGpuMaterializes.load(std::memory_order_relaxed);
+    bad1->_res.token_id = 0;
+    bad2->_res.token_id = 0;
+    __atomic_store_n(&goodA->_x1eNeedsZeroInit, kNMV2LazyZeroClean, __ATOMIC_RELEASE);
+    __atomic_store_n(&goodB->_x1eNeedsZeroInit, kNMV2LazyZeroClean, __ATOMIC_RELEASE);
+    return (rc1 == NM_V2_ERR_BACKEND && err1 != nil &&
+            gaSt1 == kNMV2LazyZeroPending && gbSt1 == kNMV2LazyZeroPending && b1St1 == kNMV2LazyZeroPending &&
+            rc2 == NM_V2_ERR_BACKEND && err2 != nil &&
+            b1St2 == kNMV2LazyZeroPending && b2St2 == kNMV2LazyZeroPending &&
+            rc3 == NM_V2_ERR_BACKEND && err3 != nil && gaSt3 == kNMV2LazyZeroPending &&
+            rc4 == NM_V2_ERR_TIMEOUT && err4 != nil && gaSt4 == kNMV2LazyZeroPending &&
+            compOk && cpu1 == cpu0 && gpu1 == gpu0) ? YES : NO;
+}""",
+    )
+    return text
+
 
 
 if __name__ == "__main__":
