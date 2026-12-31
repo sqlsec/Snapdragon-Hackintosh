@@ -1,10 +1,62 @@
 #include "X1EAudioPeriods.h"
 #include "X1ESoundWireDout.h"
+#include "X1EAudioBootPolicy.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
 using namespace x1e_audio;
+
+static void checkBootPolicyAndIdempotency()
+{
+    // Default boot mode is 3 (auto wait for ADSP PAS/GLINK + publishAudioService),
+    // while explicit x1e-audio=0 disables the worker and x1e-audio=1 keeps dormant manual mode.
+    static_assert(kDefaultBootMode == 3u, "default audio bootMode must be 3");
+    assert(resolveBootMode(false, 0u) == 3u);
+    assert(resolveBootMode(false, 1u) == 3u);
+    assert(resolveBootMode(true, 0u) == 0u);
+    assert(resolveBootMode(true, 1u) == 1u);
+    assert(resolveBootMode(true, 2u) == 2u);
+    assert(resolveBootMode(true, 3u) == 3u);
+    assert(resolveBootMode(true, 4u) == 4u);
+
+    assert(!shouldStartWorker(0u));
+    assert(shouldStartWorker(1u));
+    assert(shouldStartWorker(3u));
+
+    assert(!shouldAutoBringUp(0));
+    assert(!shouldAutoBringUp(1));
+    assert(shouldAutoBringUp(2));
+    assert(shouldAutoBringUp(3));
+    assert(!shouldAutoServe(2));
+    assert(shouldAutoServe(3));
+    assert(shouldAutoServe(4));
+
+    // Late ADSP PAS readiness retry only applies when initial wait timed out at stage -5.
+    assert(shouldRetryWaitForGlink(3, -5, false));
+    assert(shouldRetryWaitForGlink(2, -5, false));
+    assert(!shouldRetryWaitForGlink(1, -5, false));
+    assert(!shouldRetryWaitForGlink(3, -10, false));
+    assert(!shouldRetryWaitForGlink(3, -30, false));
+    assert(!shouldRetryWaitForGlink(3, -60, false));
+    assert(!shouldRetryWaitForGlink(3, 70, false));
+    assert(!shouldRetryWaitForGlink(3, -5, true));
+
+    // Legacy sysctl -w debug.x1e_audio_ctrl=50 (and other bring-up steps) must be 100% idempotent
+    // once serving (stage == 70 or servicePublished) or while audio is actively streaming.
+    assert(!shouldIgnoreBringUpStep(50u, 1, false, false, false));
+    assert(!shouldIgnoreBringUpStep(50u, -5, false, false, false));
+    assert(shouldIgnoreBringUpStep(50u, 70, false, false, false));
+    assert(shouldIgnoreBringUpStep(50u, 70, true, false, true));
+    assert(shouldIgnoreBringUpStep(50u, 70, false, true, true));
+    assert(shouldIgnoreBringUpStep(50u, 50, false, false, true));
+    assert(shouldIgnoreBringUpStep(10u, 70, false, false, true));
+    assert(shouldIgnoreBringUpStep(40u, 70, false, false, true));
+    // DOUT trial/restore (60/61) and empty stepReq (0) must never be suppressed as bring-up steps.
+    assert(!shouldIgnoreBringUpStep(0u, 70, true, true, true));
+    assert(!shouldIgnoreBringUpStep(60u, 70, true, false, true));
+    assert(!shouldIgnoreBringUpStep(61u, 70, true, false, true));
+}
 
 static void checkDout()
 {
@@ -113,6 +165,7 @@ static void checkClientCloseRefcount()
 
 int main()
 {
+    checkBootPolicyAndIdempotency();
     checkDout();
     checkSoundWireUniqueIdBinding();
     checkClientCloseRefcount();
