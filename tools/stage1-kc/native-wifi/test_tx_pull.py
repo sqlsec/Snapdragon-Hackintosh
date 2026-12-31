@@ -10,7 +10,7 @@ root = Path(__file__).resolve().parents[3]
 kc = root / "tools/stage1-kc"
 wifi = (kc / "native-wifi/X1EWifi.cpp").read_text()
 net = (kc / "native-display/X1EEthernet.cpp").read_text()
-patch = (root / "patches/xnu-x1e/0045-x1e-wifi-tcp-advisory.patch").read_text()
+patch = (root / "patches/xnu-x1e/0053-x1e-wifi-tcp-advisory.patch").read_text()
 added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
 assert added.count("x1e_wifi_notify(fqs->") == 2
 assert added.count("ret == CLASSQEQ_SUCCESS && pkt->pktsched_ptype == QP_MBUF") == 2
