@@ -514,14 +514,14 @@ static inline bool parseAv1CConfig(const uint8_t *p, uint32_t n, DecStreamConfig
     const uint32_t subsX  = (p[2] >> 3) & 1u;
     const uint32_t subsY  = (p[2] >> 2) & 1u;
     if (p[3] & 0xE0u) return fail("av1c_rsv");
-    if (prof != 0u || high != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
+    if (prof != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
         return fail("av1c_prof_lvl");
     if (cfg.width < 16u || cfg.height < 16u || cfg.width > 4096u || cfg.height > 2176u)
         return fail("av1c_dims");
 
     cfg.codedW     = (cfg.width + 15u) & ~15u;
     cfg.codedH     = (cfg.height + 15u) & ~15u;
-    cfg.bitDepth   = 8u;
+    cfg.bitDepth   = high ? 10u : 8u;
     cfg.hfiCodec   = 4u;
     cfg.hfiProfile = 0u;
     cfg.hfiLevel   = level;

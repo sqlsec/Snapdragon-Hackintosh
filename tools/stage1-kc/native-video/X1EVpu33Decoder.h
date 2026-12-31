@@ -34,7 +34,7 @@ struct DecOpenCfg {
     uint32_t activeH;
     uint32_t codedW;
     uint32_t codedH;
-    uint32_t bitDepth;    /* 8 or 10 (HEVC only) */
+    uint32_t bitDepth;    /* 8 for AVC, 8 or 10 for HEVC, VP9 and AV1 */
     uint32_t profile;     /* HFI U32_ENUM */
     uint32_t level;       /* HFI U32_ENUM */
     uint32_t tier;        /* HEVC only */
@@ -723,14 +723,18 @@ static int decCompleteFirstPscLocked(DecSession &s)
     if (!rc) rc = decPair(s.sid, X1E_HFI_PROP_LINEAR_STRIDE_SCANLINE, X1E_HFI_PORT_RAW,
                           (pixStride << 16) | s.sz1.scanline_y, (pixStride << 16) | s.sz1.scanline_uv);
     if (s.cfg.codec == X1E_HFI_CODEC_DEC_AV1 && !rc) {
-        const uint32_t uvScan32 = ((ph + 1u) / 2u + 31u) & ~31u;
-        const uint32_t metaYw   = (((pw + 31u) / 32u) + 63u) & ~63u;
-        const uint32_t metaYh   = (((ph + 7u) / 8u) + 15u) & ~15u;
-        const uint32_t metaUvw  = ((((pw / 2u) + 15u) / 16u) + 63u) & ~63u;
-        const uint32_t metaUvh  = ((((ph / 2u) + 7u) / 8u) + 15u) & ~15u;
+        // The compressed references: QC08C, tiles of 32x8, or QC10C, 48x4 with three samples in four bytes (Linux iris_hfi_gen2_command.c).
+        const bool ten = s.cfg.bitDepth == 10u;
+        const uint32_t tileW    = ten ? 48u : 32u, tileH = ten ? 4u : 8u, rows = ten ? 16u : 32u;
+        const uint32_t refPitch = ten ? ((pw * 4u + 2u) / 3u + 255u) & ~255u : s.sz1.stride;
+        const uint32_t uvW = (pw + 1u) / 2u, uvH = (ph + 1u) / 2u;
+        const uint32_t metaYw   = ((pw + tileW - 1u) / tileW + 63u) & ~63u;
+        const uint32_t metaYh   = ((ph + tileH - 1u) / tileH + 15u) & ~15u;
+        const uint32_t metaUvw  = ((uvW + tileW / 2u - 1u) / (tileW / 2u) + 63u) & ~63u;
+        const uint32_t metaUvh  = ((uvH + tileH - 1u) / tileH + 15u) & ~15u;
         const uint32_t ubwc[4] = {
-            (s.sz1.stride << 16) | s.sz1.scanline_y,
-            (s.sz1.stride << 16) | uvScan32,
+            (refPitch << 16) | ((ph + rows - 1u) & ~(rows - 1u)),
+            (refPitch << 16) | ((uvH + rows - 1u) & ~(rows - 1u)),
             (metaYw << 16) | metaYh,
             (metaUvw << 16) | metaUvh,
         };
@@ -893,7 +897,8 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
     const bool validDepth =
         (cfg.bitDepth == 8u) ||
-        ((cfg.codec == X1E_HFI_CODEC_DEC_HEVC || cfg.codec == X1E_HFI_CODEC_DEC_VP9) && cfg.bitDepth == 10u);
+        ((cfg.codec == X1E_HFI_CODEC_DEC_HEVC || cfg.codec == X1E_HFI_CODEC_DEC_VP9 ||
+          cfg.codec == X1E_HFI_CODEC_DEC_AV1) && cfg.bitDepth == 10u);
     if (cfg.activeW < 16u || cfg.activeH < 16u || cfg.codedW > 4096u || cfg.codedH > 2304u ||
         cfg.activeW > cfg.codedW || cfg.activeH > cfg.codedH || !validDepth) {
         return -22;
