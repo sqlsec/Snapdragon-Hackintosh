@@ -16,6 +16,9 @@ assert s.count('finishSubmit(false);') == 2
 assert s.count('rebuilt = buildImportMap(md, bytes, fRaw);') == 2
 assert 'if (rebuilt) pinnedBo->rawMap = rebuilt;' in s
 assert 'if (reclaimableImports) finishSubmit(ret == kIOReturnSuccess);' in s
+assert s.index('noteFence(ringIdx, fence);') < s.index('if (reclaimableImports) finishSubmit(ret == kIOReturnSuccess);')
+stop = between(s, 'void NativeAdrenoUserClient::stop(', 'void NativeAdrenoUserClient::releaseClientStorage(')
+assert stop.index('unregisterIdleClient();') < stop.index('cleanupAllBos();') < stop.index('releaseClientStorage();')
 code = r"""
 #include <cassert>
 #include <cstdio>
@@ -58,7 +61,7 @@ void absolutetime_to_nanoseconds(uint64_t n,uint64_t *p){*p=n;}
 struct IOMemoryDescriptor {
     uint64_t pa=4096;
     bool wire=true, mapped=true, failPrep=false,failMap=false,badPa=false,ro=false;
-    int preps=0;
+    int preps=0, releases=0;
     uint64_t getPhysicalSegment(uint64_t off,uint64_t *n,int){
         assert(wire); if(n)*n=4096; return badPa?0:pa+off;
     }
@@ -67,6 +70,7 @@ struct IOMemoryDescriptor {
         ++preps; wire=true; return 0;
     }
     void complete(int dir){assert(wire && !mapped && (dir==kIODirectionOut)==ro); wire=false;}
+    void release(){assert(!wire && !mapped && !releases); ++releases;}
 };
 static constexpr int kMaxClientBos=70;
 IOMemoryDescriptor mem[kMaxClientBos];
@@ -80,8 +84,35 @@ void x1eGpuUnmapClientPages(uint64_t iova,uint64_t) {
     auto &m=mem[iova>>12]; assert(m.mapped&&m.wire);m.mapped=false;
     if(onUnmap)onUnmap();
 }
-""" + between(s,'struct ClientBo {','struct DetachedBo {') + r"""
-struct NativeAdrenoUserClient {
+uint64_t gLiveAllocBytes, gContig2mLiveBytes;
+static IOMemoryDescriptor *deferred=nullptr;
+void x1eGpuUnmapClientPagesDeferred(uint64_t iova,uint64_t bytes,IOMemoryDescriptor *md,bool ro) {
+    assert(!deferred && md->wire && md->ro==ro && md==&mem[iova>>12]);
+    x1eGpuUnmapClientPages(iova,bytes);
+    deferred=md;
+}
+""" + between(s,'struct ClientBo {','} // namespace') + r"""
+struct IOService {};
+struct IOUserClient { bool start(IOService *p) { return p != nullptr; } };
+enum { kIOUserClientDefaultLockingKey=1, kIOUserClientDefaultLockingSetPropertiesKey=2,
+       kIOUserClientDefaultLockingSingleThreadExternalMethodKey=4, kOSBooleanFalse=0 };
+void IORWLockWrite(Lock *l) { IOLockLock(l); }
+void IORWLockUnlock(Lock *l) { IOLockUnlock(l); }
+struct NativeAdrenoUserClient : IOUserClient {
+    static inline Lock registry;
+    static inline Lock *sClientsLock=&registry;
+    static inline NativeAdrenoUserClient *sClientsHead=nullptr;
+    NativeAdrenoUserClient *fNextClient=nullptr;
+    bool fRegistered=false, fClosing=false, drained=false, cleaned=false;
+    Lock gate, *fGate=&gate;
+    int policy=0;
+    void setProperty(int key, int val) { assert(!fRegistered && !val); policy|=key; }
+    void drainFences() { assert(fClosing && !fRegistered && !gate.held && !registry.held); drained=true; }
+    void cleanupAllBos() { assert(drained && !fRegistered); cleaned=true; }
+    void terminate() { assert(cleaned); }
+    bool start(IOService *);
+    IOReturn clientClose();
+    static void sweepAllIdleClients(bool);
     Lock a,b,*fLock=&a,*fMemLock=&b;
     ClientBo bos[kMaxClientBos]{}, *fBos=bos;
     bool fNeedsRepin=false,fIsWindowServer=false;
@@ -90,7 +121,10 @@ struct NativeAdrenoUserClient {
     x1e_raw::State *fRaw=x1e_raw::State::create();
     ClientBo *findBoLocked(uint64_t h){assert(a.held);return &fBos[h-1];}
     void publishVa(bool){}
-""" + between(s,'    void accountUnmapLocked(ClientBo *bo);','    ClientBo *allocBoSlotLocked();') + '};\n' + between(s,'void NativeAdrenoUserClient::accountUnmapLocked(ClientBo *bo)','// VA dump (2026-12-04):') + r"""
+""" + between(s,'    void accountUnmapLocked(ClientBo *bo);','    ClientBo *allocBoSlotLocked();') + '};\n'
+code += between(s,'bool NativeAdrenoUserClient::start(', 'void NativeAdrenoUserClient::noteFence(')
+code += between(s,'IOReturn NativeAdrenoUserClient::clientClose()', 'ClientBo *NativeAdrenoUserClient::findBoLocked(')
+code += between(s,'void NativeAdrenoUserClient::accountUnmapLocked(ClientBo *bo)','// VA dump (2026-12-04):') + r"""
 NativeAdrenoUserClient c;
 void add(int i) {
     auto &m=mem[i];auto &bo=c.bos[i];
@@ -102,6 +136,11 @@ void add(int i) {
     assert(bo.writePage(0)==m.pa);
 }
 int main(){
+    IOService provider;
+    assert(!c.start(nullptr) && !c.fRegistered);
+    assert(c.start(&provider) && c.fRegistered && c.policy==7 && c.sClientsHead==&c);
+    c.registerIdleClient();
+    assert(!c.fNextClient);
     x1e_gpu::DualRingFenceState d; d.reset(0);
     uint32_t r0[2]{},r1[2]{};gCp.dualRing=&d;
     gCp.memptrs[0].cpu=r0;gCp.memptrs[1].cpu=r1;
@@ -127,7 +166,7 @@ int main(){
     x1e_raw::Batch batch{&a,1,&c.fRaw->ledger};
     batch.ledger->record(0,batch,1);
     add(1);
-    c.sweepIdleImports(false);
+    c.sweepAllIdleClients(false);
     if (gIdleUnpinTotal != 2) {
         fprintf(stderr, "FAIL: two idle dual-ring imports must be reclaimed\n");
         return 2;
@@ -158,17 +197,35 @@ int main(){
     assert(!c.ensureImportsPinned() && c.fMappedBos==69);
     c.finishSubmit(true);c.sweepIdleImports(true);
     assert(!c.fMappedBos && !c.fMappedBytes);
+    // A swept import still has a logical VA but no live pin. Final close
+    // releases it once. Only an active mapping can transfer its pin to #224.
+    DetachedBo retired{};
+    retired.md=&mem[0]; retired.bytes=4096; retired.imported=retired.mapped=true;
+    finalizeDetachedBo(retired);
+    assert(!deferred && mem[0].releases==1);
+    retired.md=&mem[69]; retired.iova=69*4096;
+    retired.prepared=retired.pinned=true;
+    finalizeDetachedBo(retired);
+    assert(deferred==retired.md && deferred->wire && !deferred->releases);
+    deferred->complete(kIODirectionInOut);
+    deferred->release();
+    deferred=nullptr;
     d.reset(0xfffffffe);d.onSubmit(0,0xffffffff);d.onSubmit(1,0);
     r0[1]=0xffffffff;r1[1]=0xfffffffe;assert(!x1eGpuRawReclaimReady());
     r1[1]=0;assert(x1eGpuRawReclaimReady());
+    assert(c.clientClose()==kIOReturnSuccess && c.cleaned && !c.sClientsHead);
     c.fRaw->release();assert(!allocs);
     track=false;NativeAdrenoUserClient single;
+    single.fMemLock=nullptr;
+    assert(single.start(&provider) && single.policy==7 && !single.fRegistered && !single.sClientsHead);
     auto &x=single.bos[0];x.inUse=x.imported=x.prepared=x.pinned=x.mapped=true;
-    x.handle=1;x.bytes=4096;x.md=&mem[0];mem[0].wire=mem[0].mapped=true;
+    IOMemoryDescriptor local;
+    x.handle=1;x.bytes=4096;x.md=&local;
     single.accountPinLocked(&x);
     single.sweepIdleImports(true);assert(x.pinned);
+    assert(single.clientClose()==kIOReturnSuccess && single.cleaned);
     single.fRaw->release();assert(!allocs);
-    puts("PASS dual-ring drain, wrap, sleep, delayed submit, retry, physical remap, RAW alias, batching and single ring");
+    puts("PASS registry/close order, deferred release, dual-ring drain, wrap, sleep, delayed submit, retry, physical remap, RAW alias, batching and single ring");
 }
 """
 with TemporaryDirectory() as temp:
