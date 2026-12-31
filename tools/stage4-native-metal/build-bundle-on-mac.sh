@@ -113,6 +113,7 @@ python3 "$WORK/prepare-pm4-sources.py" "$SRC/cpp/pm4-a740/src" "$OBJ/pm4"
 PM4_FLAGS=(
   "${COMMON_FLAGS[@]}"
   -std=c++20 -DNDEBUG
+  -I"$OBJ/pm4"
   -I"$SRC/schema/include"
   -I"$SRC/cpp/pm4-a740/include"
   -I"$SRC/cpp/pm4-a740/third_party/mesa-registers"
