@@ -8,6 +8,7 @@
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
+#include "X1EGpuDeferredRelease.h"
 #include "NativeAdrenoABI.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
@@ -412,13 +413,19 @@ private:
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
     bool     fIsWindowServer = false;
-    // The default lock of IOUserClient is off (see start). fGate keeps the part of it that is needed: every call that
-    // touches client state holds it shared, clientClose() holds it exclusively. Fence waits must not hold it.
+    // PR #219 (hardened): IOUserClient default locking is disabled in start() so WaitFence
+    // never blocks IOConnectMapMemory / externalMethod. fGate serializes client teardown
+    // (exclusive in beginClosing) against all client-state methods AND clientMemoryForType
+    // (shared); WaitFence and pre-submit waitFence never hold fGate.
     IORWLock *fGate = nullptr;
-    bool     fClosing = false;
-    uint64_t fLastFence[2] = {}; // newest fence of this client per ring, 0 = none
-    void noteFence(uint32_t ring, uint64_t fence);
-    void drainFences();
+    bool      fClosing = false;
+    x1e_gpu::ClientFenceTracker    fFenceTracker{};
+    x1e_gpu::ClientCloseDrainState fCloseDrain{};
+    x1e_gpu::ClientCloseDrainState fBosCleaned{};
+    void beginClosing();
+    void drainFencesOnce();
+    void cleanupAllBosOnce();
+    void releaseVaSlice();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
@@ -429,7 +436,7 @@ private:
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
     void cleanupAllBos();
     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
-    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args, X1ER1Pace *outPace);
 };
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
@@ -469,18 +476,21 @@ void NativeAdrenoGpuPublished::releaseRawState()
 
 void NativeAdrenoGpuPublished::stop(IOService *provider)
 {
+    x1eGpuShutdownReleaseQueue();
     releaseRawState();
     IOService::stop(provider);
 }
 
 void NativeAdrenoGpuPublished::free()
 {
+    x1eGpuShutdownReleaseQueue();
     releaseRawState();
     IOService::free();
 }
 
 void NativeAdrenoUserClient::free()
 {
+    releaseClientStorage();
     if (fRaw) {
         fRaw->release();
         fRaw = nullptr;
@@ -620,6 +630,7 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
         fIsWindowServer = (strncmp(pname, "WindowServer", 12) == 0);
     }
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
+    fFenceTracker.reset();
     fLock = IOLockAlloc();
     fGate = IORWLockAlloc();
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
@@ -673,29 +684,58 @@ bool NativeAdrenoUserClient::start(IOService *provider)
     return true;
 }
 
-void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
+void NativeAdrenoUserClient::beginClosing()
 {
-    uint64_t *slot = &fLastFence[ring ? 1 : 0];
-    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while ((!cur || static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
-           !__atomic_compare_exchange_n(slot, &cur, fence, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
+    if (!fGate)
+        return;
+    IORWLockWrite(fGate);
+    fClosing = true;
+    IORWLockUnlock(fGate);
 }
 
-// Waits until the GPU has finished everything this client submitted, so that its memory can go. fClosing is set, no new
-// submission can arrive. The slices stay below the 500 ms at which a wait resets the GPU; only the last one may do that.
-void NativeAdrenoUserClient::drainFences()
+// Waits once per client across both rings until all GPU work submitted by this client has retired
+// before unmapping BOs or recycling the VA slice. Skips immediately when the GPU is slumbering,
+// sleeping, or poisoned so client teardown never hangs or touches power-gated MMIO.
+void NativeAdrenoUserClient::drainFencesOnce()
 {
-    for (uint32_t ring = 0; ring < 2u; ++ring) {
-        const uint64_t fence = __atomic_load_n(&fLastFence[ring], __ATOMIC_RELAXED);
-        if (!fence) continue;
-        IOReturn ret = kIOReturnTimeout;
-        for (uint32_t slice = 0; slice < 8u && ret == kIOReturnTimeout; ++slice)
-            ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
-        if (ret != kIOReturnSuccess)
-            IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
-                  static_cast<unsigned long long>(fClientId), ring, static_cast<unsigned long long>(fence), ret);
-    }
+    if (!fLock)
+        return;
+    fCloseDrain.runOnce(
+        [&]() { IOLockLock(fLock); },
+        [&]() { IOLockUnlock(fLock); },
+        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
+        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
+        [&]() {
+            for (uint32_t ring = 0u; ring < 2u; ++ring) {
+                const uint64_t fence = fFenceTracker.fenceToDrainOnRing(
+                    ring, x1eGpuShouldDrainOnClientClose(), false, false, false);
+                if (!fence)
+                    continue;
+                IOReturn ret = kIOReturnTimeout;
+                for (uint32_t slice = 0u; slice < 8u && ret == kIOReturnTimeout; ++slice) {
+                    if (!x1eGpuShouldDrainOnClientClose())
+                        break;
+                    ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
+                }
+                if (ret != kIOReturnSuccess && x1eGpuShouldDrainOnClientClose()) {
+                    IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
+                          static_cast<unsigned long long>(fClientId), ring,
+                          static_cast<unsigned long long>(fence), ret);
+                }
+            }
+        });
+}
+
+void NativeAdrenoUserClient::releaseVaSlice()
+{
+    if (!gSliceLock)
+        return;
+    IOLockLock(gSliceLock);
+    const uint32_t idx = fSliceIdx;
+    fSliceIdx = 0u;
+    if (idx)
+        gSliceBitmap &= ~(1ULL << (idx - 1u));
+    IOLockUnlock(gSliceLock);
 }
 
 void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
@@ -864,7 +904,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
     if (!fLock || !fBos) return;
     const uint64_t cid = fClientId;
     for (;;) {
-        DetachedBo batch[64];
+        DetachedBo batch[8];
         uint32_t n = 0u;
         bool hasPinned = false;
         IOLockLock(fLock);
@@ -875,10 +915,10 @@ void NativeAdrenoUserClient::cleanupAllBos()
                 hasPinned = true;
                 continue;
             }
-            if (n < 64u) {
+            if (n < 8u) {
                 detachBoSlotLocked(&fBos[i], batch[n++]);
             }
-            if (n == 64u)
+            if (n == 8u)
                 break;
         }
         IOLockUnlock(fLock);
@@ -890,26 +930,37 @@ void NativeAdrenoUserClient::cleanupAllBos()
             IOSleep(1);
         }
     }
-    x1eGpuFlushPendingTlb();
+    x1eGpuFlushPendingTlb(true);
     unbindScanoutUbwcByClient(cid);
+}
+
+void NativeAdrenoUserClient::cleanupAllBosOnce()
+{
+    if (!fLock || !fBos)
+        return;
+    fBosCleaned.runOnce(
+        [&]() { IOLockLock(fLock); },
+        [&]() { IOLockUnlock(fLock); },
+        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
+        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
+        [&]() { cleanupAllBos(); });
 }
 
 void NativeAdrenoUserClient::stop(IOService *provider)
 {
-    cleanupAllBos();
-    releaseClientStorage();
+    beginClosing();
+    drainFencesOnce();
+    cleanupAllBosOnce();
+    releaseVaSlice();
+    // Keep fBos/fHandleIndex/fLock/fGate allocated until free() so a concurrent
+    // clientClose() or stop() never triggers a use-after-free.
     IOUserClient::stop(provider);
 }
 
-// Also used on init/attach/start failure, before publication to userspace.
+// Called from free() and on init/attach/start failure before publication to userspace.
 void NativeAdrenoUserClient::releaseClientStorage()
 {
-    if (fSliceIdx && gSliceLock) {
-        IOLockLock(gSliceLock);
-        gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u));
-        IOLockUnlock(gSliceLock);
-        fSliceIdx = 0;
-    }
+    releaseVaSlice();
     if (fBos) {
         IOFree(fBos, sizeof(ClientBo) * kMaxClientBos);
         fBos = nullptr;
@@ -926,13 +977,9 @@ void NativeAdrenoUserClient::releaseClientStorage()
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
-    if (fGate) {
-        IORWLockWrite(fGate);
-        fClosing = true;
-        IORWLockUnlock(fGate);
-        drainFences();
-    }
-    cleanupAllBos();
+    beginClosing();
+    drainFencesOnce();
+    cleanupAllBosOnce();
     terminate();
     return kIOReturnSuccess;
 }
@@ -957,7 +1004,7 @@ ClientBo *NativeAdrenoUserClient::findBoByTokenLocked(uint32_t token)
 {
     if (!token) return nullptr;
     for (uint32_t i = 0; i < kMaxClientBos; i++) {
-        if (fBos[i].inUse && fBos[i].cpuToken == token)
+        if (fBos[i].inUse && !fBos[i].pendingFree && fBos[i].cpuToken == token)
             return &fBos[i];
     }
     return nullptr;
@@ -968,10 +1015,20 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
 {
     if (!options || !memory) return kIOReturnBadArgument;
     *memory = nullptr;
+    if (!fGate) return kIOReturnNotOpen;
+
+    // Shared fGate read lock: runs concurrently with externalMethod and never waits on WaitFence,
+    // while serializing cleanly against clientClose()/stop() setting fClosing under write lock.
+    IORWLockRead(fGate);
+    if (fClosing) {
+        IORWLockUnlock(fGate);
+        return kIOReturnNotOpen;
+    }
 
     // M4.9 R2-1: RO 'STAT' shared status page (0x53544154)
     if (type == NativeAdrenoStatusPageMemoryType) {
         IOMemoryDescriptor *statMd = x1eGpuGetStatusPageMd();
+        IORWLockUnlock(fGate);
         if (!statMd) return kIOReturnNotReady;
         statMd->retain();
         *memory = statMd;
@@ -980,16 +1037,22 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
         return kIOReturnSuccess;
     }
 
+    if (!fLock || !fBos) {
+        IORWLockUnlock(fGate);
+        return kIOReturnNotOpen;
+    }
     IOLockLock(fLock);
     ClientBo *bo = findBoByTokenLocked(type);
     if (!bo || bo->imported || !bo->md) {
         IOLockUnlock(fLock);
+        IORWLockUnlock(fGate);
         return kIOReturnNotFound;
     }
     bo->md->retain();
     *memory = bo->md;
     *options = kIOMapCopybackCache;
     IOLockUnlock(fLock);
+    IORWLockUnlock(fGate);
     return kIOReturnSuccess;
 }
 
@@ -1022,16 +1085,23 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
 
 IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
-    // A fence wait uses no client state and may sleep for a whole GPU frame.
+    // A fence wait touches no mutable client state and may sleep for a full GPU frame.
     if (selector == NativeAdrenoMethodWaitFence)
-        return runAbiMethod(selector, args);
+        return runAbiMethod(selector, args, nullptr);
+    if (!fGate)
+        return kIOReturnNotOpen;
+    X1ER1Pace pace{};
     IORWLockRead(fGate);
-    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args);
+    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args, &pace);
     IORWLockUnlock(fGate);
+    // Run optional R1 pacing outside fGate so closing clients or writers are never delayed.
+    if (ret == kIOReturnSuccess && pace.limit)
+        x1eGpuPaceR1(pace);
     return ret;
 }
 
-IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                              X1ER1Pace *outPace)
 {
     switch (selector) {
     case NativeAdrenoMethodQuery: {
@@ -1528,8 +1598,15 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
             return kIOReturnBadArgument;
         if (waitFence) {
+            // Release fGate read lock across potentially long GPU fence waits so clientClose()
+            // never blocks waiting for a pre-submit fence wait, then re-check fClosing.
+            IORWLockUnlock(fGate);
             IOReturn wr = x1eGpuWaitFence(waitFence, waitTimeoutNs);
-            if (wr != kIOReturnSuccess) return wr;
+            IORWLockRead(fGate);
+            if (wr != kIOReturnSuccess)
+                return wr;
+            if (fClosing)
+                return kIOReturnNotOpen;
         }
         x1e_raw::ScratchLease scratch(fRaw);
         if (!scratch.data) {
@@ -1648,7 +1725,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                                      &ringIdx, writePas, writeCount, writesComplete,
                                      batch.count ? &batch : nullptr,
                                      fIsWindowServer ? nullptr : &pace);
-        if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
+        if (ret == kIOReturnSuccess)
+            fFenceTracker.recordSubmitOnRing(ringIdx, fence);
         releasePins();
         if (ret == kIOReturnSuccess) {
             scanWatchWrites(writePas, writeCount);
@@ -1657,8 +1735,9 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             out->fence = fence;
             args->structureOutputSize = sizeof(*out);
             __atomic_fetch_add(&gPerfSubmits, 1, __ATOMIC_RELAXED);
-            // Accepted and published. Pacing cannot alter success or the fence.
-            if (pace.limit) x1eGpuPaceR1(pace);
+            // Accepted and published. Pacing runs outside fGate in dispatchAbiMethod().
+            if (outPace && pace.limit)
+                *outPace = pace;
         }
         return ret;
     }
@@ -2286,73 +2365,84 @@ void x1eAdrenoServiceRefreshTelemetry()
 {
     NativeAdrenoGpuPublished *svc = gPublishedService;
     if (!svc) return;
-    X1EGpuIrqStats irq{};
-    X1EGpuDcvsStats dcvs{};
-    X1EGpuRecoveryStats rec{};
-    x1eGpuGetIrqStats(&irq);
-    x1eGmuGetDcvsStats(&dcvs);
-    x1eGpuGetRecoveryStats(&rec);
-    svc->setProperty("X1EGpuIrqEnabled", irq.enabled);
-    svc->setProperty("X1EGpuIrqTotal", irq.irqTotal, 64);
-    svc->setProperty("X1EGpuIrqFence", irq.irqFence, 64);
-    svc->setProperty("X1EGpuIrqWakes", irq.waitWakes, 64);
-    svc->setProperty("X1EGpuIrqTimeouts", irq.waitTimeouts, 64);
-    svc->setProperty("X1EGpuDcvsEnabled", dcvs.enabled);
-    svc->setProperty("X1EGpuOppIdx", dcvs.curOpp, 32);
-    svc->setProperty("X1EGpuFreqMHz", dcvs.curMHz, 32);
-    svc->setProperty("X1EGpuBwIdx", dcvs.curBwIdx, 32);
-    svc->setProperty("X1EGpuDcvsBusyPct", dcvs.busyPct, 32);
-    svc->setProperty("X1EGpuDcvsChanges", dcvs.changes, 64);
-    svc->setProperty("X1EGpuDcvsFailedVotes", dcvs.failedVotes, 64);
-    svc->setProperty("X1EGpuDcvsWakeBoosts", dcvs.wakeBoosts, 64);
-    svc->setProperty("X1EGpuRecoverEnabled", rec.enabled);
-    svc->setProperty("X1EGpuResets", rec.resets, 64);
-    svc->setProperty("X1EGpuRecoveryFailures", rec.failures, 64);
-    svc->setProperty("X1EGpuRecoveryEpoch", rec.recoveryEpoch, 32);
-    svc->setProperty("X1EGpuPoisoned", rec.poisoned);
-    svc->setProperty("X1EGpuStatusPageReady", rec.statusPageReady);
-    X1ER1Stats r1stats{};
-    x1eGpuGetR1Stats(&r1stats);
-    svc->setProperty("X1EGpuR1PaceMs", x1eGpuGetR1PaceMs(), 32);
-    svc->setProperty("X1EGpuR1Limit", x1eGpuGetR1DepthLimit(), 32);
-    svc->setProperty("X1EGpuR1Depth", r1stats.depth, 64);
-    svc->setProperty("X1EGpuR1Peak", r1stats.peak, 64);
-    svc->setProperty("X1EGpuR1Samples", r1stats.samples, 64);
-    svc->setProperty("X1EGpuR1DepthSum", r1stats.depthSum, 64);
-    svc->setProperty("X1EGpuR1PaceWaits", r1stats.waits, 64);
-    svc->setProperty("X1EGpuR1PaceUs", r1stats.us, 64);
-    svc->setProperty("X1EGpuR1PacePeakUs", r1stats.peakUs, 64);
-    svc->setProperty("X1EGpuR1PacePending", r1stats.pending, 64);
-    svc->setProperty("X1EGpuR1PaceChanged", r1stats.changed, 64);
-    X1ERawStats raw{};
-    x1eGpuGetRawStats(&raw);
-    svc->setProperty("X1EGpuRawEnabled", x1eGpuTracksRingDeps());
-    svc->setProperty("X1EGpuRawBatches", raw.batches, 64);
-    svc->setProperty("X1EGpuRawWaitFromR0", raw.fromR0, 64);
-    svc->setProperty("X1EGpuRawWaitFromR1", raw.fromR1, 64);
-    svc->setProperty("X1EGpuRawWaitUs", raw.us, 64);
-    svc->setProperty("X1EGpuRawErrors", raw.errors, 64);
-    svc->setProperty("X1EGpuRawLedgerFull", raw.diag.ledgerFull, 64);
-    svc->setProperty("X1EGpuRawCompareLimit", raw.diag.compareLimit, 64);
-    svc->setProperty("X1EGpuRawCompareFallback", raw.diag.compareFallback, 64);
-    svc->setProperty("X1EGpuRawCompareFallbackTimeout", raw.diag.compareFallbackTimeout, 64);
-    svc->setProperty("X1EGpuRawWaitTimeout", raw.diag.waitTimeout, 64);
-    svc->setProperty("X1EGpuRawWaitOther", raw.diag.waitOther, 64);
-    svc->setProperty("X1EGpuRawStateChanged", raw.diag.stateChanged, 64);
-    svc->setProperty("X1EGpuRawChase", raw.diag.chase, 64);
-    svc->setProperty("X1EGpuRawChaseBudget", raw.diag.chaseBudget, 64);
-    svc->setProperty("X1EGpuRawSpinLimit", raw.diag.spinLimit, 64);
-    svc->setProperty("X1EGpuRawTimeoutChased", raw.diag.timeoutChased, 64);
-    svc->setProperty("X1EGpuRawTimeoutProgress", raw.diag.timeoutProgress, 64);
-    svc->setProperty("X1EGpuRawTimeoutLoaded", raw.diag.timeoutLoaded, 64);
-    svc->setProperty("X1EGpuRawTimeoutArmed", raw.diag.timeoutArmed, 64);
-    svc->setProperty("X1EGpuRawKicks", raw.diag.kicks, 64);
-    svc->setProperty("X1EGpuRawSlices", raw.diag.slices, 64);
-    svc->setProperty("X1EGpuRawExtensions", raw.diag.extensions, 64);
-    svc->setProperty("X1EGpuRawExtendedSuccess", raw.diag.extendedSuccess, 64);
-    svc->setProperty("X1EGpuRawWaitPeakUs", raw.diag.waitPeakUs, 64);
-    svc->setProperty("X1EGpuRawProceeded", raw.diag.proceeded, 64);
-    svc->setProperty("X1EGpuRawPartialOrLegacy", raw.incomplete, 64);
+    char buf[256];
+    {
+        X1EGpuIrqStats irq{};
+        x1eGpuGetIrqStats(&irq);
+        svc->setProperty("X1EGpuIrqEnabled", irq.enabled);
+        svc->setProperty("X1EGpuIrqTotal", irq.irqTotal, 64);
+        svc->setProperty("X1EGpuIrqFence", irq.irqFence, 64);
+        svc->setProperty("X1EGpuIrqWakes", irq.waitWakes, 64);
+        svc->setProperty("X1EGpuIrqTimeouts", irq.waitTimeouts, 64);
+    }
+    {
+        X1EGpuDcvsStats dcvs{};
+        x1eGmuGetDcvsStats(&dcvs);
+        svc->setProperty("X1EGpuDcvsEnabled", dcvs.enabled);
+        svc->setProperty("X1EGpuOppIdx", dcvs.curOpp, 32);
+        svc->setProperty("X1EGpuFreqMHz", dcvs.curMHz, 32);
+        svc->setProperty("X1EGpuBwIdx", dcvs.curBwIdx, 32);
+        svc->setProperty("X1EGpuDcvsBusyPct", dcvs.busyPct, 32);
+        svc->setProperty("X1EGpuDcvsChanges", dcvs.changes, 64);
+        svc->setProperty("X1EGpuDcvsFailedVotes", dcvs.failedVotes, 64);
+        svc->setProperty("X1EGpuDcvsWakeBoosts", dcvs.wakeBoosts, 64);
+    }
+    {
+        X1EGpuRecoveryStats rec{};
+        x1eGpuGetRecoveryStats(&rec);
+        svc->setProperty("X1EGpuRecoverEnabled", rec.enabled);
+        svc->setProperty("X1EGpuResets", rec.resets, 64);
+        svc->setProperty("X1EGpuRecoveryFailures", rec.failures, 64);
+        svc->setProperty("X1EGpuRecoveryEpoch", rec.recoveryEpoch, 32);
+        svc->setProperty("X1EGpuPoisoned", rec.poisoned);
+        svc->setProperty("X1EGpuStatusPageReady", rec.statusPageReady);
+    }
+    {
+        X1ER1Stats r1stats{};
+        x1eGpuGetR1Stats(&r1stats);
+        svc->setProperty("X1EGpuR1PaceMs", x1eGpuGetR1PaceMs(), 32);
+        svc->setProperty("X1EGpuR1Limit", x1eGpuGetR1DepthLimit(), 32);
+        svc->setProperty("X1EGpuR1Depth", r1stats.depth, 64);
+        svc->setProperty("X1EGpuR1Peak", r1stats.peak, 64);
+        svc->setProperty("X1EGpuR1Samples", r1stats.samples, 64);
+        svc->setProperty("X1EGpuR1DepthSum", r1stats.depthSum, 64);
+        svc->setProperty("X1EGpuR1PaceWaits", r1stats.waits, 64);
+        svc->setProperty("X1EGpuR1PaceUs", r1stats.us, 64);
+        svc->setProperty("X1EGpuR1PacePeakUs", r1stats.peakUs, 64);
+        svc->setProperty("X1EGpuR1PacePending", r1stats.pending, 64);
+        svc->setProperty("X1EGpuR1PaceChanged", r1stats.changed, 64);
+    }
+    {
+        X1ERawStats raw{};
+        x1eGpuGetRawStats(&raw);
+        svc->setProperty("X1EGpuRawEnabled", x1eGpuTracksRingDeps());
+        svc->setProperty("X1EGpuRawBatches", raw.batches, 64);
+        svc->setProperty("X1EGpuRawWaitFromR0", raw.fromR0, 64);
+        svc->setProperty("X1EGpuRawWaitFromR1", raw.fromR1, 64);
+        svc->setProperty("X1EGpuRawWaitUs", raw.us, 64);
+        svc->setProperty("X1EGpuRawErrors", raw.errors, 64);
+        svc->setProperty("X1EGpuRawLedgerFull", raw.diag.ledgerFull, 64);
+        svc->setProperty("X1EGpuRawCompareLimit", raw.diag.compareLimit, 64);
+        svc->setProperty("X1EGpuRawCompareFallback", raw.diag.compareFallback, 64);
+        svc->setProperty("X1EGpuRawCompareFallbackTimeout", raw.diag.compareFallbackTimeout, 64);
+        svc->setProperty("X1EGpuRawWaitTimeout", raw.diag.waitTimeout, 64);
+        svc->setProperty("X1EGpuRawWaitOther", raw.diag.waitOther, 64);
+        svc->setProperty("X1EGpuRawStateChanged", raw.diag.stateChanged, 64);
+        svc->setProperty("X1EGpuRawChase", raw.diag.chase, 64);
+        svc->setProperty("X1EGpuRawChaseBudget", raw.diag.chaseBudget, 64);
+        svc->setProperty("X1EGpuRawSpinLimit", raw.diag.spinLimit, 64);
+        svc->setProperty("X1EGpuRawTimeoutChased", raw.diag.timeoutChased, 64);
+        svc->setProperty("X1EGpuRawTimeoutProgress", raw.diag.timeoutProgress, 64);
+        svc->setProperty("X1EGpuRawTimeoutLoaded", raw.diag.timeoutLoaded, 64);
+        svc->setProperty("X1EGpuRawTimeoutArmed", raw.diag.timeoutArmed, 64);
+        svc->setProperty("X1EGpuRawKicks", raw.diag.kicks, 64);
+        svc->setProperty("X1EGpuRawSlices", raw.diag.slices, 64);
+        svc->setProperty("X1EGpuRawExtensions", raw.diag.extensions, 64);
+        svc->setProperty("X1EGpuRawExtendedSuccess", raw.diag.extendedSuccess, 64);
+        svc->setProperty("X1EGpuRawWaitPeakUs", raw.diag.waitPeakUs, 64);
+        svc->setProperty("X1EGpuRawProceeded", raw.diag.proceeded, 64);
+        svc->setProperty("X1EGpuRawPartialOrLegacy", raw.incomplete, 64);
+    }
     svc->setProperty("X1EGpuRawReserve", __atomic_load_n(&gRawReserve,__ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuRawAllocErrors", __atomic_load_n(&gRawAllocErrors,__ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuRawInvalid", __atomic_load_n(&gRawInvalid,__ATOMIC_RELAXED), 64);
@@ -2366,85 +2456,85 @@ void x1eAdrenoServiceRefreshTelemetry()
     x1eGpuGetPtStats(&ptUsed, &ptMax, &ptL2Blocks);
     svc->setProperty("X1EGpuPtPagesUsed", ptUsed, 32);
     svc->setProperty("X1EGpuPtL2Blocks", ptL2Blocks, 64);
-    X1EGpuTlbStats tlbs{};
-    x1eGpuGetTlbStats(&tlbs);
-    char tb[256];
-    snprintf(tb, sizeof(tb),
-             "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM)",
-             tlbs.tlbVaEnabled ? 1u : 0u,
-             static_cast<unsigned long long>(tlbs.tlbVaCalls),
-             static_cast<unsigned long long>(tlbs.tlbVaPages),
-             static_cast<unsigned long long>(tlbs.tlbAllCount),
-             static_cast<unsigned long long>(tlbs.tlbSyncPolls),
-             static_cast<unsigned long long>(tlbs.tlbSyncMaxPolls),
-             tlbs.tlbBatchEnabled ? 1u : 0u,
-             static_cast<unsigned long long>(tlbs.batchFlushes),
-             static_cast<unsigned long long>(tlbs.batchDrained),
-             static_cast<unsigned long long>(tlbs.batchOverlapFlushes),
-             tlbs.pendingCount,
-             static_cast<unsigned long long>(tlbs.pendingBytes >> 20));
-    svc->setProperty("X1EGpuTlb", tb);
-
-    X1EGpuFuseInfo fi{};
-    x1eGmuGetFuseInfo(&fi);
-    char fb[224];
-    snprintf(fb, sizeof(fb),
-             "ok=%u raw=%#x bin=%u fuseMax=%u cmdDbMax=%u ocMax=%u effMax=%u tmCap=%d contig2m=%d",
-             fi.fuseReadOk ? 1u : 0u, fi.rawWord, fi.speedBin,
-             fi.fuseMaxOpp, fi.cmdDbMaxOpp, fi.ocMaxOpp, fi.effMaxOpp,
-             static_cast<int>(__atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED)),
-             __atomic_load_n(&gX1EGpuContig2mAlloc, __ATOMIC_RELAXED));
-    svc->setProperty("X1EGpuFuse", fb);
+    {
+        X1EGpuTlbStats tlbs{};
+        x1eGpuGetTlbStats(&tlbs);
+        snprintf(buf, sizeof(buf),
+                 "va=%u vaCalls=%llu vaPages=%llu all=%llu syncPolls=%llu maxPoll=%llu batch=%u bFlush=%llu bDrain=%llu bOvl=%llu pend=%u(%lluM)",
+                 tlbs.tlbVaEnabled ? 1u : 0u,
+                 static_cast<unsigned long long>(tlbs.tlbVaCalls),
+                 static_cast<unsigned long long>(tlbs.tlbVaPages),
+                 static_cast<unsigned long long>(tlbs.tlbAllCount),
+                 static_cast<unsigned long long>(tlbs.tlbSyncPolls),
+                 static_cast<unsigned long long>(tlbs.tlbSyncMaxPolls),
+                 tlbs.tlbBatchEnabled ? 1u : 0u,
+                 static_cast<unsigned long long>(tlbs.batchFlushes),
+                 static_cast<unsigned long long>(tlbs.batchDrained),
+                 static_cast<unsigned long long>(tlbs.batchOverlapFlushes),
+                 tlbs.pendingCount,
+                 static_cast<unsigned long long>(tlbs.pendingBytes >> 20));
+        svc->setProperty("X1EGpuTlb", buf);
+    }
+    {
+        X1EGpuFuseInfo fi{};
+        x1eGmuGetFuseInfo(&fi);
+        snprintf(buf, sizeof(buf),
+                 "ok=%u raw=%#x bin=%u fuseMax=%u cmdDbMax=%u ocMax=%u effMax=%u tmCap=%d contig2m=%d",
+                 fi.fuseReadOk ? 1u : 0u, fi.rawWord, fi.speedBin,
+                 fi.fuseMaxOpp, fi.cmdDbMaxOpp, fi.ocMaxOpp, fi.effMaxOpp,
+                 static_cast<int>(__atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED)),
+                 __atomic_load_n(&gX1EGpuContig2mAlloc, __ATOMIC_RELAXED));
+        svc->setProperty("X1EGpuFuse", buf);
+    }
     svc->setProperty("X1EGpuContig2mMiB",
                      __atomic_load_n(&gContig2mLiveBytes, __ATOMIC_RELAXED) >> 20, 64);
     if (X1EPlatformShared *shared = x1ePlatformShared())
         svc->setProperty("X1EScmCalls", __atomic_load_n(&shared->scmCallCount, __ATOMIC_RELAXED), 64);
-    char sb[256];
-    scanWatchFormat(sb, sizeof(sb), nullptr);
-    svc->setProperty("X1EScanoutSync", sb);
-
-    X1EGpuPreemptStats ps{};
-    x1eGpuGetPreemptStats(&ps);
-    char pb[256];
-    snprintf(pb, sizeof(pb),
-             "mode=%u active=%u dead=%u aperture=%#x/%#x r0=%llu r1=%llu trig=%llu comp=%llu nudge=%llu tmo=%llu cpSw=%llu lastUs=%u",
-             ps.mode, ps.active ? 1u : 0u, ps.dead ? 1u : 0u, ps.apertureAvail, ps.apertureRet,
-             static_cast<unsigned long long>(ps.ringSubmits[0]),
-             static_cast<unsigned long long>(ps.ringSubmits[1]),
-             static_cast<unsigned long long>(ps.triggers),
-             static_cast<unsigned long long>(ps.completions),
-             static_cast<unsigned long long>(ps.nudges),
-             static_cast<unsigned long long>(ps.timeouts),
-             static_cast<unsigned long long>(ps.irqCpSw),
-             ps.lastSwitchUs);
-    svc->setProperty("X1EGpuPreempt", pb);
-
-    x1e_gpu::X1EScanoutUbwcStats us{};
-    if (gScanoutUbwcLock) {
-        IOLockLock(gScanoutUbwcLock);
-        us = gScanoutUbwc.stats();
-        IOLockUnlock(gScanoutUbwcLock);
+    scanWatchFormat(buf, sizeof(buf), nullptr);
+    svc->setProperty("X1EScanoutSync", buf);
+    {
+        X1EGpuPreemptStats ps{};
+        x1eGpuGetPreemptStats(&ps);
+        snprintf(buf, sizeof(buf),
+                 "mode=%u active=%u dead=%u aperture=%#x/%#x r0=%llu r1=%llu trig=%llu comp=%llu nudge=%llu tmo=%llu cpSw=%llu lastUs=%u",
+                 ps.mode, ps.active ? 1u : 0u, ps.dead ? 1u : 0u, ps.apertureAvail, ps.apertureRet,
+                 static_cast<unsigned long long>(ps.ringSubmits[0]),
+                 static_cast<unsigned long long>(ps.ringSubmits[1]),
+                 static_cast<unsigned long long>(ps.triggers),
+                 static_cast<unsigned long long>(ps.completions),
+                 static_cast<unsigned long long>(ps.nudges),
+                 static_cast<unsigned long long>(ps.timeouts),
+                 static_cast<unsigned long long>(ps.irqCpSw),
+                 ps.lastSwitchUs);
+        svc->setProperty("X1EGpuPreempt", buf);
     }
-    char ub[192];
-    snprintf(ub, sizeof(ub), "en=%u active=%u binds=%llu unbinds=%llu lookups=%llu hits=%llu",
-             x1eGpuGetScanoutUbwcEnabled() ? 1u : 0u, us.activeCount,
-             static_cast<unsigned long long>(us.binds),
-             static_cast<unsigned long long>(us.unbinds),
-             static_cast<unsigned long long>(us.lookups),
-             static_cast<unsigned long long>(us.hits));
-    svc->setProperty("X1EGpuScanoutUbwc", ub);
-
-    X1EGpuSlumberStats ss{};
-    x1eGpuGetSlumberStats(&ss);
-    svc->setProperty("X1EGpuSlumberEntries", ss.entries, 64);
-    svc->setProperty("X1EGpuSlumberWakes", ss.wakes, 64);
-    svc->setProperty("X1EGpuGxPowered", ss.gxPowered);
+    {
+        x1e_gpu::X1EScanoutUbwcStats us{};
+        if (gScanoutUbwcLock) {
+            IOLockLock(gScanoutUbwcLock);
+            us = gScanoutUbwc.stats();
+            IOLockUnlock(gScanoutUbwcLock);
+        }
+        snprintf(buf, sizeof(buf), "en=%u active=%u binds=%llu unbinds=%llu lookups=%llu hits=%llu",
+                 x1eGpuGetScanoutUbwcEnabled() ? 1u : 0u, us.activeCount,
+                 static_cast<unsigned long long>(us.binds),
+                 static_cast<unsigned long long>(us.unbinds),
+                 static_cast<unsigned long long>(us.lookups),
+                 static_cast<unsigned long long>(us.hits));
+        svc->setProperty("X1EGpuScanoutUbwc", buf);
+    }
+    {
+        X1EGpuSlumberStats ss{};
+        x1eGpuGetSlumberStats(&ss);
+        svc->setProperty("X1EGpuSlumberEntries", ss.entries, 64);
+        svc->setProperty("X1EGpuSlumberWakes", ss.wakes, 64);
+        svc->setProperty("X1EGpuGxPowered", ss.gxPowered);
+    }
     uint32_t sc0 = 0u, sc1 = 0u;
     x1eGpuReadScacheRegs(&sc0, &sc1);
-    char lb[96];
-    snprintf(lb, sizeof(lb), "en=%u cntl0=%#x cntl1=%#x",
+    snprintf(buf, sizeof(buf), "en=%u cntl0=%#x cntl1=%#x",
              x1eGpuGetLlcc() ? 1u : 0u, sc0, sc1);
-    svc->setProperty("X1EGpuLlcc", lb);
+    svc->setProperty("X1EGpuLlcc", buf);
 }
 
 void x1eAdrenoServicePeriodicTelemetry()
