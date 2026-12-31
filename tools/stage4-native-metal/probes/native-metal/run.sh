@@ -7,8 +7,6 @@ WORK=$(cd "$WORK" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
-# Compile on the builder, run separately on the target with its installed driver.
-xcrun clang++ -std=c++17 -fobjc-arc -fsyntax-only "$probe/depth_stencil_mips.mm" "$probe/depth_mips_shader_read.mm"
 cp "$probe"/{air-test.cpp,pm-test.cpp,fence.cpp,pso.mm} .
 cp "$WORK/X1ESurfaceFence.hpp" "$WORK/X1EThreadgroup.hpp" "$WORK/X1EMipWrite.hpp" .
 xcrun clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$probe/../threadgroup_layout.cpp" -o layout
@@ -38,6 +36,7 @@ AIR_FLAGS=(
   -std=c++20 -DNM_AIR_HAS_MESA=1 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1
   -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
   -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
+  -I"$OBJ/air"
   -I"$SRC/cpp/air-to-nir/include"
   -I"$SRC/cpp/air-to-nir/src"
   -isystem "$MESA_SRC/include"

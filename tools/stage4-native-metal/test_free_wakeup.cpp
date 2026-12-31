@@ -45,7 +45,7 @@ int main()
     CHECK(rate(f, 0.004) < 121.5 && rate(1.0 / 90.0, 0.004) < 91.5);   // each display keeps its own rate
 
     Table<2> t;
-    int a = 0, b = 0, c = 0;
+    int a, b, c;
     Display *x = t.find(&a), *y = t.find(&b);
     CHECK(x && y && x != y && t.find(&a) == x && !t.find(&c) && !t.find(nullptr));
     std::puts("free wakeup: ok");
