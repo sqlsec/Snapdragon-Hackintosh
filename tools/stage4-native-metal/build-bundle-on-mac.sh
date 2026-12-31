@@ -14,6 +14,7 @@ case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
 esac
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-air-x185.patch,NativeMetal-x185.sha256} "$MAC_HOST":~/x1e-native-metal/
 # Optional Photos XR compatibility, off for the normal build.
 case "${X1E_PHOTOS_XR:-0}" in
   0) ;;

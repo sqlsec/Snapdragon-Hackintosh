@@ -1,6 +1,11 @@
 """在独立构建目录生成 X1E 的 AIR 编译单元，保留上游源文件和缓存格式。"""
 
 import argparse
+import hashlib
+import io
+import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 
 
@@ -24,20 +29,10 @@ def cache_source(text):
         text = replace_once(text, hashing, hashing + f"""
         if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;
         if (memmem({data}, {size}, "air.indirect_buffer", 19)) payload_hash[0] ^= 2;""")
-    for digest, header, payload, length in (
-        ("file_sha", "file_buf.data()", "payload.data()", "payload.size()"),
-        ("calc_sha", "raw_data", "raw_data + 128", "payload_bytes"),
-    ):
-        original = f"""    std::vector<uint8_t> auth_buf;
-    auth_buf.reserve(96 + {length});
-    put_bytes(auth_buf, {header}, 96);
-    put_bytes(auth_buf, {payload}, {length});
-    uint8_t {digest}[32]{{}};
-    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), {digest});"""
-        revised = f"""    uint8_t {digest}[32]{{}};
-    if (!x1e_air::digest({header}, 96, {payload}, {length}, {digest}))
-        return NM_AIR_CACHE_ERR_IO;"""
-        text = replace_once(text, original, revised)
+    for marker in ("file_buf.data(), 96, payload.data(), payload.size(), file_sha",
+                   "raw_data, 96, raw_data + 128, payload_bytes, calc_sha"):
+        text = replace_once(text, "nm::air::sha256_bytes_two_part(" + marker + ")",
+                            "x1e_air::digest(" + marker + ")")
     text = replace_once(
         text,
         """NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
@@ -68,7 +63,7 @@ def cache_source(text):
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
 
-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
         """    // Header must be exactly 128 bytes
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
@@ -103,7 +98,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
     if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
 
-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
     )
     text = replace_once(
         text,
@@ -162,6 +157,11 @@ def dynamic_threadgroup_source(text):
     push = "                        dyn_tg_base_lcs_.push_back(base_lc);"
     text = replace_once(text, push, push + "\n                        dyn_tg_indices_.push_back(arg.location_index);")
     fallback = "        const uint64_t extra_bytes = (dyn_count - 1ULL) * 4096ULL;"
+    begin = "        if (dyn_count >= 2ULL && opts_.bindless && entry_.stage == AirStage::Compute) {"
+    assert text.count(begin) == 1 and text.count(fallback) == 1
+    offset_table = text[text.index(begin):text.index(fallback)]
+    assert "256u + k * 4u" in offset_table
+    text = replace_once(text, offset_table, "")
     text = replace_once(text, fallback, """        if (auto *request = x1e_tg::current(); request && entry_.stage == AirStage::Compute) {
             uint32_t offsets[x1e_tg::slots]{}, total = 0;
             if (dyn_count > x1e_tg::slots || dyn_tg_indices_.size() != dyn_count ||
@@ -177,55 +177,6 @@ def dynamic_threadgroup_source(text):
         }
 """ + fallback)
     return '#include "../X1EThreadgroup.hpp"\n' + text
-
-
-def compute_mip_writes(text):
-    # A740 typed image stores target the descriptor's base level. Dynamic and
-    # non-zero LOD stores need one reflected table per direct compute texture.
-    text = '#include "../X1EMipWrite.hpp"\n' + text
-    member = "    bool uses_buffer_va_table_ = false;"
-    text = replace_once(text, member, member + """
-    x1e_mip::Layout mipWrites_{};
-    uint8_t mipOrder_[x1e_mip::textures]{};""")
-    anchor = "        out.status = NM_AIR_OK;\n        out.nir = b_.shader;\n        out.meta = std::move(meta_);\n        return out;\n    }\n\nprivate:"
-    text = replace_once(text, anchor, """        for (uint32_t i = 0; i < mipWrites_.count; ++i) {
-            NmAirBinding mb{};
-            mb.kind = x1e_mip::binding;
-            mb.access = NM_AIR_ACCESS_WRITE;
-            mb.metal_index = mipOrder_[i];
-            mb.desc_set = stage_desc_set();
-            mb.desc_slot = mipWrites_.base[mb.metal_index];
-            mb.buffer_size = x1e_mip::levels;
-            std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
-            meta_.bindings.push_back(mb);
-        }
-
-""" + anchor)
-    return replace_once(text, "                nir_def *h = make_tex_bindless_handle(tex_ptr);", """
-                nir_def *h;
-                uint64_t level = 0;
-                if (entry_.stage == AirStage::Compute && tex_ptr.kind == PtrKind::Texture &&
-                    tex_ptr.desc_slot == 32u + tex_ptr.metal_index &&
-                    !(eval_const_u64(lod, level) && level == 0)) {
-                    const uint32_t t = tex_ptr.metal_index;
-                    if (t >= x1e_mip::textures) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid compute mip texture index");
-                    }
-                    if (!mipWrites_.base[t]) {
-                        const uint32_t i = mipWrites_.count;
-                        if (!mipWrites_.append(t, x1e_mip::slot(i), x1e_mip::levels)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid compute mip layout");
-                        }
-                        mipOrder_[i] = static_cast<uint8_t>(t);
-                    }
-                    meta_.uses_bindless = true;
-                    nir_def *mip = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, x1e_mip::levels - 1));
-                    h = make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, mip, mipWrites_.base[t]));
-                    lod = nir_imm_int(&b_, 0);
-                } else {
-                    h = make_tex_bindless_handle(tex_ptr);
-                }""")
-
 
 
 def math_intrinsics(text):
@@ -287,25 +238,6 @@ def math_intrinsics(text):
             const int64_t top = int64_t((uint64_t(1) << (bs - 1)) - 1);
             out.ssa = nir_ior(&b_, nir_iand(&b_, a0(), nir_imm_intN_t(&b_, top, bs)),
                               nir_iand(&b_, a1(), nir_imm_intN_t(&b_, ~top, bs)));
-            return true;
-        }
-        // The sine is the value, the cosine goes through the pointer.
-        if (starts_with(op, "air.sincos.") && a0() && args.size() >= 2 && args[1].is_ptr) {
-            out.ssa = nir_fsin(&b_, a0());
-            AirVal cosine;
-            cosine.type_id = inst.type_id;
-            cosine.ssa = nir_fcos(&b_, a0());
-            return lower_store(args[1].ptr, cosine, a0()->bit_size / 8);
-        }
-        const bool sinpi = starts_with(op, "air.sinpi."), cospi = starts_with(op, "air.cospi."), tanpi = starts_with(op, "air.tanpi.");
-        if ((sinpi || cospi || tanpi) && a0() && a0()->bit_size <= 32) {
-            const uint32_t bs = a0()->bit_size;
-            nir_def *x = bs == 32 ? a0() : nir_f2f32(&b_, a0());
-            // Whole turns go first, while they are exact.
-            x = nir_fsub(&b_, x, nir_fmul_imm(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, x, 0.5)), 2.0));
-            nir_def *a = nir_fmul_imm(&b_, x, 3.1415926535897932);
-            nir_def *r = sinpi ? nir_fsin(&b_, a) : cospi ? nir_fcos(&b_, a) : nir_fdiv(&b_, nir_fsin(&b_, a), nir_fcos(&b_, a));
-            out.ssa = bs == 32 ? r : nir_f2fN(&b_, r, bs);
             return true;
         }
         const bool asinh = starts_with(op, "air.asinh."), acosh = starts_with(op, "air.acosh."), atanh = starts_with(op, "air.atanh.");
@@ -427,131 +359,58 @@ def lowering_source(text):
     text = memory_tables(text)
     text = math_intrinsics(text)
     text = narrow_simdgroups(text)
-    text = compute_mip_writes(text)
     text = dynamic_threadgroup_source(text)
-    text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const bool dynamic = raw_arg.fc_pred_global_val_id != UINT32_MAX ||
-                                 raw_arg.location_index_global_val_id != UINT32_MAX ||
-                                 raw_arg.array_length_global_val_id != UINT32_MAX;
-            AirArgMeta resolved;
-            if (dynamic)
-                resolved = raw_arg;
-            AirArgMeta &arg = resolved;""")
-    text = replace_once(text, "const uint32_t vid = fn.arg_value_ids[arg.arg_index];\n"
-                        "            const uint32_t tid = fn.arg_type_ids[arg.arg_index];",
-                        "const uint32_t vid = fn.arg_value_ids[raw_arg.arg_index];\n"
-                        "            const uint32_t tid = fn.arg_type_ids[raw_arg.arg_index];")
-    text = replace_once(text, "bind_single_entry_arg(arg, tid, explicit_frag_vars,",
-                        "bind_single_entry_arg(dynamic ? resolved : raw_arg, tid, explicit_frag_vars,")
-    text = replace_once(text, """        std::string op = name;
-        if (starts_with(op, "air.fast_")) {
-            op = "air." + op.substr(9);
-        }""", """        std::string normalized;
-        if (starts_with(name, "air.fast_")) {
-            normalized.reserve(name.size() - 5);
-            normalized.assign("air.").append(name, 9, std::string::npos);
-        }
-        const std::string &op = normalized.empty() ? name : normalized;""")
-    return replace_once(text, 'std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");',
-                        '''std::to_string(arg.arg_index) + " (" + arg.arg_name + ")" +
-                                " phase=AIR-entry kind=" + std::to_string(static_cast<unsigned>(arg.kind)) +
-                                " type=" + arg.type_name + " addrspace=" + std::to_string(arg.address_space) +
-                                " size=" + std::to_string(arg.type_size) + " access=" + std::to_string(arg.access));''')
+    # Only compute encoders initialize slot 31 in the local descriptor contract.
+    guard = "        if ((p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||"
+    assert text.count(guard) == 2
+    text = text.replace(guard, guard.replace("if ((", "if (entry_.stage == AirStage::Compute && ("))
+    # Yoga binds descriptors by fixed slots. Densified scalar slots, inline ST6 UBOS
+    # and TP-pointer promotion also require the newer PM4 and frontend wiring.
+    for feature in ("can_compact_bindless_slots", "can_promote_argbuf_tp_in_stage", "can_use_direct_st6_ubo"):
+        anchor = "    bool " + feature + "() const {"
+        text = replace_once(text, anchor, anchor + "\n        return false; // X1E fixed descriptor contract")
+    # Keep the upstream three-pass binding. Avoid copying unchanged metadata.
+    text = replace_once(text, "            AirArgMeta arg;", "            const AirArgMeta *arg;")
+    text = replace_once(text, "        std::vector<ResolvedEntryArg> resolved_args;", """
+        std::vector<AirArgMeta> changed;
+        changed.reserve(entry_.inputs.size());
+        std::vector<ResolvedEntryArg> resolved_args;""")
+    text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const bool needs_copy =
+                raw_arg.fc_pred_global_val_id != UINT32_MAX ||
+                raw_arg.location_index_global_val_id != UINT32_MAX ||
+                raw_arg.array_length_global_val_id != UINT32_MAX ||
+                (raw_arg.kind == AirArgKind::Buffer && raw_arg.address_space == 2 &&
+                 !(raw_arg.access & NM_AIR_ACCESS_WRITE) && raw_arg.buffer_size == 0u);
+            if (needs_copy) changed.push_back(raw_arg);
+            const AirArgMeta &arg = needs_copy ? changed.back() : raw_arg;""")
+    first = text.index("            if (arg.fc_pred_global_val_id", text.index("const bool needs_copy ="))
+    last = text.index("            uint8_t pass = 0u;", first)
+    span = text[first:last]
+    for field in ("unused", "location_index", "has_location_index", "array_length", "buffer_size"):
+        span = span.replace("arg." + field + " = ", "changed.back()." + field + " = ")
+    text = text[:first] + span + text[last:]
+    text = replace_once(text, "ResolvedEntryArg{std::move(arg), vid, tid, pass}",
+                        "ResolvedEntryArg{&arg, vid, tid, pass}")
+    text = replace_once(text, "bind_single_entry_arg(ra.arg, ra.tid,", "bind_single_entry_arg(*ra.arg, ra.tid,")
+    assert "std::string normalized;" in text and "phase=AIR-entry" in text
+    return text
 
 
 def cabi_source(text):
-    text = replace_once(text, "v59-x1e-ro-tex-unroll4-t2-fp32div+mesa-",
-                        "v59-x1e-ro-tex-unroll4-t2-fp32div-mipw+mesa-")
-    anchor = """    nm::air::AirModule mod;
-    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {"""
-    replacement = """    struct X1EFcCache {
-        std::mutex mu;
-        std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
-    };
-    static X1EFcCache &fc_cache = *new X1EFcCache();
-    uint8_t bc_digest[32]{};
-    (void)x1e_air::digest(bc_ptr, bc_size, nullptr, 0, bc_digest);
-    std::string fc_key;
-    fc_key.reserve(32 + sizeof(size_t) + 64);
-    fc_key.append(reinterpret_cast<const char *>(bc_digest), 32);
-    fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
-    if (function_name) fc_key.append(function_name);
-    {
-        std::lock_guard<std::mutex> lk(fc_cache.mu);
-        auto it = fc_cache.map.find(fc_key);
-        if (it != fc_cache.map.end()) {
-            const auto &vec = it->second;
-            if (vec.empty()) return NM_AIR_OK;
-            auto *cached_arr = static_cast<NmAirFuncConstInfo *>(
-                std::calloc(vec.size(), sizeof(NmAirFuncConstInfo)));
-            if (!cached_arr) return NM_AIR_ERR_OUT_OF_MEMORY;
-            std::memcpy(cached_arr, vec.data(), vec.size() * sizeof(NmAirFuncConstInfo));
-            *out_fcs = cached_arr;
-            *out_count = static_cast<uint32_t>(vec.size());
-            return NM_AIR_OK;
-        }
-    }
-
-    nm::air::AirModule mod;
-    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {"""
-    text = replace_once(text, anchor, replacement)
-
-    tail_anchor = """    if (mod.func_constants.empty()) {
-        return NM_AIR_OK;
-    }
-
-    auto *arr = static_cast<NmAirFuncConstInfo *>(
-        std::calloc(mod.func_constants.size(), sizeof(NmAirFuncConstInfo)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
-
-    for (size_t i = 0; i < mod.func_constants.size(); ++i) {
-        const auto &fc = mod.func_constants[i];
-        arr[i].index = fc.index;
-        arr[i].type = nm::air::encode_air_fc_type_str(fc.type_name);
-        arr[i].required = fc.required ? 1u : 0u;
-        arr[i].specialized = 0u;
-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", fc.user_name.c_str());
-    }
-
-    *out_fcs = arr;
-    *out_count = static_cast<uint32_t>(mod.func_constants.size());
-    return NM_AIR_OK;"""
-    tail_replacement = """    std::vector<NmAirFuncConstInfo> built(mod.func_constants.size());
-    for (size_t i = 0; i < mod.func_constants.size(); ++i) {
-        const auto &fc = mod.func_constants[i];
-        built[i].index = fc.index;
-        built[i].type = nm::air::encode_air_fc_type_str(fc.type_name);
-        built[i].required = fc.required ? 1u : 0u;
-        built[i].specialized = 0u;
-        std::snprintf(built[i].name, sizeof(built[i].name), "%s", fc.user_name.c_str());
-    }
-    {
-        std::lock_guard<std::mutex> lk(fc_cache.mu);
-        if (fc_cache.map.size() >= 512u) fc_cache.map.clear();
-        fc_cache.map.emplace(std::move(fc_key), built);
-    }
-    if (built.empty()) {
-        return NM_AIR_OK;
-    }
-
-    auto *arr = static_cast<NmAirFuncConstInfo *>(
-        std::calloc(built.size(), sizeof(NmAirFuncConstInfo)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
-    std::memcpy(arr, built.data(), built.size() * sizeof(NmAirFuncConstInfo));
-
-    *out_fcs = arr;
-    *out_count = static_cast<uint32_t>(built.size());
-    return NM_AIR_OK;"""
-    includes = "#include <mutex>\n#include <unordered_map>\n#include <vector>\n"
-    return includes + replace_once(text, tail_anchor, tail_replacement)
+    assert "fc_cache.map.size() >= 512u" in text
+    return replace_once(text, "    return sRev.c_str();", """
+    static const std::string sYogaRev = sRev + "+x1e-air349-memtable-simd32-shortloops1";
+    return sYogaRev.c_str();""")
 
 
 def bitcode_reader_source(text):
-    fn_anchor = "    bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {"
-    sw_anchor = """                    case BLK_FUNCTION:
-                        return parse_function_block(saw, sub_end, e);
-                    default:
-                        // PARAMATTR, PARAMATTR_GROUP, VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST
-                        return true;"""
+    # AIR 349bfcf already dispatches the module-level symbol table, but
+    # its reader accepts only inline name bytes. Keep the Yoga parser for
+    # both inline and blob names without adding a duplicate switch case.
+    if text.count("case BLK_VALUE_SYMTAB:") != 1 or "return parse_value_symtab_block(saw, sub_end, e);" not in text:
+        raise ValueError("AIR import lacks the module-level value symbol table parser")
+    start = text.index("    bool parse_value_symtab_block(")
+    end = text.index("    bool parse_module_block(", start)
     vst_helper = """    bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         return walk_block(
             BLK_VALUE_SYMTAB, abbrev_w, end_pos,
@@ -598,39 +457,89 @@ def bitcode_reader_source(text):
     }
 
 """
-    sw_repl = """                    case BLK_FUNCTION:
-                        return parse_function_block(saw, sub_end, e);
-                    case BLK_VALUE_SYMTAB:
-                        return parse_value_symtab_block(saw, sub_end, e);
-                    default:
-                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
-                        return true;"""
-    text = replace_once(text, fn_anchor, vst_helper + fn_anchor)
-    # FUNC_CODE_DEBUG_LOC is 35. ANGLE's shaders come with debug locations.
-    text = replace_once(text, "if (rec.code == 32 || rec.code == 33 ||", "if (rec.code == 32 || rec.code == 33 || rec.code == 35 ||")
-    text = replace_once(text, sw_anchor, sw_repl)
-    return text
+    return text[:start] + vst_helper + text[end:]
+
+
+# Use the same static transport, PM4 and frontend as the mainline build. Only
+# AIR compilation inputs come from this independent, immutable source revision.
+AIR_REV = "349bfcfeed21fd55cd4c430c852b0ff76539a725"
+
+
+def stage_air(source, scratch):
+    tools = Path(__file__).resolve().parent
+    # On the builder the two files are copied next to this script, independently
+    # of any stale files under the shared prepare-sources patches directory.
+    patches = tools if (tools / "NativeMetal-air-x185.patch").is_file() else tools / "patches"
+    archive = subprocess.check_output(
+        ["git", "-C", str(source.parents[2]), "archive", "--format=tar", AIR_REV, "--",
+         "cpp/air-to-nir/include", "cpp/air-to-nir/src"])
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            path = scratch / member.name
+            if not member.isfile() or not path.resolve().is_relative_to(scratch.resolve()):
+                raise ValueError("Unexpected AIR archive entry")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(tar.extractfile(member).read())
+    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(patches / "NativeMetal-air-x185.patch")],
+                   cwd=scratch, check=True)
+    expected = dict(line.split("  ", 1)[::-1] for line in (patches / "NativeMetal-x185.sha256").read_text().splitlines())
+    actual = {p.relative_to(scratch).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in scratch.rglob("*") if p.is_file()}
+    if not expected or expected != actual:
+        raise ValueError("AIR source digest mismatch")
+    return scratch / "cpp/air-to-nir"
+
+
+def pipeline_source(text, main):
+    # Reuse the exact short-loop passes staged by prepare-sources. Keep the
+    # X1-85 instruction budget check ahead of the actual unroll operation.
+    first = main.index("bool canonicalize_first_iteration_loops(nir_shader *nir) {")
+    end = main.index("bool run_frontend_nir_passes(", first)
+    anchor = "bool run_frontend_nir_passes("
+    text = replace_once(text, anchor, main[first:end] + anchor)
+    text = replace_once(text, "        ir3_nir_cap_icache_loop_unroll(nir);", """        progress |= canonicalize_first_iteration_loops(nir);
+        unroll_short_loops_over_local_arrays(nir);
+        ir3_nir_cap_icache_loop_unroll(nir);""")
+    return replace_once(text, "            promote_fp16_subnormal_chains(s);", """
+            // Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
+            const char *opt_out = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+            if (!opt_out || !opt_out[0] || opt_out[0] == '0')
+                promote_fp16_subnormal_chains(s);""")
 
 
 def prepare(source, output):
     if source.resolve() == output.resolve():
         raise ValueError("请使用独立输出目录")
     output.mkdir(parents=True, exist_ok=True)
-    for name, transform in (("air_to_nir.cpp", lowering_source),
-                            ("air_to_nir_cabi.cpp", cabi_source),
-                            ("air_cache.cpp", cache_source),
-                            ("mtlb_parser.cpp", parser_source),
-                            ("bitcode_reader.cpp", bitcode_reader_source)):
-        text = transform((source / name).read_text())
-        if name not in ("air_to_nir.cpp", "bitcode_reader.cpp"):
-            text = replace_once(text, '#include "air_to_nir/mtlb_parser.hpp"',
-                                '#include "air_to_nir/mtlb_parser.hpp"\n#include "X1EAirDigest.hpp"')
-        (output / name).write_text(text)
-    header_in = source.parent / "include" / "air_to_nir" / "air_cache_cabi.h"
-    if header_in.is_file():
-        header_out = output / "air_to_nir" / "air_cache_cabi.h"
-        header_out.parent.mkdir(parents=True, exist_ok=True)
-        header_out.write_text(cache_header_source(header_in.read_text()))
+    with tempfile.TemporaryDirectory() as work:
+        air = stage_air(source.resolve(), Path(work))
+        for name, transform in (("air_to_nir.cpp", lowering_source),
+                                ("air_to_nir_cabi.cpp", cabi_source),
+                                ("air_cache.cpp", cache_source),
+                                ("mtlb_parser.cpp", parser_source),
+                                ("bitcode_reader.cpp", bitcode_reader_source)):
+            text = transform((air / "src" / name).read_text())
+            if name not in ("air_to_nir.cpp", "bitcode_reader.cpp"):
+                text = replace_once(text, '#include "air_to_nir/mtlb_parser.hpp"',
+                                    '#include "air_to_nir/mtlb_parser.hpp"\n#include "X1EAirDigest.hpp"')
+            (output / name).write_text(text)
+        for name in ("air_metadata.cpp", "air_imageblock.inc", "air_to_nir_internal.hpp"):
+            (output / name).write_bytes((air / "src" / name).read_bytes())
+        pipeline = pipeline_source((air / "src/ir3_pipeline.cpp").read_text(), (source / "ir3_pipeline.cpp").read_text())
+        (output / "ir3_pipeline.cpp").write_text(pipeline)
+        headers = output / "air_to_nir"
+        headers.mkdir(exist_ok=True)
+        for header in (air / "include/air_to_nir").iterdir():
+            text = header.read_text()
+            if header.name == "air_cache_cabi.h":
+                text = cache_header_source(text)
+            elif header.name == "air_to_nir.hpp":
+                # Match the Yoga compile budget for HEIC preview.
+                text = replace_once(text, "kIr3PostFinalizeBlockDefLimit = 67108864ull;",
+                                    "kIr3PostFinalizeBlockDefLimit = 50331648ull;")
+            (headers / header.name).write_text(text)
 
 
 if __name__ == "__main__":

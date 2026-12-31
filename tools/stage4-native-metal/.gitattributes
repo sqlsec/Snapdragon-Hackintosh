@@ -8,3 +8,5 @@ prepare-sources-on-mac.sh text eol=lf
 patches/NativeMetal-x1e-compat.patch text eol=lf -whitespace
 patches/NativeMetal-x1e-fix-*.patch text eol=lf -whitespace
 probes/native-metal/* text eol=lf
+patches/NativeMetal-air-x185.patch text eol=lf -whitespace
+patches/NativeMetal-x185.sha256 text eol=lf

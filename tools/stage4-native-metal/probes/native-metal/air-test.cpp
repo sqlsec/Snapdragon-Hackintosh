@@ -1145,6 +1145,16 @@ int main() {
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
     return 0;
 #else
+    // The ordinary A740 synthetic tests below bypass the C ABI entry point.
+    for (uint32_t id : {UINT32_C(0x43050c01), NM_AIR_CHIP_ADRENO_740, NM_AIR_CHIP_ADRENO_750}) {
+        NmAirCompiler *c = nullptr;
+        if (nm_air_compiler_create(id, &c) != NM_AIR_OK || !c || !nm_air_compiler_has_mesa_backend(c)) {
+            std::fprintf(stderr, "[FAIL] AIR compiler init 0x%x\n", id);
+            return 1;
+        }
+        nm_air_compiler_destroy(c);
+        std::printf("[PASS] AIR compiler init 0x%x\n", id);
+    }
     struct fd_dev_id dev_id{};
     dev_id.chip_id = NM_AIR_CHIP_ADRENO_740;
     const struct fd_dev_info *info = fd_dev_info_raw(&dev_id);
