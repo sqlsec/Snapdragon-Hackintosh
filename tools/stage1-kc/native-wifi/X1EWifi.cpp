@@ -1129,15 +1129,66 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
     }
     return mbuf_copydata(m, offset, length, destination) ? -5 : 0;
 }
-void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
+// One pull thread produces, one radio worker releases. Count references
+// before publication so a completion can never race the increment.
+static uint32_t txOutstanding, txWaiting, txPeak, txPauses, txResumes;
+static uint32_t txLimit = 128;
+static unsigned ethRoom()
+{
+    unsigned used = __atomic_load_n(&txOutstanding, __ATOMIC_SEQ_CST);
+    if (used >= txLimit) {
+        // Arm before rechecking: a concurrent drain either sees the waiter
+        // or publishes the freed capacity to this second load.
+        __atomic_store_n(&txWaiting, 1u, __ATOMIC_SEQ_CST);
+        used = __atomic_load_n(&txOutstanding, __ATOMIC_SEQ_CST);
+        if (used >= txLimit) {
+            __atomic_add_fetch(&txPauses, 1u, __ATOMIC_RELAXED);
+            return 0;
+        }
+    }
+    return txLimit - used;
+}
+static bool ethShouldResume()
+{
+    return __atomic_load_n(&txWaiting, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&txOutstanding, __ATOMIC_SEQ_CST) <= txLimit / 2u &&
+           __atomic_exchange_n(&txWaiting, 0u, __ATOMIC_SEQ_CST);
+}
+static void ethAccount()
+{
+    const uint32_t n = __atomic_add_fetch(&txOutstanding, 1u, __ATOMIC_SEQ_CST);
+    if (n > __atomic_load_n(&txPeak, __ATOMIC_RELAXED))
+        __atomic_store_n(&txPeak, n, __ATOMIC_RELAXED);
+}
+static void ethComplete()
+{
+    __atomic_sub_fetch(&txOutstanding, 1u, __ATOMIC_SEQ_CST);
+}
+void ethMbufRelease(void *context) {
+    mbuf_freem(static_cast<mbuf_t>(context));
+    ethComplete();
+    // Completion runs after the queue lock has been released. The final
+    // worker check below also handles an arm racing with this completion.
+    if (gEthAttached && gEth.resumeTx && ethShouldResume()) {
+        __atomic_add_fetch(&txResumes, 1u, __ATOMIC_RELAXED);
+        gEth.resumeTx();
+    }
+}
 int ethOutput(mbuf_t packet)
 {
     const size_t length = mbuf_pkthdr_len(packet);
-    const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
-    if (!r)
-        wifiWake();
-    else
+    ethAccount();
+    int first = 0;
+    const int r = nw_wifi_tx_packet_ex(packet, length, ethMbufRead, ethMbufRelease, 0u, &first);
+    if (!r) {
+        // The worker drains until the ring is empty. An empty-to-nonempty
+        // transition is latched even if it races with the wait path.
+        if (first) wifiWake();
+    }
+    else {
+        ethComplete();
         __atomic_add_fetch(&gEthTxRefused, 1ULL, __ATOMIC_RELAXED);
+    }
     return r;
 }
 // 4.32b: X1EEthernet never registers itself (only its IOEthernetInterface is registered), so 4.32a's
@@ -1179,6 +1230,7 @@ void ethAttach()
         xlog("en0: no X1EEthernet role\n");
         return;
     }
+    gEth.txRoom = ethRoom;
     gEth.output = ethOutput;
     gEth.request = x1e_a80211_ioctl;
     gEth.kernelRequest = x1e_a80211_kernel;
@@ -1253,7 +1305,9 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD 
                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
 
 // W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
-char gStatsText[2048] = "initializing\n";
+// Keep the full telemetry buffer without increasing the KC static-data footprint.
+static constexpr size_t kStatsBytes = 2048;
+static char *gStatsText = nullptr;
 size_t gStatsLen = 13;
 IOSimpleLock *gStatsLock = nullptr;
 
@@ -1263,7 +1317,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         return EPERM;
     if (!gStatsLock)
         return ENOENT;
-    char copy[sizeof(gStatsText)];
+    char copy[kStatsBytes];
     IOSimpleLockLock(gStatsLock);
     const size_t n = gStatsLen < sizeof(copy) ? gStatsLen : sizeof(copy);
     memcpy(copy, gStatsText, n);
@@ -1315,7 +1369,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
-    char buf[sizeof(gStatsText)];
+    char buf[kStatsBytes];
     const int n = snprintf(
         buf, sizeof(buf),
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu\n"
@@ -1325,6 +1379,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         "link: %s\n"
         "dma: used_kb=%llu peak_kb=%llu total_kb=%llu fails=%llu\n"
         "buffers: skb=%llu/%llu dma=%llu/%llu live_dma=%llu peak_dma=%llu clones=%llu cow=%llu copied=%llu pool_hit=%llu pool_miss=%llu alloc_fails=%llu cached=%lluK/%llu\n"
+        "en0 pull: limit=%u live=%u peak=%u waits=%u resumes=%u\n"
         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
         "rx: %s\n"
@@ -1350,6 +1405,9 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(bs.pool_misses), static_cast<unsigned long long>(bs.allocation_failures),
         static_cast<unsigned long long>(bs.pool_cached_bytes >> 10),
         static_cast<unsigned long long>(bs.pool_cached_blocks),
+        txLimit, __atomic_load_n(&txOutstanding, __ATOMIC_RELAXED),
+        __atomic_load_n(&txPeak, __ATOMIC_RELAXED), __atomic_load_n(&txPauses, __ATOMIC_RELAXED),
+        __atomic_load_n(&txResumes, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(txRefused), static_cast<unsigned long long>(wakeCalls),
         static_cast<unsigned long long>(wakeSkipped), txr[0] ? txr : "(none)",
         txq.queued_packets, txq.max_packets, txq.peak_packets, txq.peak_bytes >> 10,
@@ -1362,7 +1420,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
     if (n <= 0)
         return;
-    const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+    const size_t len = static_cast<size_t>(n) < kStatsBytes ? static_cast<size_t>(n) : kStatsBytes - 1;
     IOSimpleLockLock(gStatsLock);
     memcpy(gStatsText, buf, len);
     gStatsText[len] = '\0';
@@ -1397,7 +1455,15 @@ void worker(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "x1e-wifi");
     xlog("worker: nw_wifi_start\n");
     gControlLock = IOLockAlloc();
-    gStatsLock = IOSimpleLockAlloc();
+    gStatsText = static_cast<char *>(IOMallocData(kStatsBytes));
+    if (gStatsText) {
+        memcpy(gStatsText, "initializing\n", 14);
+        gStatsLock = IOSimpleLockAlloc();
+        if (!gStatsLock) {
+            IOFreeData(gStatsText, kStatsBytes);
+            gStatsText = nullptr;
+        }
+    }
     nw_wifi_set_platform(&gPlat);
     nw_wifi_set_events(&gEvents);
     gCtl.context = nullptr;
@@ -1418,6 +1484,10 @@ void worker(void *, wait_result_t)
         nw_wifi_buffer_pool_configure(static_cast<size_t>(cap));
         xlog("skb DMA buffer pool: %llu MiB (DMA pool %llu MiB)\n", cap >> 20, gPoolLen >> 20);
     }
+    const uint32_t packetCap = gTxQueueMax < 16u ? 16u : gTxQueueMax;
+    const uint32_t bytesCap = gTxQueueKb < 64u ? 64u : gTxQueueKb;
+    if (txLimit > packetCap / 2u) txLimit = packetCap / 2u;
+    if (txLimit > bytesCap / 4u) txLimit = bytesCap / 4u;
     nw_wifi_tx_queue_configure(gTxQueueMax, static_cast<size_t>(gTxQueueKb) << 10);
     xlog("tx queue configured: max=%u packets / %u KiB\n", gTxQueueMax, gTxQueueKb);
     msiAttach();
@@ -1445,6 +1515,10 @@ void worker(void *, wait_result_t)
     for (;;) {
         const uint64_t stepBegan = nowNs();
         const int busy = nw_wifi_step();
+        if (gEthAttached && gEth.resumeTx && ethShouldResume()) {
+            __atomic_add_fetch(&txResumes, 1u, __ATOMIC_RELAXED);
+            gEth.resumeTx();
+        }
         const uint64_t stepNs = nowNs() - stepBegan;
         activeNs += stepNs;
         rounds++;

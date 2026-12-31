@@ -1,0 +1,2 @@
+# Unified diff context lines carry a required space before tabs and empty lines.
+0053-x1e-wifi-tcp-advisory.patch text eol=lf -whitespace

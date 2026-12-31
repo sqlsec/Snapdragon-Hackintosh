@@ -51,6 +51,8 @@
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 与平台替身 |
 | `native-usb4/` | X1EUsb4 | 三口 USB4 主机路由器、外置 NVMe 的 PCIe 隧道、XDomain 发现、ThunderboltIP 网桥与系统信息面板 |
 
+基础设施 Wi-Fi 按剩余容量取包，每批最多 32 个，在途上限最多 128 个，降到一半后唤醒。支持反馈的本地 TCP 数据在 FQ-CoDel 队列跨过每个 256 KiB 水位时提前获得拥塞信号。AWDL 保持原路径。
+
 GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。
 
 ### USB4、雷电网桥和 DisplayPort 共用端口

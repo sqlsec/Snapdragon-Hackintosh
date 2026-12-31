@@ -51,6 +51,8 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
 | `native-usb4/` | X1EUsb4 | Three USB4 host routers, PCIe tunneling to an external NVMe drive, XDomain discovery, ThunderboltIP and System Information reporting |
 
+Infrastructure Wi-Fi pulls up to 32 packets per batch, caps outstanding packets at 128 or lower and resumes at half the limit. Eligible local TCP flows receive a congestion advisory at each 256 KiB queue crossing in FQ-CoDel. AWDL keeps its existing path.
+
 The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
 
 ### USB4, ThunderboltIP and DisplayPort on the same port

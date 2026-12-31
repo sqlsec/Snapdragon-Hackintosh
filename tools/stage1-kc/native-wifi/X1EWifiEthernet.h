@@ -16,7 +16,7 @@
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 
-#define kX1EWifiAttachFunction "x1e-wifi-attach"
+#define kX1EWifiAttachFunction "x1e-wifi-attach-pull1"
 #define kX1EAwdlAttachFunction "x1e-awdl-attach"
 
 #define X1E_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
@@ -39,6 +39,9 @@ struct X1EWifiEthernetOps {
     void (*inputFlush)(void);                            // end of a receive batch
     void (*link)(int up);                                // 802.1X port authorized (1) / link gone (0)
     void (*address)(const uint8_t mac[6]);               // the radio's address; en0 takes it over
+    // en0 only. Room is polled by the sole output thread. Resume runs on the radio worker.
+    unsigned (*txRoom)(void);
+    void (*resumeTx)(void);
     void (*quality)(bool stationUp, int dbm);             // from the worker, never from a BSD ioctl
 };
 
