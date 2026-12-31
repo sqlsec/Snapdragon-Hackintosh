@@ -22,6 +22,8 @@ enabled = true
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
 # x1e-gpu-raw (default 1): a submission waits for the other GPU ring to finish the shared pages it reads.
 # The wait is bounded and never rejects a submission. x1e-gpu-raw=0 turns it off for comparison.
+# Optional staged Inner Shareable normal memory (default 0 = Outer Shareable baseline):
+# append x1e-ish-mem=1 (TCR+user normal PTEs) or x1e-ish-mem=2 (TCR+all pmap normal PTEs).
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.
 [[entry]]
 id = "macos"
