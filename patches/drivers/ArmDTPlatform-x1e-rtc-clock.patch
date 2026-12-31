@@ -8,11 +8,11 @@
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSIterator.h>
  #include <pexpert/pexpert.h>
-@@ -34,14 +35,15 @@
+@@ -34,14 +35,16 @@
    OSDeclareDefaultStructors (ArmDTPlatform)
  public:
    bool configure (IOService *provider) override;
--  void PMRegisterDevice (IOService *nub, IOService *device) override;
+   void PMRegisterDevice (IOService *nub, IOService *device) override;
    const char *deleteList (void) override;
    const char *excludeList (void) override;
    long getGMTTimeOfDay (void) override;
@@ -26,21 +26,34 @@
  };
  
  OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
-@@ -59,16 +61,23 @@
+@@ -59,16 +62,39 @@
    return "()";
  }
  
--void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
-+long ArmDTPlatform::getGMTTimeOfDay (void)
+ void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
  {
--  // Preserve the bus power hierarchy so a USB port keeps its controller powered.
+   // Preserve the bus power hierarchy so a USB port keeps its controller powered.
 -  for (IOService *parent = nub; parent != nullptr; parent = parent->getProvider ()) {
 -    if (parent != device && parent->inPlane (gIOPowerPlane)) {
 -      parent->addPowerChild (device);
 -      return;
--    }
++  if (device != nullptr) {
++    int depth = 0;
++    for (IOService *parent = nub; parent != nullptr && depth < 64;
++         parent = parent->getProvider (), depth++) {
++      if (parent != device && parent->inPlane (gIOPowerPlane)) {
++        parent->addPowerChild (device);
++        return;
++      }
+     }
+   }
+   IODTPlatformExpert::PMRegisterDevice (nub, device);
+ }
+ 
++long ArmDTPlatform::getGMTTimeOfDay (void)
++{
 +  uint64_t now = mach_absolute_time ();
-+  if (fClockBaseAbs == 0) {
++  if (fClockBaseAbs == 0 || now < fClockBaseAbs) {
 +    fClockBaseAbs = now;
 +  }
 +  uint64_t ns = 0;
@@ -53,12 +66,11 @@
 +  if (secs > 1577836800L) { // ignore bogus pre-2020 resets
 +    fClockBaseSecs = secs;
 +    fClockBaseAbs = mach_absolute_time ();
-   }
--  IODTPlatformExpert::PMRegisterDevice (nub, device);
- }
- 
++  }
++}
++
  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
-@@ -115,13 +124,6 @@
+@@ -115,13 +141,6 @@
        nub->release ();
        continue;
      }
@@ -72,7 +84,7 @@
      nub->registerService ();
      nub->release ();
      count++;
-@@ -131,15 +133,6 @@
+@@ -131,15 +150,6 @@
    return true;
  }
  
