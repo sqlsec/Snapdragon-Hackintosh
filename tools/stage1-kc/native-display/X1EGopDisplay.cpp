@@ -1603,8 +1603,11 @@ static volatile uint8_t *gX1ETsensBases[x1e_tsens::kNumControllers] = {};
 static bool gX1ETsensMapFailed = false;
 static x1e_tsens::Snapshot gX1ETsensLastSnap = {};
 static volatile int32_t gX1EThermalLimitC = 95;
-static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(806MHz+GPU390)
-static volatile uint32_t gX1EThermalMaxLvl = 12u;
+static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=per-cluster trim, 2=critical
+static volatile uint32_t gX1EThermalMaxLvl = 12u; // min across clusters (legacy gov=1/2 cap)
+static x1e_tsens::ThermalPolicyState gX1EThermalPolicy{};
+static volatile uint32_t gX1EThermalClusterMaxLvl[3] = { 12u, 12u, 12u };
+static x1e_cpufreq::TickReentryGuard gX1ECpuGovGuard{};
 
 static bool x1eCpuFreqEnsureMappedLocked()
 {
@@ -1650,6 +1653,16 @@ static uint32_t x1eCpuLevelToKhz(uint32_t lvl)
     return lvl * gX1ECpuFreqMult;
 }
 
+static uint32_t x1eCpuOppToKhz(uint32_t raw)
+{
+    // SCMI PERF v4 on X1E80100 reports kHz directly in PERF_DESCRIBE_LEVELS word 0
+    // (e.g. 710400..3417600); avoid re-scaling kHz values through x1eCpuLevelToKhz()
+    // which would overflow 32-bit arithmetic.
+    if (raw >= 300000u && raw <= 6000000u)
+        return raw;
+    return x1eCpuLevelToKhz(raw);
+}
+
 static uint32_t x1eCpuKhzToNearestLevel(uint32_t wantKhz)
 {
     if (wantKhz <= 12u)
@@ -1672,56 +1685,71 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
     if (!x1eCpuFreqEnsureMappedLocked())
         return ENOMEM;
 
-    auto rv = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                    x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgVersion,
-                                    nullptr, 0, gX1EScmiToken++, x1eAuxDelayUs);
-    uint32_t ver = (rv.rc == 0 && rv.rxWords >= 1u) ? rv.rx[0] : 0u;
+    // Reuse a single XferResult across sequential SCMI queries to keep kernel stack usage < 1024 B.
+    x1e_cpufreq::XferResult xfer = {};
+    x1e_cpufreq::scmiXferInto(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                              x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgVersion,
+                              nullptr, 0, gX1EScmiToken++, x1eAuxDelayUs, xfer);
+    const int verRc = xfer.rc;
+    uint32_t ver = (verRc == 0 && xfer.rxWords >= 1u) ? xfer.rx[0] : 0u;
 
     uint32_t dom0 = 0u;
-    auto ra = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                    x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDomAttrs,
-                                    &dom0, 1, gX1EScmiToken++, x1eAuxDelayUs);
-    if (ra.rc == 0 && ra.rxWords >= 4u) {
-        gX1ECpuSustainedKhz = ra.rx[2];
-        gX1ECpuSustainedLvl = ra.rx[3];
+    x1e_cpufreq::scmiXferInto(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                              x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDomAttrs,
+                              &dom0, 1, gX1EScmiToken++, x1eAuxDelayUs, xfer);
+    if (xfer.rc == 0 && xfer.rxWords >= 4u) {
+        gX1ECpuSustainedKhz = xfer.rx[2];
+        gX1ECpuSustainedLvl = xfer.rx[3];
     }
 
-    // Enumerate OPPs for domain 0
+    // Enumerate OPPs for domain 0 (up to 32 pages to cover 1-OPP/page SCMI v4 firmware)
     gX1ECpuLevelCount = 0u;
     uint32_t idx = 0u;
-    for (int page = 0; page < 4 && gX1ECpuLevelCount < 32u; ++page) {
+    for (int page = 0; page < 32 && gX1ECpuLevelCount < 32u; ++page) {
         uint32_t req[2] = { 0u, idx };
-        auto rl = x1e_cpufreq::scmiXfer(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                        x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDescLevels,
-                                        req, 2, gX1EScmiToken++, x1eAuxDelayUs);
-        if (rl.rc != 0 || rl.rxWords < 1u)
+        x1e_cpufreq::scmiXferInto(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                  x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgDescLevels,
+                                  req, 2, gX1EScmiToken++, x1eAuxDelayUs, xfer);
+        if (xfer.rc != 0 || xfer.rxWords < 1u)
             break;
-        uint32_t numRet = rl.rx[0] & 0xFFFu;
-        uint32_t numRem = (rl.rx[0] >> 16) & 0xFFFFu;
-        // Each level entry is 3 words (12 bytes): perf_level, power_cost, attrs
-        // In SCMI v3.2 (>= 0x40000), entry is 6 words (24 bytes); detect from rxWords!
-        uint32_t stride = (numRet > 0u && ((rl.rxWords - 1u) / numRet) >= 6u) ? 6u : 3u;
-        for (uint32_t j = 0; j < numRet && gX1ECpuLevelCount < 32u; ++j) {
+        const uint32_t numRet = xfer.rx[0] & 0xFFFu;
+        const uint32_t numRem = (xfer.rx[0] >> 16) & 0xFFFFu;
+        if (numRet == 0u)
+            break;
+        // v3/v3.2 entry = 3 words (perf_level, power_cost, attrs);
+        // SCMI v4 entry = 5 words (perf_val, power, latency, indicative_freq, level_index).
+        const uint32_t wordsPer = (xfer.rxWords - 1u) / numRet;
+        const uint32_t stride = (ver >= 0x00040000u || wordsPer >= 5u) ? 5u : 3u;
+        const uint32_t fitEntries = (xfer.rxWords - 1u) / stride;
+        const uint32_t parsed = (numRet < fitEntries) ? numRet : fitEntries;
+        if (parsed == 0u)
+            break;
+        for (uint32_t j = 0; j < parsed && gX1ECpuLevelCount < 32u; ++j) {
             uint32_t wOff = 1u + j * stride;
-            if (wOff < rl.rxWords) {
-                gX1ECpuLevels[gX1ECpuLevelCount++] = rl.rx[wOff];
+            if (wOff < xfer.rxWords) {
+                gX1ECpuLevels[gX1ECpuLevelCount++] = xfer.rx[wOff];
             }
         }
-        idx += numRet;
-        if (numRem == 0u || numRet == 0u)
+        idx += parsed;
+        if (numRem == 0u && parsed == numRet)
             break;
     }
 
     if (gX1ECpuLevelCount > 0u) {
-        gX1ECpuMinKhz = x1eCpuLevelToKhz(gX1ECpuLevels[0]);
-        gX1ECpuMaxKhz = x1eCpuLevelToKhz(gX1ECpuLevels[gX1ECpuLevelCount - 1u]);
+        gX1ECpuMinKhz = x1eCpuOppToKhz(gX1ECpuLevels[0]);
+        gX1ECpuMaxKhz = x1eCpuOppToKhz(gX1ECpuLevels[gX1ECpuLevelCount - 1u]);
     }
 
     uint32_t cur[3] = { 0, 0, 0 };
     int rcGet[3] = { -1, -1, -1 };
     for (uint32_t d = 0; d < 3u; ++d) {
-        rcGet[d] = x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                             d, &cur[d], gX1EScmiToken++, x1eAuxDelayUs);
+        uint32_t domReq = d;
+        x1e_cpufreq::scmiXferInto(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                  x1e_cpufreq::kProtoPerf, x1e_cpufreq::kMsgLevelGet,
+                                  &domReq, 1, gX1EScmiToken++, x1eAuxDelayUs, xfer);
+        rcGet[d] = xfer.rc;
+        if (xfer.rc == 0 && xfer.rxWords >= 1u)
+            cur[d] = xfer.rx[0];
     }
     if (rcGet[0] == 0) {
         for (uint32_t d = 0; d < 3u; ++d) {
@@ -1736,14 +1764,14 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
     if (outBuf && outSize > 0) {
         snprintf(outBuf, outSize,
             "ver=0x%x(rc=%d) sust=%ukHz/lvl=%u nOpp=%u min=%u max=%u cur=[%u(%ukHz),%u(%ukHz),%u(%ukHz)] rc=[%d,%d,%d]",
-            ver, rv.rc, gX1ECpuSustainedKhz, gX1ECpuSustainedLvl, gX1ECpuLevelCount,
+            ver, verRc, gX1ECpuSustainedKhz, gX1ECpuSustainedLvl, gX1ECpuLevelCount,
             gX1ECpuMinKhz, gX1ECpuMaxKhz,
             cur[0], x1eCpuLevelToKhz(cur[0]),
             cur[1], x1eCpuLevelToKhz(cur[1]),
             cur[2], x1eCpuLevelToKhz(cur[2]),
             rcGet[0], rcGet[1], rcGet[2]);
     }
-    return (rv.rc == 0 && rcGet[0] == 0) ? 0 : EIO;
+    return (verRc == 0 && rcGet[0] == 0) ? 0 : EIO;
 }
 
 static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz)
@@ -1914,58 +1942,46 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
         int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
         if (limitC < 70) limitC = 70;
         if (limitC > 105) limitC = 105;
-        int32_t prev = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
-        int32_t next = prev;
-        if (snap.overallMaxMc >= (limitC + 5) * 1000) {
-            next = 2;
-        } else if (snap.overallMaxMc >= limitC * 1000) {
-            next = (prev == 2) ? 1 : 1;
-        } else if (snap.overallMaxMc <= (limitC - 5) * 1000) {
-            next = 0;
-        } else if (prev == 2) {
-            next = 1;
-        }
-        if (next != prev) {
-            int32_t whole = snap.overallMaxMc / 1000;
-            int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-            IOLog("[X1E-TSENS] thermal state %d -> %d (max=%d.%dC limit=%dC)\n",
-                  prev, next, whole, frac, limitC);
-            __atomic_store_n(&gX1EThermalState, next, __ATOMIC_RELEASE);
-        }
-        uint32_t maxLvl = (next == 2) ? 1u : (next == 1 ? 8u : 12u);
-        __atomic_store_n(&gX1EThermalMaxLvl, maxLvl, __ATOMIC_RELEASE);
+        auto fmtTenths = [](int32_t mc, char *dst, size_t sz) {
+            const int32_t a = (mc < 0) ? -mc : mc;
+            snprintf(dst, sz, "%s%d.%d", (mc < 0) ? "-" : "", a / 1000, (a % 1000) / 100);
+        };
+        const int32_t prevState = __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED);
+        const int32_t prevGpuOpp = gX1EThermalPolicy.gpuMaxOpp;
+        const uint32_t prevClusterLvl[3] = {
+            gX1EThermalPolicy.clusterMaxLvl[0],
+            gX1EThermalPolicy.clusterMaxLvl[1],
+            gX1EThermalPolicy.clusterMaxLvl[2]
+        };
 
-        // Route 2: 5-tier GPU thermal ceiling with hysteresis so sustained OC never overheats:
-        //   next==2 (overtemp) -> OPP 2 (390 MHz)
-        //   next==1 (>=limitC) -> OPP 9 (1100 MHz)
-        //   >=86 C             -> OPP 11 (1250 MHz stock ceiling)
-        //   >=80 C             -> OPP 12 (1375 MHz)
-        //   <76 C              -> OPP 13 (1500 MHz)
-        static int32_t sGpuThermalOpp = 13;
-        int32_t gpuThermalOpp = sGpuThermalOpp;
-        if (next == 2) {
-            gpuThermalOpp = 2;
-        } else if (next == 1) {
-            gpuThermalOpp = 9;
-        } else if (snap.overallMaxMc >= 86000) {
-            gpuThermalOpp = 11;
-        } else if (snap.overallMaxMc >= 80000) {
-            gpuThermalOpp = (sGpuThermalOpp <= 11) ? 11 : 12;
-        } else if (snap.overallMaxMc >= 76000) {
-            gpuThermalOpp = (sGpuThermalOpp < 12) ? 12 : sGpuThermalOpp;
-        } else {
-            gpuThermalOpp = 13;
+        const x1e_tsens::ThermalPolicyDecision dec = gX1EThermalPolicy.evaluate(snap, limitC);
+        __atomic_store_n(&gX1EThermalState, dec.overallState, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EThermalMaxLvl, dec.globalMaxLvl, __ATOMIC_RELEASE);
+        for (uint32_t d = 0; d < 3u; ++d)
+            __atomic_store_n(&gX1EThermalClusterMaxLvl[d], dec.clusterMaxLvl[d], __ATOMIC_RELEASE);
+        __atomic_store_n(&x1e_gpu_thermal_max_opp, dec.gpuMaxOpp, __ATOMIC_RELEASE);
+
+        if (dec.overallState != prevState ||
+            dec.clusterMaxLvl[0] != prevClusterLvl[0] ||
+            dec.clusterMaxLvl[1] != prevClusterLvl[1] ||
+            dec.clusterMaxLvl[2] != prevClusterLvl[2]) {
+            char o[16], c0[16], c1[16], c2[16];
+            fmtTenths(snap.overallMaxMc, o, sizeof(o));
+            fmtTenths(snap.clusterMaxMc[0], c0, sizeof(c0));
+            fmtTenths(snap.clusterMaxMc[1], c1, sizeof(c1));
+            fmtTenths(snap.clusterMaxMc[2], c2, sizeof(c2));
+            IOLog("[X1E-TSENS] thermal state %d -> %d caps=[%u,%u,%u] (max=%sC c=[%s,%s,%s]C limit=%dC)\n",
+                  prevState, dec.overallState,
+                  dec.clusterMaxLvl[0], dec.clusterMaxLvl[1], dec.clusterMaxLvl[2],
+                  o, c0, c1, c2, limitC);
         }
-        if (gpuThermalOpp != sGpuThermalOpp) {
-            if (gpuThermalOpp <= 12 || sGpuThermalOpp <= 12) {
-                int32_t whole = snap.overallMaxMc / 1000;
-                int32_t frac = (snap.overallMaxMc >= 0 ? snap.overallMaxMc : -snap.overallMaxMc) % 1000 / 100;
-                IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (max=%d.%dC)\n",
-                      sGpuThermalOpp, gpuThermalOpp, whole, frac);
-            }
-            sGpuThermalOpp = gpuThermalOpp;
+        if (dec.gpuMaxOpp != prevGpuOpp && (dec.gpuMaxOpp <= 12 || prevGpuOpp <= 12)) {
+            char g[16], o[16];
+            fmtTenths(snap.gpuMaxMc, g, sizeof(g));
+            fmtTenths(snap.overallMaxMc, o, sizeof(o));
+            IOLog("[X1E-TSENS] gpu thermal cap OPP %d -> %d (gpu=%sC overall=%sC)\n",
+                  prevGpuOpp, dec.gpuMaxOpp, g, o);
         }
-        __atomic_store_n(&x1e_gpu_thermal_max_opp, gpuThermalOpp, __ATOMIC_RELEASE);
     }
 
     x1e_tsens::Snapshot copy = gX1ETsensLastSnap;
@@ -2071,167 +2087,184 @@ static x1e_cputopo::Topology x1eDetectedTopology()
     return x1e_cputopo::defaultTopology();
 }
 
+static void x1eMemlatFloorTick(uint64_t nowNs, bool uiActive, bool inputBoost, bool animBoost,
+                               uint32_t peakMaxU, uint32_t totalBusyPct);
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
-    if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
+    if (!gX1ECpuGovGuard.tryEnter())
         return;
-    int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
-    if (gov == 0)
-        return;
+    for (;;) {
+        if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
+            break;
+        int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
+        if (gov == 0)
+            break;
 
-    X1EPlatformShared *shared = x1ePlatformShared();
-    const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
-    bool inputBoost = false;
-    if (gov == 3 && shared && boostEnabled) {
-        const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
-        const uint64_t nowAbs = mach_absolute_time();
-        if (lastIn != 0ULL && nowAbs >= lastIn) {
-            uint64_t dtNs = 0ULL;
-            absolutetime_to_nanoseconds(nowAbs - lastIn, &dtNs);
-            if (dtNs <= 550000000ULL)
-                inputBoost = true;
+        X1EPlatformShared *shared = x1ePlatformShared();
+        const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
+        bool inputBoost = false;
+        if (gov == 3 && shared && boostEnabled) {
+            const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
+            const uint64_t nowAbs = mach_absolute_time();
+            if (lastIn != 0ULL && nowAbs >= lastIn) {
+                uint64_t dtNs = 0ULL;
+                absolutetime_to_nanoseconds(nowAbs - lastIn, &dtNs);
+                if (dtNs <= 550000000ULL)
+                    inputBoost = true;
+            }
         }
-    }
 
-    // 存储 I/O 保底：30 ms 内有 I/O 时，把有活动（maxU >= 5%）的簇抬到 gX1EIoBoostLvl
-    const uint32_t ioBoostLvl = static_cast<uint32_t>(__atomic_load_n(&gX1EIoBoostLvl, __ATOMIC_RELAXED));
-    bool ioBoost = false;
-    if (gov == 3 && shared && ioBoostLvl != 0u) {
-        const uint32_t lastIo = __atomic_load_n(&shared->storageIoLastMs, __ATOMIC_ACQUIRE);
-        if (lastIo != 0u && static_cast<uint32_t>(x1eUptimeMs32() - lastIo) <= 30u)
-            ioBoost = true;
-    }
-
-    static uint64_t lastThermalSample = 0;
-    const uint64_t sampleTime = mach_absolute_time();
-    uint64_t sinceThermal = 0;
-    if (sampleTime >= lastThermalSample)
-        absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
-    if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
-        lastThermalSample = sampleTime;
-        (void)x1eTsensSampleAndUpdate();
-    }
-    uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
-    if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
-
-    uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
-    bool uiActive = (frames != gX1ECpuGovLastFrames);
-    gX1ECpuGovLastFrames = frames;
-    static uint32_t gX1ECpuAnimStreak = 0u;
-    if (uiActive && gov == 3 && boostEnabled) {
-        if (gX1ECpuAnimStreak < 20u)
-            gX1ECpuAnimStreak++;
-    } else {
-        gX1ECpuAnimStreak = 0u;
-    }
-    const bool animBoost = (gX1ECpuAnimStreak >= 3u);
-
-    if (gov == 3) {
-        const x1e_cputopo::Topology topo = x1eDetectedTopology();
-        x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
-            topo.map, x1e_get_cpu_busy_idle, gX1EPrevCpuBusy, gX1EPrevCpuIdle, gX1EPerCpuInit);
-        const uint32_t *maxU = sample.maxU;
-        const uint32_t *sumU = sample.sumU;
-        if (sample.ok && gX1EPerCpuInit) {
-            uint32_t rIdx = gX1EUtilRingIdx;
-            gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
-            if (gX1EUtilRingCount < kX1EUtilWinTicks)
-                gX1EUtilRingCount++;
-            uint32_t peakMaxU = 0u;
-            for (uint32_t d = 0; d < 3u; ++d) {
-                if (maxU[d] > peakMaxU) peakMaxU = maxU[d];
-                gX1EUtilRing[d][rIdx] = sample.avgU[d];
-                uint32_t acc = 0u;
-                for (uint32_t k = 0; k < gX1EUtilRingCount; ++k)
-                    acc += gX1EUtilRing[d][k];
-                __atomic_store_n(&gX1EClusterUtil1s[d],
-                                 gX1EUtilRingCount ? (acc / gX1EUtilRingCount) : 0u,
-                                 __ATOMIC_RELAXED);
-            }
-            if (shared)
-                __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
-
-            uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
-            uint32_t busiestCluster = 0u;
-            if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
-            if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
-
-            uint32_t top1Cluster = busiestCluster;
-            uint32_t top2Cluster = (top1Cluster == 0u) ? 1u : 0u;
-            for (uint32_t d = 0; d < 3u; ++d) {
-                if (d != top1Cluster && sumU[d] >= sumU[top2Cluster])
-                    top2Cluster = d;
-            }
-
-            uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
-            bool anyChange = false;
-            for (uint32_t d = 0; d < 3u; ++d) {
-                uint32_t curL = gX1EClusterHwLvl[d];
-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
-                                                     inputBoost, animBoost, top1Cluster, top2Cluster);
-                if (ioBoost && maxU[d] >= 5u && wantL < ioBoostLvl)
-                    wantL = ioBoostLvl;
-                if (wantL > thermalMaxLvl)
-                    wantL = thermalMaxLvl;
-
-                if (wantL > curL) {
-                    nextL[d] = wantL;
-                    gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
-                    gX1EClusterDownDiv[d] = 0u;
-                } else if (curL > thermalMaxLvl) {
-                    nextL[d] = thermalMaxLvl;
-                    gX1EClusterHoldTicks[d] = 0u;
-                    gX1EClusterDownDiv[d] = 0u;
-                } else if (wantL < curL) {
-                    if (gX1EClusterHoldTicks[d] > 0u) {
-                        gX1EClusterHoldTicks[d]--;
-                        nextL[d] = curL;
-                    } else if ((++gX1EClusterDownDiv[d] & 1u) != 0u) {
-                        nextL[d] = curL; // step every 2 ticks
-                    } else {
-                        nextL[d] = (curL >= wantL + 2u) ? (curL - 2u) : wantL;
-                    }
-                } else {
-                    gX1EClusterDownDiv[d] = 0u;
-                }
-                if (nextL[d] != curL)
-                    anyChange = true;
-            }
-            if (anyChange && gX1ECpuFreqReady) {
-                (void)x1eCpuFreqSetClusterLevels(nextL, false);
-            }
-        } else if (sample.ok) {
-            gX1EPerCpuInit = true;
+        // 存储 I/O 保底：30 ms 内有 I/O 时，把有活动（maxU >= 5%）的簇抬到 gX1EIoBoostLvl
+        const uint32_t ioBoostLvl = static_cast<uint32_t>(__atomic_load_n(&gX1EIoBoostLvl, __ATOMIC_RELAXED));
+        bool ioBoost = false;
+        if (gov == 3 && shared && ioBoostLvl != 0u) {
+            const uint32_t lastIo = __atomic_load_n(&shared->storageIoLastMs, __ATOMIC_ACQUIRE);
+            if (lastIo != 0u && static_cast<uint32_t>(x1eUptimeMs32() - lastIo) <= 30u)
+                ioBoost = true;
         }
-    } else {
-        // Legacy gov=1 / gov=2 behavior with TSENS thermal ceiling
-        uint32_t load1m = __atomic_load_n(&avenrun[0], __ATOMIC_RELAXED);
-        uint32_t schedLoad = __atomic_load_n(&sched_load_average, __ATOMIC_RELAXED);
-        bool cpuActive = (schedLoad >= 1u) || (load1m >= 200u);
-        bool active = (gov == 2) || uiActive || cpuActive;
-        uint32_t target = gX1ECpuCurKhz;
-        if (active) {
-            gX1ECpuGovIdleTicks = 0u;
-            target = gX1ECpuMaxKhz;
+
+        static uint64_t lastThermalSample = 0;
+        const uint64_t sampleTime = mach_absolute_time();
+        uint64_t nowNs = 0ULL;
+        absolutetime_to_nanoseconds(sampleTime, &nowNs);
+        uint64_t sinceThermal = 0;
+        if (sampleTime >= lastThermalSample)
+            absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
+        if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
+            lastThermalSample = sampleTime;
+            (void)x1eTsensSampleAndUpdate();
+        }
+        uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
+        if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
+
+        uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
+        bool uiActive = (frames != gX1ECpuGovLastFrames);
+        gX1ECpuGovLastFrames = frames;
+        static uint32_t gX1ECpuAnimStreak = 0u;
+        if (uiActive && gov == 3 && boostEnabled) {
+            if (gX1ECpuAnimStreak < 20u)
+                gX1ECpuAnimStreak++;
         } else {
-            gX1ECpuGovIdleTicks++;
-            if (gX1ECpuGovIdleTicks >= 60u) target = 998400u;       // 6s idle -> 1.0 GHz
-            else if (gX1ECpuGovIdleTicks >= 30u) target = 1670400u; // 3s idle -> 1.67 GHz
+            gX1ECpuAnimStreak = 0u;
         }
-        uint32_t capKhz = kX1EOppKhz[thermalMaxLvl];
-        if (target > capKhz)
-            target = capKhz;
-        if (target != gX1ECpuCurKhz && gX1ECpuFreqReady) {
-            (void)x1eCpuFreqSetAllClustersKhz(target);
-        }
-    }
+        const bool animBoost = (gX1ECpuAnimStreak >= 3u);
 
-    if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
-        uint64_t dl = 0;
-        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || ioBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
-        clock_interval_to_deadline(ms, kMillisecondScale, &dl);
-        thread_call_enter_delayed(gX1ECpuGovCall, dl);
+        if (gov == 3) {
+            const x1e_cputopo::Topology topo = x1eDetectedTopology();
+            x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
+                topo.map, x1e_get_cpu_busy_idle, gX1EPrevCpuBusy, gX1EPrevCpuIdle, gX1EPerCpuInit);
+            const uint32_t *maxU = sample.maxU;
+            const uint32_t *sumU = sample.sumU;
+            if (sample.ok && gX1EPerCpuInit) {
+                uint32_t rIdx = gX1EUtilRingIdx;
+                gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
+                if (gX1EUtilRingCount < kX1EUtilWinTicks)
+                    gX1EUtilRingCount++;
+                uint32_t peakMaxU = 0u;
+                for (uint32_t d = 0; d < 3u; ++d) {
+                    if (maxU[d] > peakMaxU) peakMaxU = maxU[d];
+                    gX1EUtilRing[d][rIdx] = sample.avgU[d];
+                    uint32_t acc = 0u;
+                    for (uint32_t k = 0; k < gX1EUtilRingCount; ++k)
+                        acc += gX1EUtilRing[d][k];
+                    __atomic_store_n(&gX1EClusterUtil1s[d],
+                                     gX1EUtilRingCount ? (acc / gX1EUtilRingCount) : 0u,
+                                     __ATOMIC_RELAXED);
+                }
+                if (shared)
+                    __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
+
+                uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
+                uint32_t busiestCluster = 0u;
+                if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
+                if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
+
+                uint32_t top1Cluster = busiestCluster;
+                uint32_t top2Cluster = (top1Cluster == 0u) ? 1u : 0u;
+                for (uint32_t d = 0; d < 3u; ++d) {
+                    if (d != top1Cluster && sumU[d] >= sumU[top2Cluster])
+                        top2Cluster = d;
+                }
+
+                uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
+                bool anyChange = false;
+                for (uint32_t d = 0; d < 3u; ++d) {
+                    uint32_t curL = gX1EClusterHwLvl[d];
+                    uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
+                                                         inputBoost, animBoost, top1Cluster, top2Cluster);
+                    if (ioBoost && maxU[d] >= 5u && wantL < ioBoostLvl)
+                        wantL = ioBoostLvl;
+                    uint32_t clusterCap = __atomic_load_n(&gX1EThermalClusterMaxLvl[d], __ATOMIC_ACQUIRE);
+                    if (clusterCap > 12u) clusterCap = 12u;
+                    if (wantL > clusterCap)
+                        wantL = clusterCap;
+
+                    if (wantL > curL) {
+                        nextL[d] = wantL;
+                        gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u;
+                        gX1EClusterDownDiv[d] = 0u;
+                    } else if (curL > clusterCap) {
+                        nextL[d] = clusterCap;
+                        gX1EClusterHoldTicks[d] = 0u;
+                        gX1EClusterDownDiv[d] = 0u;
+                    } else if (wantL < curL) {
+                        if (gX1EClusterHoldTicks[d] > 0u) {
+                            gX1EClusterHoldTicks[d]--;
+                            nextL[d] = curL;
+                        } else if ((++gX1EClusterDownDiv[d] & 1u) != 0u) {
+                            nextL[d] = curL;
+                        } else {
+                            nextL[d] = (curL >= wantL + 2u) ? (curL - 2u) : wantL;
+                        }
+                    } else {
+                        gX1EClusterDownDiv[d] = 0u;
+                    }
+                    if (nextL[d] != curL)
+                        anyChange = true;
+                }
+                if (anyChange && gX1ECpuFreqReady) {
+                    (void)x1eCpuFreqSetClusterLevels(nextL, false);
+                }
+                x1eMemlatFloorTick(nowNs, uiActive, inputBoost, animBoost, peakMaxU, totalBusyPct);
+            } else if (sample.ok) {
+                gX1EPerCpuInit = true;
+            }
+        } else {
+            // Legacy gov=1 / gov=2 behavior with TSENS thermal ceiling
+            uint32_t load1m = __atomic_load_n(&avenrun[0], __ATOMIC_RELAXED);
+            uint32_t schedLoad = __atomic_load_n(&sched_load_average, __ATOMIC_RELAXED);
+            bool cpuActive = (schedLoad >= 1u) || (load1m >= 200u);
+            bool active = (gov == 2) || uiActive || cpuActive;
+            uint32_t target = gX1ECpuCurKhz;
+            if (active) {
+                gX1ECpuGovIdleTicks = 0u;
+                target = gX1ECpuMaxKhz;
+            } else {
+                gX1ECpuGovIdleTicks++;
+                if (gX1ECpuGovIdleTicks >= 60u) target = 998400u;
+                else if (gX1ECpuGovIdleTicks >= 30u) target = 1670400u;
+            }
+            uint32_t capKhz = kX1EOppKhz[thermalMaxLvl];
+            if (target > capKhz)
+                target = capKhz;
+            if (target != gX1ECpuCurKhz && gX1ECpuFreqReady) {
+                (void)x1eCpuFreqSetAllClustersKhz(target);
+            }
+        }
+
+        if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
+            uint64_t dl = 0;
+            uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || ioBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
+            clock_interval_to_deadline(ms, kMillisecondScale, &dl);
+            thread_call_enter_delayed(gX1ECpuGovCall, dl);
+        }
+        if (!gX1ECpuGovGuard.leaveAndShouldRepend())
+            return;
+        if (!gX1ECpuGovGuard.tryEnter())
+            return;
     }
+    (void)gX1ECpuGovGuard.leaveAndShouldRepend();
 }
 
 static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -2309,18 +2342,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_c2_khz, CTLTYPE_INT | CTLFLAG_RD
 // ============================================================================
 static x1e_memlat::State gX1EMemlatState = {};
 static uint32_t gX1EMemlatDdrMinKhz = 200000u;
+static uint32_t gX1EMemlatLlccMinKhz = 300000u;
+static uint32_t gX1EMemlatQosMin = 0u;
+static uint32_t gX1EMemlatUserDdrFloorKhz = 200000u;
+static volatile int gX1EMemlatFloorEnable = 0; // default 0: autonomous CPUCP 4ms MEMLAT; opt-in via x1e-memlat-floor=1 / sysctl
+static bool gX1EMemlatFloorAuto = false;
+static x1e_memlat::MemlatFloorController gX1EMemlatFloor{};
+static uint64_t gX1EMemlatFloorRetryNs = 0ULL;
 
 static void x1eMemlatFormatStatusLocked(char *out, size_t sz)
 {
     snprintf(out, sz,
-        "run=%d cfg=%d ver=0x%x(rc=%d,st=%d) tx=%u fail=%u/%u(rc=%d,st=%d) "
-        "ddr=[%u,%u,%u,%u]kHz llcc=[%u,%u,%u]kHz qos=[%u,%u,%u] ddrMin=%u qrc=%d",
+        "run=%d cfg=%d floor=%d sku=%uMHz(scale=%d) ver=0x%x(rc=%d,st=%d) tx=%u ftx=%u/%u fail=%u/%u(rc=%d,st=%d) "
+        "ddr=[%u,%u,%u,%u]kHz llcc=[%u,%u,%u]kHz qos=[%u,%u,%u] "
+        "ddrMin=%u llccMin=%u qosMin=%u tier=%u qrc=%d",
         gX1EMemlatState.running ? 1 : 0,
         gX1EMemlatState.configured ? 1 : 0,
+        __atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) ? 1 : 0,
+        gX1EMemlatState.calibratedMaxCpuMhz,
+        gX1EMemlatState.skuScaleApplied ? 1 : 0,
         gX1EMemlatState.protoVer,
         gX1EMemlatState.verRc,
         (int)gX1EMemlatState.verScmiStatus,
         gX1EMemlatState.txCount,
+        gX1EMemlatState.floorTxCount,
+        gX1EMemlatState.floorErrCount,
         gX1EMemlatState.failedStep,
         gX1EMemlatState.failedParam,
         gX1EMemlatState.lastRc,
@@ -2329,8 +2375,72 @@ static void x1eMemlatFormatStatusLocked(char *out, size_t sz)
         gX1EMemlatState.ddrKhz[2], gX1EMemlatState.ddrKhz[3],
         gX1EMemlatState.llccKhz[0], gX1EMemlatState.llccKhz[1], gX1EMemlatState.llccKhz[2],
         gX1EMemlatState.qosVal[0], gX1EMemlatState.qosVal[1], gX1EMemlatState.qosVal[2],
-        gX1EMemlatDdrMinKhz,
+        gX1EMemlatDdrMinKhz, gX1EMemlatLlccMinKhz, gX1EMemlatQosMin,
+        static_cast<unsigned>(gX1EMemlatFloor.curTier),
         gX1EMemlatState.queryRc);
+}
+
+static int x1eMemlatApplyFloorsLocked(uint32_t ddrKhz, uint32_t llccKhz,
+                                      uint32_t qosLvl, bool force)
+{
+    (void)qosLvl; // Never send runtime SET_MIN_FREQ to kHwDdrQosCompute (hwType=2)
+    if (!gX1EMemlatState.configured || !x1eCpuFreqEnsureMappedLocked())
+        return -1;
+    if (ddrKhz < x1e_memlat::kDdrMinKhz) ddrKhz = x1e_memlat::kDdrMinKhz;
+    if (ddrKhz > x1e_memlat::kDdrMaxKhz) ddrKhz = x1e_memlat::kDdrMaxKhz;
+    if (llccKhz < x1e_memlat::kLlccMinKhz) llccKhz = x1e_memlat::kLlccMinKhz;
+    if (llccKhz > x1e_memlat::kLlccMaxKhz) llccKhz = x1e_memlat::kLlccMaxKhz;
+
+    int rc = 0;
+    if (force || ddrKhz != gX1EMemlatDdrMinKhz) {
+        int r = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                               x1e_memlat::kHwDdr, 4u, ddrKhz,
+                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+        if (r == 0) gX1EMemlatDdrMinKhz = ddrKhz;
+        else rc = r;
+    }
+    if (rc == 0 && (force || llccKhz != gX1EMemlatLlccMinKhz)) {
+        int r = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                               x1e_memlat::kHwLlcc, 3u, llccKhz,
+                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+        if (r == 0) gX1EMemlatLlccMinKhz = llccKhz;
+        else if (rc == 0) rc = r;
+    }
+    return rc;
+}
+
+static void x1eMemlatFloorTick(uint64_t nowNs, bool uiActive, bool inputBoost, bool animBoost,
+                               uint32_t peakMaxU, uint32_t totalBusyPct)
+{
+    if (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) == 0 ||
+        !gX1EMemlatFloorAuto || !gX1EMemlatState.running || !gX1EMemlatState.configured)
+        return;
+    if (!gX1ECpuFreqLock)
+        return;
+    IOLockLock(gX1ECpuFreqLock);
+    if (gX1EMemlatFloorRetryNs != 0ULL && nowNs < gX1EMemlatFloorRetryNs) {
+        IOLockUnlock(gX1ECpuFreqLock);
+        return;
+    }
+    if (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) != 0 &&
+        gX1EMemlatFloorAuto && gX1EMemlatState.running && gX1EMemlatState.configured &&
+        x1eCpuFreqEnsureMappedLocked()) {
+        const auto dec = gX1EMemlatFloor.step(nowNs, true, gX1EMemlatUserDdrFloorKhz,
+                                              uiActive, inputBoost, animBoost,
+                                              peakMaxU, totalBusyPct);
+        if (dec.needUpdate) {
+            const int rc = x1eMemlatApplyFloorsLocked(dec.ddrMinKhz, dec.llccMinKhz,
+                                                      dec.qosMinLevel, false);
+            if (rc != 0) {
+                // Bounded 5 s retry cooldown so transport/firmware errors never spam CPUCP.
+                gX1EMemlatFloor.initialized = false;
+                gX1EMemlatFloorRetryNs = nowNs + 5000000000ULL;
+            } else {
+                gX1EMemlatFloorRetryNs = 0ULL;
+            }
+        }
+    }
+    IOLockUnlock(gX1ECpuFreqLock);
 }
 
 static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -2358,13 +2468,21 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
                                          gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
                                          x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
         if (mrc == 0) {
-            gX1EMemlatDdrMinKhz = 200000u;
+            gX1EMemlatUserDdrFloorKhz = x1e_memlat::kDdrMinKhz;
+            gX1EMemlatDdrMinKhz = x1e_memlat::kDdrMinKhz;
+            gX1EMemlatLlccMinKhz = x1e_memlat::kLlccMinKhz;
+            gX1EMemlatQosMin = 0u;
+            gX1EMemlatFloor.reset();
+            gX1EMemlatFloorRetryNs = 0ULL;
+            gX1EMemlatFloorAuto = (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) != 0);
             (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
         } else {
             rc = EIO;
         }
     } else {
+        gX1EMemlatFloorAuto = false;
+        gX1EMemlatFloor.reset();
         int src = x1e_memlat::stopHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
         if (src != 0) rc = EIO;
@@ -2418,8 +2536,12 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
         int mrc = x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                  x1e_memlat::kHwDdr, 4u, static_cast<uint32_t>(val),
                                                  gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
-        if (mrc == 0) gX1EMemlatDdrMinKhz = static_cast<uint32_t>(val);
-        else rc = EIO;
+        if (mrc == 0) {
+            gX1EMemlatDdrMinKhz = static_cast<uint32_t>(val);
+            gX1EMemlatUserDdrFloorKhz = static_cast<uint32_t>(val);
+        } else {
+            rc = EIO;
+        }
     }
     if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
     return rc;
@@ -2427,6 +2549,31 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatDdrMinSysctl, "I",
                   "X1E CPUCP MEMLAT DDR min frequency floor in kHz (200000..4224000)");
+
+static int x1eMemlatFloorSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+
+    if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
+    if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
+    __atomic_store_n(&gX1EMemlatFloorEnable, val, __ATOMIC_RELEASE);
+    gX1EMemlatFloorAuto = (val != 0) && gX1EMemlatState.running;
+    gX1EMemlatFloor.reset();
+    gX1EMemlatFloorRetryNs = 0ULL;
+    if (val == 0 && gX1EMemlatState.configured && x1eCpuFreqEnsureMappedLocked()) {
+        // Restoring floor=0 returns hardware min floors to baseline (user floor or 200/300 MHz).
+        (void)x1eMemlatApplyFloorsLocked(gX1EMemlatUserDdrFloorKhz, x1e_memlat::kLlccMinKhz, 0u, true);
+    }
+    if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eMemlatFloorSysctl, "I",
+                  "X1E dynamic MEMLAT DDR/LLCC bandwidth floor controller (0=off, 1=on; root-only)");
 
 static int x1eTsensSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -4977,6 +5124,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_memlat);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
+    sysctl_register_oid(&sysctl__debug_x1e_memlat_floor);
     sysctl_register_oid(&sysctl__debug_x1e_tsens);
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
@@ -5128,6 +5276,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     {
         uint32_t mlMode = 0u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
+        uint32_t mlFloor = 0u;
+        PE_parse_boot_argn("x1e-memlat-floor", &mlFloor, sizeof(mlFloor));
+        __atomic_store_n(&gX1EMemlatFloorEnable, (mlFloor != 0u) ? 1 : 0, __ATOMIC_RELEASE);
         if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
         if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
         int mlrc = 0;
@@ -5138,6 +5289,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
                                               gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
                                               x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
                 if (mlrc == 0) {
+                    gX1EMemlatFloor.reset();
+                    gX1EMemlatFloorRetryNs = 0ULL;
+                    gX1EMemlatFloorAuto = (mlFloor != 0u);
                     (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                        gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
                 }
@@ -5151,7 +5305,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         x1eMemlatFormatStatusLocked(mlBuf, sizeof(mlBuf));
         if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
         if (gX1EDisplay) gX1EDisplay->setProperty("X1EMemlat", mlBuf);
-        IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
+        IOLog("X1EMemlat: boot-init mode=%u floor=%u rc=%d %s\n", mlMode, mlFloor, mlrc, mlBuf);
     }
     gX1ECursorSysctlsRegistered = true;
     IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_dpu_90hz)\n");

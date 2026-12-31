@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
-// Host ASan/UBSan unit test for clean-room X1EMemlat SCMI 0x80 wire protocol.
+// Host ASan/UBSan/TSan unit test for clean-room X1EMemlat SCMI 0x80 wire protocol,
+// X1ECpuFreq SCMI v4 transport + TickReentryGuard, MemlatFloorController, and
+// X1ETsens per-cluster CPU + independent GPU thermal ceiling policy.
 #include <assert.h>
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 
 #include "X1EMemlat.h"
+#include "X1ECpuFreq.h"
+#include "X1ETsens.h"
 
 namespace {
 
@@ -95,6 +101,240 @@ static MockCpucp gMock;
 static void mockDelayUs(uint32_t)
 {
     gMock.processPending();
+}
+
+// Mock CPUCP endpoint for SCMI PERF (0x13) DESCRIBE_LEVELS v4 large response.
+struct MockPerf {
+    alignas(64) uint8_t txRegs[0x200];
+    alignas(64) uint8_t shmem[0x400];
+
+    void processPending()
+    {
+        auto *shm = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(shmem);
+        if (shm->channel_status & x1e_cpufreq::kChanFree)
+            return;
+        // Response: status(0), num_levels word, 13 v4 entries * 5 words = 66 data words.
+        shm->msg_payload[0] = 0u;
+        shm->msg_payload[1] = (0u << 16) | 13u; // num_returned=13, remaining=0
+        for (uint32_t j = 0; j < 13u; ++j) {
+            const uint32_t base = 2u + j * 5u;
+            shm->msg_payload[base + 0u] = j;                  // perf_val
+            shm->msg_payload[base + 1u] = 1000u + j;          // power
+            shm->msg_payload[base + 2u] = 100u + j;           // latency
+            shm->msg_payload[base + 3u] = (j + 1u) * 100000u; // indicative_freq
+            shm->msg_payload[base + 4u] = j;                  // level_index
+        }
+        const uint32_t dataWords = 1u + 13u * 5u; // 66 words after status
+        shm->length = 8u + dataWords * 4u;
+        shm->channel_status = x1e_cpufreq::kChanFree;
+    }
+};
+
+static MockPerf gPerf;
+
+static void mockPerfDelayUs(uint32_t)
+{
+    gPerf.processPending();
+}
+
+static uint32_t encodeTsensMc(int32_t tempMc)
+{
+    const int32_t tenths = tempMc / 100;
+    return x1e_tsens::kSnValidBit | (static_cast<uint32_t>(tenths) & x1e_tsens::kSnTempMask);
+}
+
+static void writeTsensChannel(uint8_t *tmBase, uint32_t ch, int32_t tempMc)
+{
+    *reinterpret_cast<uint32_t *>(tmBase + x1e_tsens::kTmSnStatusBase + ch * 4u) = encodeTsensMc(tempMc);
+}
+
+static void testTickReentryGuardConcurrent()
+{
+    x1e_cpufreq::TickReentryGuard guard{};
+    uint64_t nonAtomicShared = 0ULL;
+    std::atomic<uint64_t> enteredCount{0ULL};
+    std::atomic<uint64_t> rependCount{0ULL};
+    std::atomic<bool> go{false};
+
+    constexpr int kThreads = 8;
+    constexpr int kIters = 2000;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < kIters; ++i) {
+                if (!guard.tryEnter())
+                    continue;
+                for (;;) {
+                    // Any concurrent overlap inside this critical region triggers TSan.
+                    nonAtomicShared += 1ULL;
+                    enteredCount.fetch_add(1ULL, std::memory_order_relaxed);
+                    if (!guard.leaveAndShouldRepend())
+                        break;
+                    rependCount.fetch_add(1ULL, std::memory_order_relaxed);
+                    if (!guard.tryEnter())
+                        break;
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto &th : threads)
+        th.join();
+
+    assert(guard.running == 0u);
+    assert(nonAtomicShared == enteredCount.load(std::memory_order_acquire));
+    assert(nonAtomicShared >= static_cast<uint64_t>(kIters));
+}
+
+static void testMemlatFloorController()
+{
+    using namespace x1e_memlat;
+
+    MemlatFloorController ctrl{};
+
+    // Disabled controller is a strict no-op
+    auto d0 = ctrl.step(1000000ULL, false, 0u, true, true, true, 100u, 1200u);
+    assert(!d0.needUpdate && d0.tier == 0u);
+
+    // Initial idle tick initializes tier 0
+    auto d1 = ctrl.step(1000000ULL, true, 0u, false, false, false, 5u, 10u);
+    assert(d1.needUpdate && d1.tier == 0u);
+    assert(d1.ddrMinKhz == MemlatFloorController::kDdrIdleKhz);
+    assert(d1.llccMinKhz == MemlatFloorController::kLlccIdleKhz);
+    assert(d1.qosMinLevel == MemlatFloorController::kQosIdleLevel);
+
+    // Steady idle emits zero SCMI updates
+    auto d2 = ctrl.step(20000000ULL, true, 0u, false, false, false, 5u, 10u);
+    assert(!d2.needUpdate && d2.tier == 0u);
+
+    // Single non-UI moderate blip (peak 40%) does NOT jump to tier 1 (requires activeStreak >= 2)
+    auto dBlip = ctrl.step(40000000ULL, true, 0u, false, false, false, 40u, 40u);
+    assert(!dBlip.needUpdate && dBlip.tier == 0u);
+
+    // Second consecutive moderate tick promotes to tier 1 (2092 / 806 / QoS=1)
+    auto dAct = ctrl.step(60000000ULL, true, 0u, false, false, false, 40u, 40u);
+    assert(dAct.needUpdate && dAct.tier == 1u);
+    assert(dAct.ddrMinKhz == MemlatFloorController::kDdrActiveKhz);
+    assert(dAct.llccMinKhz == MemlatFloorController::kLlccActiveKhz);
+    assert(dAct.qosMinLevel == MemlatFloorController::kQosActiveLevel);
+
+    // Single-core heavy burst requires 3 consecutive ticks (peakMaxU >= 85%)
+    auto dB1 = ctrl.step(80000000ULL, true, 0u, false, false, false, 90u, 90u);
+    assert(!dB1.needUpdate && dB1.tier == 1u);
+    auto dB2 = ctrl.step(100000000ULL, true, 0u, false, false, false, 90u, 90u);
+    assert(!dB2.needUpdate && dB2.tier == 1u);
+    auto dB3 = ctrl.step(120000000ULL, true, 0u, false, false, false, 90u, 90u);
+    assert(dB3.needUpdate && dB3.tier == 2u);
+    assert(dB3.ddrMinKhz == MemlatFloorController::kDdrBurstKhz);
+    assert(dB3.llccMinKhz == MemlatFloorController::kLlccBurstKhz);
+    assert(dB3.qosMinLevel == MemlatFloorController::kQosBurstLevel);
+
+    // Down-hold: idle for 300 ms stays at tier 2
+    auto dHold0 = ctrl.step(200000000ULL, true, 0u, false, false, false, 2u, 4u);
+    assert(!dHold0.needUpdate && dHold0.tier == 2u);
+    auto dHold1 = ctrl.step(500000000ULL, true, 0u, false, false, false, 2u, 4u);
+    assert(!dHold1.needUpdate && dHold1.tier == 2u);
+
+    // At >= 400 ms idle, steps down 2 -> 1 (not straight to 0)
+    auto dStep1 = ctrl.step(600000000ULL, true, 0u, false, false, false, 2u, 4u);
+    assert(dStep1.needUpdate && dStep1.tier == 1u);
+    assert(dStep1.ddrMinKhz == MemlatFloorController::kDdrActiveKhz);
+
+    // Another 400 ms idle steps down 1 -> 0
+    auto dStep0 = ctrl.step(1000000000ULL, true, 0u, false, false, false, 2u, 4u);
+    assert(dStep0.needUpdate && dStep0.tier == 0u);
+    assert(dStep0.ddrMinKhz == MemlatFloorController::kDdrIdleKhz);
+
+    // Immediate promotion to tier 2 on multi-core saturation (>= 300% total)
+    auto dSat = ctrl.step(1020000000ULL, true, 0u, false, false, false, 60u, 320u);
+    assert(dSat.needUpdate && dSat.tier == 2u);
+
+    // Explicit user DDR floor overrides tier floor and clamps at kDdrMaxKhz
+    ctrl.seed(0u, 0u);
+    auto dUser = ctrl.step(2000000000ULL, true, 2700000u, false, false, false, 1u, 2u);
+    assert(dUser.needUpdate && dUser.tier == 0u && dUser.ddrMinKhz == 2700000u);
+    auto dClamp = ctrl.step(2020000000ULL, true, 9999000u, false, false, false, 1u, 2u);
+    assert(dClamp.needUpdate && dClamp.ddrMinKhz == MemlatFloorController::kDdrMaxKhz);
+}
+
+static void testTsensPerClusterAndGpuPolicy()
+{
+    using namespace x1e_tsens;
+
+    alignas(64) uint8_t tmBuf[kNumControllers][0x1000];
+    memset(tmBuf, 0, sizeof(tmBuf));
+    volatile uint8_t *bases[kNumControllers] = { tmBuf[0], tmBuf[1], tmBuf[2], tmBuf[3] };
+
+    // Populate cluster 0 hot core (99.5 C), cluster 1 cool core (62 C) with warm cpuss1 (97.0 C),
+    // cluster 2 cool core (58 C) with hot cpuss2 (98.5 C), GPUSS cool (55 C), NSP cool (50 C).
+    writeTsensChannel(tmBuf[0], 1u, 99500);
+    writeTsensChannel(tmBuf[0], 9u, 85000);
+    writeTsensChannel(tmBuf[1], 2u, 62000);
+    writeTsensChannel(tmBuf[1], 9u, 97000); // within 3 C headroom -> eff 94 C (< 95 C)
+    writeTsensChannel(tmBuf[2], 3u, 58000);
+    writeTsensChannel(tmBuf[2], 10u, 98500); // exceeds 3 C headroom -> eff 95.5 C (>= 95 C)
+    writeTsensChannel(tmBuf[3], 1u, 50000);  // NSP
+    writeTsensChannel(tmBuf[3], 7u, 55000);  // GPUSS
+
+    Snapshot snap = sampleAll(bases);
+    assert(snap.valid);
+    assert(snap.clusterMaxMc[0] == 99500 && snap.cpussMaxMc[0] == 85000);
+    assert(snap.clusterMaxMc[1] == 62000 && snap.cpussMaxMc[1] == 97000);
+    assert(snap.clusterMaxMc[2] == 58000 && snap.cpussMaxMc[2] == 98500);
+    assert(snap.nspMaxMc == 50000 && snap.gpuMaxMc == 55000);
+    assert(snap.overallMaxMc == 99500);
+    assert(maxCpuClusterMc(snap) == 99500);
+
+    ThermalPolicyState pol{};
+    ThermalPolicyDecision dec = pol.evaluate(snap, 95);
+    assert(dec.clusterMaxLvl[0] == 8u);   // 99.5 C -> d=4500 -> OPP 8
+    assert(dec.clusterMaxLvl[1] == 12u);  // cool cores + cpuss 97 C (eff 94 C) stays uncapped
+    assert(dec.clusterMaxLvl[2] == 11u);  // cpuss 98.5 C (eff 95.5 C) trims gently to OPP 11
+    assert(dec.globalMaxLvl == 8u);
+    assert(dec.overallState == 1);
+    assert(dec.gpuMaxOpp == 13);          // cool GPU is not throttled by hot CPU cluster
+
+    // Hysteresis: cluster 0 drops to 98.0 C -> still above recovery threshold for OPP 9 (97.0 C)
+    writeTsensChannel(tmBuf[0], 1u, 98000);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.clusterMaxLvl[0] == 8u);
+
+    // Cluster 0 drops to 96.5 C -> <= 97.0 C recovery for OPP 9 -> steps up one notch (8 -> 9)
+    writeTsensChannel(tmBuf[0], 1u, 96500);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.clusterMaxLvl[0] == 9u);
+
+    // Independent GPUSS thermal ladder (86 C -> OPP 10; 101 C -> OPP 2)
+    writeTsensChannel(tmBuf[3], 7u, 86000);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.gpuMaxOpp == 10);
+
+    writeTsensChannel(tmBuf[3], 7u, 101000);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.gpuMaxOpp == 2);
+
+    // Die-wide hardware-imminent emergency cap (overall >= 115 C -> OPP 2, >= 118 C -> OPP 1)
+    writeTsensChannel(tmBuf[3], 1u, 115000);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.clusterMaxLvl[0] <= 2u && dec.clusterMaxLvl[1] <= 2u && dec.clusterMaxLvl[2] <= 2u);
+    assert(dec.overallState == 2);
+
+    writeTsensChannel(tmBuf[3], 1u, 118000);
+    snap = sampleAll(bases);
+    dec = pol.evaluate(snap, 95);
+    assert(dec.clusterMaxLvl[0] == 1u && dec.clusterMaxLvl[1] == 1u && dec.clusterMaxLvl[2] == 1u);
+
+    // IOPM percentage helpers stay strictly monotonic
+    for (uint32_t lvl = 1u; lvl <= 12u; ++lvl)
+        assert(cpuSpeedLimitPercent(lvl) > cpuSpeedLimitPercent(lvl - 1u));
+    assert(gpuPerformanceLimitPercent(13) == 100u && gpuPerformanceLimitPercent(2) == 31u);
 }
 
 } // namespace
@@ -206,7 +446,16 @@ int main()
     assert(stErr.failedParam == x1e_memlat::kParamSetFreqMap);
     assert(!stErr.running);
 
-    // 5. Verify 10-core X1P-64-100 (4+3+3) topology mask: cpu7/cpu11 bits (0x080/0x800) stay clear
+    // 5. Verify DDR_QOS conservative baseline (3860 MHz) & kHz unit ceiling (1000u)
+    assert(x1e_memlat::kHamoaGroups[2].hwType == x1e_memlat::kHwDdrQosCompute);
+    assert(x1e_memlat::kHamoaGroups[2].minKhz == 0u);
+    assert(x1e_memlat::kHamoaGroups[2].maxKhz == 1000u);
+    for (uint32_t m = 0; m < 3u; ++m) {
+        assert(x1e_memlat::kHamoaDdrQosMonitors[m].map[1].cpuMhz == 3860u);
+        assert(x1e_memlat::kHamoaDdrQosMonitors[m].map[1].memMhz == 1u);
+    }
+
+    // 6. Verify 10-core X1P-64-100 (4+3+3) topology mask: cpu7/cpu11 bits (0x080/0x800) stay clear
     gMock.reset();
     x1e_memlat::State st10 = {};
     int rc10 = x1e_memlat::startHamoa(gMock.txRegs, gMock.shmem, tok, mockDelayUs, st10,
@@ -234,6 +483,133 @@ int main()
     }
     assert(groups == 3u && mons == 10u);
 
-    printf("test_memlat: PASS (71 wire msgs, 12-core defaults + 0x77f 10-core masks, query/stop/error paths OK)\n");
+    // 7. SCMI PERF DESCRIBE_LEVELS message id + 66-word v4 response fits XferResult
+    assert(x1e_cpufreq::kMsgDescLevels == 0x04u);
+    memset(gPerf.txRegs, 0, sizeof(gPerf.txRegs));
+    memset(gPerf.shmem, 0, sizeof(gPerf.shmem));
+    auto *pshm = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gPerf.shmem);
+    pshm->channel_status = x1e_cpufreq::kChanFree;
+    uint32_t req[2] = { 0u, 0u };
+    uint16_t ptok = 7u;
+    auto pr = x1e_cpufreq::scmiXfer(gPerf.txRegs, gPerf.shmem, x1e_cpufreq::kProtoPerf,
+                                    x1e_cpufreq::kMsgDescLevels, req, 2u, ptok, mockPerfDelayUs);
+    assert(pr.rc == 0);
+    assert(pr.rxWords == 66u);
+    assert((pr.rx[0] & 0xFFFu) == 13u && (pr.rx[0] >> 16) == 0u);
+    for (uint32_t j = 0; j < 13u; ++j) {
+        const uint32_t base = 1u + j * 5u;
+        assert(pr.rx[base + 0u] == j);
+        assert(pr.rx[base + 3u] == (j + 1u) * 100000u);
+        assert(pr.rx[base + 4u] == j);
+    }
+
+    // 8. setGroupMinFreqKhz txCount/floorTxCount accounting + immediate short-circuit on -2/-3/-7
+    {
+        gMock.reset();
+        x1e_memlat::State stFloor = {};
+        uint16_t ftok = 10u;
+        assert(x1e_memlat::startHamoa(gMock.txRegs, gMock.shmem, ftok, mockDelayUs, stFloor) == 0);
+        assert(stFloor.txCount == 70u && stFloor.floorTxCount == 0u && stFloor.floorErrCount == 0u);
+
+        int rcOk = x1e_memlat::setGroupMinFreqKhz(gMock.txRegs, gMock.shmem,
+                                                  x1e_memlat::kHwDdr, 4u, 2092000u,
+                                                  ftok, mockDelayUs, stFloor);
+        assert(rcOk == 0);
+        assert(stFloor.txCount == 74u && stFloor.floorTxCount == 4u && stFloor.floorErrCount == 0u);
+
+        // Channel-busy (-2): short-circuits after 1st monitor
+        auto noopDelay = [](uint32_t) {};
+        auto *shm = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gMock.shmem);
+        shm->channel_status = 0u;
+        size_t logBefore = gMock.log.size();
+        int rcBusy = x1e_memlat::setGroupMinFreqKhz(gMock.txRegs, gMock.shmem,
+                                                    x1e_memlat::kHwDdr, 4u, 3187000u,
+                                                    ftok, noopDelay, stFloor);
+        assert(rcBusy == -2);
+        assert(gMock.log.size() == logBefore);
+        assert(stFloor.txCount == 75u && stFloor.floorTxCount == 5u && stFloor.floorErrCount == 1u);
+
+        // Response timeout (-3): short-circuits after 1st monitor
+        shm->channel_status = x1e_cpufreq::kChanFree;
+        int rcTmo = x1e_memlat::setGroupMinFreqKhz(gMock.txRegs, gMock.shmem,
+                                                   x1e_memlat::kHwDdr, 4u, 3187000u,
+                                                   ftok, noopDelay, stFloor);
+        assert(rcTmo == -3);
+        assert(stFloor.txCount == 76u && stFloor.floorTxCount == 6u && stFloor.floorErrCount == 2u);
+
+        // Header/token mismatch (-7): short-circuits after 1st monitor
+        shm->channel_status = x1e_cpufreq::kChanFree;
+        auto mismatchDelay = [](uint32_t) {
+            auto *s = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gMock.shmem);
+            if (!(s->channel_status & x1e_cpufreq::kChanFree)) {
+                s->msg_header ^= (1u << 18);
+                s->msg_payload[0] = 0u;
+                s->length = 8u;
+                s->channel_status = x1e_cpufreq::kChanFree;
+            }
+        };
+        int rcBadHdr = x1e_memlat::setGroupMinFreqKhz(gMock.txRegs, gMock.shmem,
+                                                      x1e_memlat::kHwDdr, 4u, 3187000u,
+                                                      ftok, mismatchDelay, stFloor);
+        assert(rcBadHdr == -7);
+        assert(stFloor.txCount == 77u && stFloor.floorTxCount == 7u && stFloor.floorErrCount == 3u);
+    }
+
+    // 9. scmiXfer response msg_header/token mismatch & oversized length > 0x200 return -7
+    {
+        auto *pshm2 = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gPerf.shmem);
+        uint32_t req2[2] = { 0u, 0u };
+
+        memset(gPerf.shmem, 0, sizeof(gPerf.shmem));
+        pshm2->channel_status = x1e_cpufreq::kChanFree;
+        auto corruptHdrDelay = [](uint32_t) {
+            auto *s = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gPerf.shmem);
+            if (!(s->channel_status & x1e_cpufreq::kChanFree)) {
+                s->msg_header ^= (1u << 18);
+                s->msg_payload[0] = 0u;
+                s->length = 8u;
+                s->channel_status = x1e_cpufreq::kChanFree;
+            }
+        };
+        auto badHdr = x1e_cpufreq::scmiXfer(gPerf.txRegs, gPerf.shmem, x1e_cpufreq::kProtoPerf,
+                                            x1e_cpufreq::kMsgLevelSet, req2, 2u, 42u, corruptHdrDelay);
+        assert(badHdr.rc == -7);
+
+        memset(gPerf.shmem, 0, sizeof(gPerf.shmem));
+        pshm2->channel_status = x1e_cpufreq::kChanFree;
+        auto badLenDelay = [](uint32_t) {
+            auto *s = reinterpret_cast<x1e_cpufreq::ScmiShmem *>(gPerf.shmem);
+            if (!(s->channel_status & x1e_cpufreq::kChanFree)) {
+                s->msg_payload[0] = 0u;
+                s->length = 0x204u;
+                s->channel_status = x1e_cpufreq::kChanFree;
+            }
+        };
+        auto badLen = x1e_cpufreq::scmiXfer(gPerf.txRegs, gPerf.shmem, x1e_cpufreq::kProtoPerf,
+                                            x1e_cpufreq::kMsgLevelSet, req2, 2u, 43u, badLenDelay);
+        assert(badLen.rc == -7);
+    }
+
+    // 10. TickReentryGuard: single-threaded + multi-threaded TSan stress
+    {
+        x1e_cpufreq::TickReentryGuard g{};
+        assert(g.tryEnter());
+        assert(!g.tryEnter());
+        assert(g.repend == 1u);
+        assert(g.leaveAndShouldRepend());
+        assert(g.running == 0u && g.repend == 0u);
+        assert(g.tryEnter());
+        assert(!g.leaveAndShouldRepend());
+        assert(g.running == 0u && g.repend == 0u);
+    }
+    testTickReentryGuardConcurrent();
+
+    // 11. Opt-in dynamic MemlatFloorController state machine
+    testMemlatFloorController();
+
+    // 12. Per-cluster TSENS core/cpuss separation + independent GPU thermal ladder
+    testTsensPerClusterAndGpuPolicy();
+
+    printf("test_memlat: PASS (71 wire msgs, 12-core + 0x77f 10-core, DDR_QOS 1000kHz/3860MHz, setGroupMinFreqKhz short-circuit, SCMI -7, TickReentryGuard TSan, MemlatFloorController, ThermalPolicyState)\n");
     return 0;
 }
