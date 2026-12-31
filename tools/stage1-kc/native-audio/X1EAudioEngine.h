@@ -29,6 +29,7 @@
 #include "X1ESoundWireDout.h"
 #include "X1ESpeakerRecovery.h"
 #include "X1EWsaSupply.h"
+#include "X1EAudioBootPolicy.h"
 #include "../native-display/X1EPlatformShared.h"
 
 extern "C" {
@@ -1824,9 +1825,9 @@ static bool handlePeriodAnswer(const X1EArAnswer &answer)
 static bool allocSharedRings()
 {
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
-    gEng.ctlDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, 4096u, 4096u);
-    gEng.outDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kOutCh * 2u, 4096u);
-    gEng.inDesc  = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kInCh * 2u, 4096u);
+    if (!gEng.ctlDesc) gEng.ctlDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, 4096u, 4096u);
+    if (!gEng.outDesc) gEng.outDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kOutCh * 2u, 4096u);
+    if (!gEng.inDesc)  gEng.inDesc  = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, kRingFrames * kInCh * 2u, 4096u);
     if (!gEng.ctlDesc || !gEng.outDesc || !gEng.inDesc) return false;
 
     gEng.ctl = static_cast<X1EAudioControl *>(gEng.ctlDesc->getBytesNoCopy());
@@ -1942,32 +1943,47 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+static void bringUpInitial()
+{
+    if (!shouldAutoBringUp(gEng.bootMode)) return;
+    // Wait for full ADSP PAS ready (gPas.stage >= 12) + adsp_apps GLINK UP + APM status=1.
+    gEng.stage = 5;
+    bool glinkUp = false;
+    for (unsigned w = 0; w < 1200; ++w) {
+        if (x1eAudioGlinkIsUp()) { glinkUp = true; break; }
+        IOSleep(50);
+    }
+    if (!glinkUp) {
+        gEng.stage = -5;
+        return;
+    }
+    for (unsigned w = 0; w < 30; ++w) {
+        IOSleep(50); // 1.5 s total settle for full ADSP + sensors
+    }
+    if (!runStepSmmuDma() || !runStepPrm()) return;
+    bringUpLpassHardware();
+    if (shouldAutoServe(gEng.bootMode)) {
+        (void)runStepGraphsAndServe();
+    }
+}
+
 static void workerThread(void *, wait_result_t)
 {
     IOLog("X1EAudio: thread started (x1e-audio=%d, zero-MMIO until full ADSP PAS ready)\n", gEng.bootMode);
     gEng.stage = 1;
-
-    if (gEng.bootMode >= 2) {
-        // Wait for full ADSP PAS ready (gPas.stage >= 12) + adsp_apps GLINK UP + APM status=1
-        gEng.stage = 5;
-        for (unsigned w = 0; w < 600; ++w) {
-            if (x1eAudioGlinkIsUp()) break;
-            IOSleep(100);
-        }
-        if (x1eAudioGlinkIsUp()) {
-            IOSleep(1500); // let full ADSP + sensors settle cleanly
-            if (runStepSmmuDma() && runStepPrm()) {
-                bringUpLpassHardware();
-                if (gEng.bootMode >= 3) {
-                    (void)runStepGraphsAndServe();
-                }
-            }
-        } else {
-            gEng.stage = -5;
-        }
-    }
+    bool initialDone = !shouldAutoBringUp(gEng.bootMode);
 
     for (;;) {
+        if (initialDone &&
+            shouldRetryWaitForGlink(gEng.bootMode, gEng.stage, gService != nullptr) &&
+            x1eAudioGlinkIsUp()) {
+            initialDone = false;
+        }
+        if (!initialDone) {
+            bringUpInitial();
+            initialDone = true;
+        }
+
         const uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
         if (creq & 4u) {
@@ -1985,7 +2001,9 @@ static void workerThread(void *, wait_result_t)
             cancelDout();
         } else if (sreq == 60u) {
             startDoutTrial();
-        } else if (sreq && (gEng.spkRunning || gEng.micRunning || gEng.stage == 70)) {
+        } else if (shouldIgnoreBringUpStep(sreq, gEng.stage,
+                                           gEng.spkRunning != 0u, gEng.micRunning != 0u,
+                                           gService != nullptr)) {
             IOLog("X1EAudio: ignored repeated bring-up step %u while serving\n", sreq);
         } else if (sreq == 10u) {
             (void)runStepSmmuDma();
@@ -2154,12 +2172,14 @@ static inline void formatRegs(char *buf, size_t cap)
 
 static inline void startIfEnabled()
 {
-    // Default mode=1 (zero-MMIO dormant until explicitly triggered via sysctl debug.x1e_audio_ctrl)
-    // so boot-args stays <= 993 B with zero extra boot-arg bytes needed.
-    // Pass x1e-audio=0 to disable completely, or x1e-audio=3 for auto bring-up after full ADSP PAS.
-    uint32_t mode = 1u;
-    (void)PE_parse_boot_argn("x1e-audio", &mode, sizeof(mode));
-    if (mode == 0u) return;
+    // Default mode=3 (zero-MMIO until full ADSP PAS + adsp_apps GLINK ready, then automatically
+    // brings up AudioReach/SoundWire and calls publishAudioService() for CoreAudio HAL hotplug).
+    // Pass x1e-audio=0 to disable completely, or x1e-audio=1 for dormant manual bring-up.
+    // Zero extra boot-arg bytes are needed in unixnu.toml.
+    uint32_t bootArg = 0u;
+    const bool hasBootArg = PE_parse_boot_argn("x1e-audio", &bootArg, sizeof(bootArg));
+    const uint32_t mode = resolveBootMode(hasBootArg, bootArg);
+    if (!shouldStartWorker(mode)) return;
     gEng.bootMode = (int32_t)mode;
     gEng.lock = IOLockAlloc();
     if (!gEng.lock) return;
