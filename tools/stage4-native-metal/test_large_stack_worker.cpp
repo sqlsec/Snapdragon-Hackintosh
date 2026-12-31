@@ -1,24 +1,34 @@
 // SPDX-License-Identifier: MIT
-// Host unit test: X1EMetalPackCache.hpp LargeStackWorker
+// Host unit test: X1EPerfHelpers.hpp X1ELargeStackWorkerPool (sole large-stack executor;
+// replaces the duplicate single-thread LargeStackWorker previously in X1EMetalPackCache.hpp).
 // Verifies:
-//   - POD static initialization (zero __cxa_atexit, trivially destructible)
-//   - 100 calls reuse ONE single pthread_t (no per-call pthread_create/join!)
-//   - Worker stack size >= 16 MiB (verified via pthread_getattr_np / deep 4 MiB stack probe)
-//   - Recursive invocation from inside the worker runs inline with ZERO deadlock
-//   - Multi-thread concurrent callers serialize safely (TSan clean)
-#include "X1EMetalPackCache.hpp"
+//   - 100 calls on a 1-worker pool reuse ONE single pthread_t (no per-call pthread_create/join)
+//   - Worker stack size >= 16 MiB (verified via pthread_get_stacksize_np + 2 MiB stack frame)
+//   - 4-worker pool executes concurrent callers safely with <= 4 worker threads
+//   - Recursive invocation from inside a worker runs inline with ZERO deadlock
+//   - Forked child safely executes inline without joining/waiting on parent's dead worker tids
+//   - RAII DoneGuard propagates exceptions without deadlock and keeps pool healthy
+//   - Configurable idle-timeout worker reclamation releases TLS + stack and respawns on demand
+#include "X1EPerfHelpers.hpp"
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <pthread.h>
+#include <set>
+#include <stdexcept>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
-using namespace x1e_metal_cache;
+namespace {
 
-static LargeStackWorker gWorker = X1E_LARGE_STACK_WORKER_INIT;
+constexpr size_t kLargeStackDefaultBytes = 16u << 20;
 
 struct ProbeCtx {
     pthread_t seen_tid{};
@@ -27,40 +37,42 @@ struct ProbeCtx {
     int depth = 0;
     int max_depth = 0;
     pthread_t nested_tid{};
+    X1ELargeStackWorkerPool *pool = nullptr;
 };
 
-__attribute__((noinline)) static uint32_t exercise_large_stack_frame(uint32_t seed) {
+__attribute__((noinline)) uint32_t exercise_large_stack_frame(uint32_t seed) {
     // Allocate 2 MiB on the worker stack (would overflow default 512 KiB macOS pthread stack!).
     volatile uint8_t buf[2u * 1024u * 1024u];
     buf[0] = static_cast<uint8_t>(seed & 0xFFu);
-    buf[sizeof(buf) - 1u] = static_cast<uint8_t>((seed >> 8) & 0xFFu);
-    buf[sizeof(buf) / 2u] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
+    buf[sizeof(buf) / 2u] = static_cast<uint8_t>((seed >> 8) & 0xFFu);
+    buf[sizeof(buf) - 1u] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
     return static_cast<uint32_t>(buf[0]) +
            (static_cast<uint32_t>(buf[sizeof(buf) / 2u]) << 8) +
            (static_cast<uint32_t>(buf[sizeof(buf) - 1u]) << 16);
 }
 
-static size_t query_current_thread_stack_size() {
+size_t query_current_thread_stack_size() {
 #ifdef __APPLE__
     return pthread_get_stacksize_np(pthread_self());
 #else
     pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
     size_t sz = 0;
-    (void)pthread_attr_getstacksize(&attr, &sz);
-    pthread_attr_destroy(&attr);
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        (void)pthread_attr_getstacksize(&attr, &sz);
+        pthread_attr_destroy(&attr);
+    }
     return sz;
 #endif
 }
 
-static void probe_callback(void *raw) {
+void probe_callback(void *raw) {
     auto *ctx = static_cast<ProbeCtx *>(raw);
     ctx->seen_tid = pthread_self();
     ctx->stack_bytes = query_current_thread_stack_size();
     ctx->checksum = exercise_large_stack_frame(0x123456u);
 }
 
-static void recursive_callback(void *raw) {
+void recursive_callback(void *raw) {
     auto *ctx = static_cast<ProbeCtx *>(raw);
     ctx->depth += 1;
     if (ctx->depth == 1) {
@@ -69,89 +81,167 @@ static void recursive_callback(void *raw) {
         ctx->nested_tid = pthread_self();
     }
     if (ctx->depth < ctx->max_depth) {
-        large_stack_worker_run(&gWorker, recursive_callback, ctx);
+        ctx->pool->run_sync(recursive_callback, ctx);
     }
 }
 
-struct MtArg {
-    int id;
-    pthread_t expected_worker_tid;
-    std::atomic<int> *counter;
-};
-
 struct MtWorkCtx {
-    pthread_t expected_worker_tid;
+    std::mutex *mu;
+    std::set<std::thread::id> *worker_ids;
     std::atomic<int> *counter;
 };
 
-static void mt_work_cb(void *raw) {
+void mt_work_cb(void *raw) {
     auto *wctx = static_cast<MtWorkCtx *>(raw);
-    assert(pthread_equal(pthread_self(), wctx->expected_worker_tid) != 0);
+    {
+        std::lock_guard<std::mutex> lk(*wctx->mu);
+        wctx->worker_ids->insert(std::this_thread::get_id());
+    }
     wctx->counter->fetch_add(1, std::memory_order_relaxed);
 }
 
-static void *mt_caller(void *raw) {
-    auto *arg = static_cast<MtArg *>(raw);
-    for (int i = 0; i < 25; ++i) {
-        MtWorkCtx wctx{arg->expected_worker_tid, arg->counter};
-        large_stack_worker_run(&gWorker, mt_work_cb, &wctx);
-    }
-    return nullptr;
-}
+} // namespace
 
 int main() {
-    std::printf("=== test_large_stack_worker ===\n");
-    static_assert(std::is_trivially_destructible<LargeStackWorker>::value, "POD required");
+    std::printf("=== test_large_stack_worker (X1ELargeStackWorkerPool) ===\n");
 
     const pthread_t main_tid = pthread_self();
-    pthread_t first_worker_tid{};
 
-    // 1. 100 calls reuse ONE single pthread_t and run on >= 16 MiB stack
-    for (int i = 0; i < 100; ++i) {
-        ProbeCtx ctx{};
-        large_stack_worker_run(&gWorker, probe_callback, &ctx);
-        assert(pthread_equal(ctx.seen_tid, main_tid) == 0);
-        assert(ctx.stack_bytes >= kLargeStackDefaultBytes);
-        assert(ctx.checksum == (0x56u + (0x12u << 8) + (0x34u << 16)));
-        if (i == 0) {
-            first_worker_tid = ctx.seen_tid;
-        } else {
-            assert(pthread_equal(ctx.seen_tid, first_worker_tid) != 0);
-        }
-    }
-    std::printf("  [PASS] 100 calls reused 1 single worker pthread_t (stack >= %zu MiB)\n",
-                kLargeStackDefaultBytes >> 20);
-
-    // 2. Recursive invocation inside the worker runs inline with ZERO deadlock
+    // 1. 100 calls on a 1-worker 16 MiB pool reuse ONE single pthread_t.
     {
+        X1ELargeStackWorkerPool single_pool(1u, kLargeStackDefaultBytes);
+        pthread_t first_worker_tid{};
+        for (int i = 0; i < 100; ++i) {
+            ProbeCtx ctx{};
+            single_pool.run_sync(probe_callback, &ctx);
+            assert(pthread_equal(ctx.seen_tid, main_tid) == 0);
+            assert(ctx.stack_bytes >= kLargeStackDefaultBytes);
+            assert(ctx.checksum == (0x56u + (0x34u << 8) + (0x12u << 16)));
+            if (i == 0) {
+                first_worker_tid = ctx.seen_tid;
+            } else {
+                assert(pthread_equal(ctx.seen_tid, first_worker_tid) != 0);
+            }
+        }
+        std::printf("  [PASS] 100 calls reused 1 single worker pthread_t (stack >= %zu MiB)\n",
+                    kLargeStackDefaultBytes >> 20);
+
+        // 2. Recursive invocation inside the worker runs inline with ZERO deadlock.
         ProbeCtx rctx{};
         rctx.max_depth = 5;
-        large_stack_worker_run(&gWorker, recursive_callback, &rctx);
+        rctx.pool = &single_pool;
+        single_pool.run_sync(recursive_callback, &rctx);
         assert(rctx.depth == 5);
         assert(pthread_equal(rctx.seen_tid, first_worker_tid) != 0);
         assert(pthread_equal(rctx.nested_tid, first_worker_tid) != 0);
+        std::printf("  [PASS] 5-level recursive invocation ran inline on worker with zero deadlock\n");
     }
-    std::printf("  [PASS] 5-level recursive invocation ran inline on worker with zero deadlock\n");
 
-    // 3. Concurrent callers from 6 threads serialize cleanly onto the SAME 1 worker thread (TSan!)
+    // 3. Default 4-worker x 16 MiB pool handles 6 concurrent callers with <= 4 workers.
     {
+        X1ELargeStackWorkerPool pool(4u, kLargeStackDefaultBytes);
         constexpr int kCallers = 6;
         std::atomic<int> counter{0};
-        pthread_t callers[kCallers]{};
-        MtArg args[kCallers];
+        std::mutex mu;
+        std::set<std::thread::id> worker_ids;
+        std::vector<std::thread> callers;
         for (int i = 0; i < kCallers; ++i) {
-            args[i] = MtArg{i, first_worker_tid, &counter};
-            assert(pthread_create(&callers[i], nullptr, mt_caller, &args[i]) == 0);
+            callers.emplace_back([&]() {
+                for (int j = 0; j < 25; ++j) {
+                    MtWorkCtx wctx{&mu, &worker_ids, &counter};
+                    pool.run_sync(mt_work_cb, &wctx);
+                }
+            });
         }
-        for (int i = 0; i < kCallers; ++i) {
-            assert(pthread_join(callers[i], nullptr) == 0);
-        }
+        for (auto &t : callers) t.join();
         assert(counter.load() == kCallers * 25);
-    }
-    std::printf("  [PASS] 6 concurrent caller threads serialized cleanly onto 1 worker (150 calls)\n");
+        assert(!worker_ids.empty() && worker_ids.size() <= 4u);
+        std::printf("  [PASS] 6 concurrent callers ran 150 jobs across %zu (<=4) workers\n",
+                    worker_ids.size());
 
-    // Cleanly stop detached worker before exit so ASan/LSan/TSan observe zero parked threads.
-    large_stack_worker_shutdown_for_test(&gWorker);
+        // 4. Fork safety: child must run inline without deadlocking or joining stale parent tids.
+        const pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            int ran = 0;
+            pool.run_sync([](void *p) { *static_cast<int *>(p) = 42; }, &ran);
+            _exit(ran == 42 ? 0 : 1);
+        }
+        int status = 0;
+        assert(::waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        std::printf("  [PASS] forked child ran inline with zero stale-pthread join/deadlock\n");
+    }
+
+    // 5. RAII DoneGuard exception safety: throwing inside job->fn MUST NOT deadlock caller,
+    //    must rethrow cleanly, and pool remains healthy for subsequent jobs.
+    {
+        X1ELargeStackWorkerPool pool(2u, kLargeStackDefaultBytes);
+        bool caught = false;
+        try {
+            pool.run_sync(
+                [](void *) { throw std::runtime_error("x1e_simulated_codegen_throw"); },
+                nullptr);
+        } catch (const std::runtime_error &e) {
+            caught = (std::strcmp(e.what(), "x1e_simulated_codegen_throw") == 0);
+        }
+        assert(caught);
+        int ok = 0;
+        pool.run_sync([](void *p) { *static_cast<int *>(p) = 777; }, &ok);
+        assert(ok == 777);
+        std::printf("  [PASS] RAII DoneGuard propagates exception without deadlock and keeps pool healthy\n");
+    }
+
+    // 6. Configurable idle-timeout worker reclamation (50 ms): idle worker exits, invokes
+    //    thread_local destructors (releasing TLS MTLCodeGenService + 16 MiB stack), drops
+    //    worker_count() to 0, and respawns cleanly on demand for the next request.
+    {
+        static std::atomic<int> tlsDtorCount{0};
+        struct TlsSentinel {
+            bool active = false;
+            ~TlsSentinel() {
+                if (active) tlsDtorCount.fetch_add(1, std::memory_order_acq_rel);
+            }
+        };
+        tlsDtorCount.store(0, std::memory_order_release);
+
+        X1ELargeStackWorkerPool pool(2u, kLargeStackDefaultBytes, /*idleTimeoutMs=*/50ULL);
+        ProbeCtx first{};
+        pool.run_sync(
+            [](void *raw) {
+                static thread_local TlsSentinel sentinel{};
+                sentinel.active = true;
+                probe_callback(raw);
+            },
+            &first);
+        assert(pthread_equal(first.seen_tid, main_tid) == 0);
+        assert(first.stack_bytes >= kLargeStackDefaultBytes);
+        assert(pool.worker_count() == 1u);
+
+        for (int waitedMs = 0; waitedMs < 2000; waitedMs += 10) {
+            if (pool.worker_count() == 0u && tlsDtorCount.load(std::memory_order_acquire) >= 1) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(pool.worker_count() == 0u);
+        assert(tlsDtorCount.load(std::memory_order_acquire) == 1);
+
+        ProbeCtx second{};
+        pool.run_sync(
+            [](void *raw) {
+                static thread_local TlsSentinel sentinel{};
+                sentinel.active = true;
+                probe_callback(raw);
+            },
+            &second);
+        assert(pthread_equal(second.seen_tid, main_tid) == 0);
+        assert(second.stack_bytes >= kLargeStackDefaultBytes);
+        assert(second.checksum == first.checksum);
+        assert(pool.worker_count() == 1u);
+        std::printf("  [PASS] 50ms idle timeout reclaimed worker + TLS dtor and respawned cleanly on demand\n");
+    }
+
     std::printf("ALL test_large_stack_worker CHECKS PASSED!\n");
     return 0;
 }

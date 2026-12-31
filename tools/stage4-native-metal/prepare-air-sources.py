@@ -24,6 +24,133 @@ def cache_source(text):
         text = replace_once(text, hashing, hashing + f"""
         if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;
         if (memmem({data}, {size}, "air.indirect_buffer", 19)) payload_hash[0] ^= 2;""")
+    # Bounded thread-safe in-process LRU cache of authenticated NMAC v3 shader blobs.
+    # Avoids repeated open/fstat/read or cold AIR->NIR->IR3 compiles in sandboxed processes
+    # where writable disk cache directories may fail.
+    text = replace_once(
+        text,
+        "#include <map>\n#include <string>",
+        "#ifdef __APPLE__\n#include <dispatch/dispatch.h>\n#endif\n#include <list>\n#include <map>\n#include <string>\n#include <unordered_map>",
+    )
+    text = replace_once(
+        text,
+        "std::atomic<uint64_t> g_tmp_seq{1};",
+        """std::atomic<uint64_t> g_tmp_seq{1};
+
+struct X1EAirMemCache {
+    static constexpr size_t kMaxEntries = 1024u;
+    static constexpr size_t kMaxTotalBytes = 24u * 1024u * 1024u;
+    static constexpr size_t kMaxSingleBytes = 2u * 1024u * 1024u;
+
+    struct Entry {
+        std::string key;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+    };
+
+    std::mutex mu;
+    std::list<Entry> lru;
+    std::unordered_map<std::string, std::list<Entry>::iterator> index;
+    size_t total_bytes = 0u;
+
+    static std::string make_key(uint32_t chip_id, const char hex[65]) {
+        std::string k;
+        k.reserve(4u + 64u);
+        k.push_back(static_cast<char>(chip_id & 0xFFu));
+        k.push_back(static_cast<char>((chip_id >> 8) & 0xFFu));
+        k.push_back(static_cast<char>((chip_id >> 16) & 0xFFu));
+        k.push_back(static_cast<char>((chip_id >> 24) & 0xFFu));
+        k.append(hex, 64u);
+        return k;
+    }
+
+    std::shared_ptr<const std::vector<uint8_t>> get(uint32_t chip_id, const char hex[65]) {
+        const std::string k = make_key(chip_id, hex);
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = index.find(k);
+        if (it == index.end()) return nullptr;
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->blob;
+    }
+
+    void put(uint32_t chip_id, const char hex[65], const uint8_t *data, size_t size) {
+        if (!data || size == 0u || size > kMaxSingleBytes) return;
+        std::string k = make_key(chip_id, hex);
+        auto blob = std::make_shared<const std::vector<uint8_t>>(data, data + size);
+        const size_t sz = blob->size();
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = index.find(k);
+        if (it != index.end()) {
+            total_bytes -= it->second->blob->size();
+            it->second->blob = std::move(blob);
+            total_bytes += sz;
+            lru.splice(lru.begin(), lru, it->second);
+        } else {
+            lru.push_front(Entry{std::move(k), std::move(blob)});
+            index.emplace(lru.front().key, lru.begin());
+            total_bytes += sz;
+        }
+        while (lru.size() > kMaxEntries || total_bytes > kMaxTotalBytes) {
+            const auto &back = lru.back();
+            total_bytes -= back.blob->size();
+            index.erase(back.key);
+            lru.pop_back();
+        }
+    }
+
+    void put(uint32_t chip_id, const char hex[65], const std::vector<uint8_t> &bytes) {
+        put(chip_id, hex, bytes.data(), bytes.size());
+    }
+
+    // Memory-pressure eviction: critical clears all entries; warn evicts the oldest LRU half.
+    // All shared_ptr blobs are dropped strictly outside `mu`.
+    void trim_for_memory_pressure(bool critical) {
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (lru.empty()) return;
+            if (critical) {
+                to_release.reserve(lru.size());
+                for (auto &e : lru) to_release.push_back(std::move(e.blob));
+                lru.clear();
+                index.clear();
+                total_bytes = 0u;
+            } else {
+                const size_t target_entries = lru.size() / 2u;
+                const size_t target_bytes = total_bytes / 2u;
+                while (!lru.empty() && (lru.size() > target_entries || total_bytes > target_bytes)) {
+                    auto &back = lru.back();
+                    total_bytes -= back.blob->size();
+                    index.erase(back.key);
+                    to_release.push_back(std::move(back.blob));
+                    lru.pop_back();
+                }
+            }
+        }
+    }
+};
+
+X1EAirMemCache &x1e_air_mem_cache() {
+    static auto *cache = []() {
+        auto *c = new X1EAirMemCache();
+#ifdef __APPLE__
+        static dispatch_source_t sAirMemPressureSrc = nullptr;
+        sAirMemPressureSrc = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (sAirMemPressureSrc) {
+            dispatch_source_set_event_handler(sAirMemPressureSrc, ^{
+                const unsigned long flags = dispatch_source_get_data(sAirMemPressureSrc);
+                c->trim_for_memory_pressure((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0UL);
+            });
+            dispatch_resume(sAirMemPressureSrc);
+        }
+#endif
+        return c;
+    }();
+    return *cache;
+}""",
+    )
     for digest, header, payload, length in (
         ("file_sha", "file_buf.data()", "payload.data()", "payload.size()"),
         ("calc_sha", "raw_data", "raw_data + 128", "payload_bytes"),
@@ -123,10 +250,74 @@ NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
         return NM_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
-    return decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
+    const NmAirCacheStatus st_dec = decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
+    if (st_dec == NM_AIR_CACHE_HIT) {
+        x1e_air_mem_cache().put(chip_id, key->hex, blob, blob_size);
+    }
+    return st_dec;
 }
 
 NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
+    )
+    # Layer the in-process authenticated-blob RAM cache onto the encode/store and
+    # decode/load APIs (":mem:" directory bypasses disk).
+    text = replace_once(
+        text,
+        """    std::vector<uint8_t> file_buf;
+    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
+
+    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+        """    std::vector<uint8_t> file_buf;
+    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
+
+    x1e_air_mem_cache().put(shader->reflection.chip_id, key->hex, file_buf);
+    if (std::strcmp(cache_dir, ":mem:") == 0) {
+        return NM_AIR_CACHE_STORED;
+    }
+
+    const std::string sub = cache_subdir_path(cache_dir, *key);""",
+    )
+    text = replace_once(
+        text,
+        """    std::memset(out_shader, 0, sizeof(*out_shader));
+
+    const std::string final_path = cache_entry_path(cache_dir, *key);""",
+        """    std::memset(out_shader, 0, sizeof(*out_shader));
+
+    if (auto cached = x1e_air_mem_cache().get(chip_id, key->hex)) {
+        if (decode_cache_blob(cached->data(), cached->size(), chip_id, key, out_shader) == NM_AIR_CACHE_HIT) {
+            return NM_AIR_CACHE_HIT;
+        }
+        std::memset(out_shader, 0, sizeof(*out_shader));
+    }
+    if (std::strcmp(cache_dir, ":mem:") == 0) {
+        return NM_AIR_CACHE_MISS;
+    }
+
+    const std::string final_path = cache_entry_path(cache_dir, *key);""",
+    )
+    text = replace_once(
+        text,
+        """    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+    return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);""",
+        """    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+    const NmAirCacheStatus st_dec = decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
+    if (st_dec == NM_AIR_CACHE_HIT) {
+        x1e_air_mem_cache().put(chip_id, key->hex, raw);
+    }
+    return st_dec;""",
+    )
+    text = replace_once(
+        text,
+        """            return decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);""",
+        """            const NmAirCacheStatus st_dec =
+                decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);
+            if (st_dec == NM_AIR_CACHE_HIT) {
+                x1e_air_mem_cache().put(chip_id, key->hex, blob_copy);
+            }
+            return st_dec;""",
     )
     return text
 

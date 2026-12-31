@@ -500,6 +500,76 @@ static void test_ro_pcm_discovery() {
     std::printf("  [PASS] ro_pcm_dir (RO discovery w/o write probe, DISABLE_RO_PCM opt-out, writable pcm_dir precedence)\n");
 }
 
+static void test_wkwebview_container_and_tmp_metal_pack_fallback() {
+    // 1. App Container / WKWebView sandbox: darwin_cache and user_caches/<bid> are blocked,
+    //    only container <user_caches>/com.apple.metal/... is writable via Metal regex.
+    {
+        const std::string root = make_temp_dir("wkweb_container");
+        const std::string dc_base = join_path(root, "C");
+        const std::string container_caches = join_path(root, "Container/Data/Library/Caches");
+        const std::string tmp = join_path(root, "T");
+        assert(::mkdir(dc_base.c_str(), 0700) == 0);
+        assert(::mkdir(join_path(root, "Container").c_str(), 0700) == 0);
+        assert(::mkdir(join_path(root, "Container/Data").c_str(), 0700) == 0);
+        assert(::mkdir(join_path(root, "Container/Data/Library").c_str(), 0700) == 0);
+        assert(::mkdir(container_caches.c_str(), 0700) == 0);
+        assert(::mkdir(tmp.c_str(), 0700) == 0);
+
+        ChromeSeatbeltSim sim(container_caches);
+        ProbeOps ops = sim.ops();
+
+        CacheEnvInputs in{};
+        in.euid = 501;
+        in.uid = 501;
+        in.pid = 7771;
+        in.darwin_cache_dir = dc_base;
+        in.user_caches_dir = container_caches;
+        in.tmp_dir = tmp;
+        in.main_bundle_id = "com.apple.WebKit.WebContent";
+        in.os_version = "26C62";
+        in.sys_msl_seed_dir = join_path(root, "no-seed");
+
+        const CacheTarget t = select_cache_target(in, &ops);
+        assert(t.mode == CacheMode::MetalPack);
+        assert(t.pack_dir == join_path(container_caches, "com.apple.metal/x1e-nmv2-v1"));
+        assert(t.last_err == 0);
+        rm_rf_dir(root);
+    }
+
+    // 2. Strict WebContent sandbox (Tier D): only <tmp_dir>/com.apple.metal/... matches Metal regex.
+    {
+        const std::string root = make_temp_dir("webcontent_tmp_tier_d");
+        const std::string dc_base = join_path(root, "C");
+        const std::string caches = join_path(root, "Caches");
+        const std::string tmp = join_path(root, "T");
+        assert(::mkdir(dc_base.c_str(), 0700) == 0);
+        assert(::mkdir(caches.c_str(), 0700) == 0);
+        assert(::mkdir(tmp.c_str(), 0700) == 0);
+
+        ChromeSeatbeltSim sim(tmp);
+        ProbeOps ops = sim.ops();
+
+        CacheEnvInputs in{};
+        in.euid = 501;
+        in.uid = 501;
+        in.pid = 7772;
+        in.darwin_cache_dir = dc_base;
+        in.user_caches_dir = caches;
+        in.tmp_dir = tmp;
+        in.main_bundle_id = "com.apple.WebKit.WebContent";
+        in.os_version = "26C62";
+        in.sys_msl_seed_dir = join_path(root, "no-seed");
+
+        const CacheTarget t = select_cache_target(in, &ops);
+        assert(t.mode == CacheMode::MetalPack);
+        assert(t.pack_dir == join_path(tmp, "com.apple.metal/x1e-nmv2-v1"));
+        assert(t.last_err == 0);
+        rm_rf_dir(root);
+    }
+
+    std::printf("  [PASS] WKWebView container & Tier D tmp_dir MetalPack fallback\n");
+}
+
 int main() {
     std::printf("=== test_cache_selector ===\n");
     test_generic_bundle_id_helpers();
@@ -508,6 +578,7 @@ int main() {
     test_tier_b_generic_electron_and_app_sandbox();
     test_special_modes_preserved();
     test_ro_pcm_discovery();
+    test_wkwebview_container_and_tmp_metal_pack_fallback();
     std::printf("ALL test_cache_selector CHECKS PASSED!\n");
     return 0;
 }

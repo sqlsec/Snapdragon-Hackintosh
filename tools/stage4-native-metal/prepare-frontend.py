@@ -972,6 +972,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = sandbox_cache_and_ro_pcm(text)
     text = air_compiler_pool(text)
     text = dynamic_threadgroup_source(text)
+    text = enable_ram_lru_worker_pool_and_ws_air_fallback(text)
     text = compute_mip_writes(text)
     text = approximate_bicubic_with_linear(text)
     text = accept_library_paths_without_scheme(text)
@@ -1624,6 +1625,439 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
             }""",
     )
     return text
+
+
+def enable_ram_lru_worker_pool_and_ws_air_fallback(text):
+    """Enable in-process AIR/MSL RAM LRU caches (with memory-pressure trimming),
+    4-worker 16 MiB large-stack pool, raised PSO cache limits, and read-only
+    WindowServer live air-v3 fallback with first-probe Seatbelt EPERM/EACCES caching."""
+    # 1. Include X1EPerfHelpers.hpp and replace single LargeStackWorker with 4-worker pool.
+    text = replace_once(
+        text,
+        '#include "NativeMetalV2FFI.h"\n',
+        '#include "NativeMetalV2FFI.h"\n#include "X1EPerfHelpers.hpp"\n',
+    )
+    text = replace_once(
+        text,
+        """static x1e_metal_cache::LargeStackWorker sLargeStackWorker = X1E_LARGE_STACK_WORKER_INIT;
+
+static void nm_v2_run_block_on_worker(void *block) {
+    @autoreleasepool {
+        ((__bridge void (^)(void))block)();
+    }
+}
+
+static void nm_v2_on_large_stack(void (^body)(void)) {
+    if (!body) return;
+    x1e_metal_cache::large_stack_worker_run(&sLargeStackWorker,
+                                            nm_v2_run_block_on_worker,
+                                            (__bridge void *)body,
+                                            16u << 20);
+}""",
+        """static X1ELargeStackWorkerPool &nm_v2_mtl_large_stack_pool(void) {
+    // 4 persistent 16 MiB-stack workers allow concurrent MSL compiles instead of
+    // queuing behind one serialized worker; idle workers reclaim after 60 s.
+    static X1ELargeStackWorkerPool *pool = new X1ELargeStackWorkerPool(4u, 16u << 20);
+    return *pool;
+}
+
+static void nm_v2_run_block_on_worker(void *block) {
+    @autoreleasepool {
+        void (^body)(void) = (__bridge void (^)(void))block;
+        body();
+    }
+}
+
+static void nm_v2_on_large_stack(void (^body)(void)) {
+    if (!body) return;
+    X1ELargeStackWorkerPool &pool = nm_v2_mtl_large_stack_pool();
+    if (pool.is_worker_thread()) {
+        @autoreleasepool { body(); }
+        return;
+    }
+    void (^copied)(void) = [body copy];
+    pool.run_sync(&nm_v2_run_block_on_worker, (__bridge void *)copied);
+}""",
+    )
+
+    # 2. Raise PSO cache capacity to reduce shader recompilation churn in browsers/WindowServer.
+    text = replace_once(
+        text,
+        """static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+    return nm_v2_is_window_server_proc() ? 256u : 128u;
+}""",
+        """static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+    return nm_v2_is_window_server_proc() ? 1024u : 2048u;
+}""",
+    )
+
+    # 3. Cache Seatbelt EPERM/EACCES -> -1 on first probe for system AIR cache, and add
+    #    read-only fallback to WindowServer's live AIR cache (/private/var/tmp/NativeAdrenoMetal.cache/air-v3)
+    #    so UID 501 / non-strict-sandbox processes hit newly compiled WS shaders immediately
+    #    with zero Seatbelt denial log spam in strict sandboxes.
+    text = replace_once(
+        text,
+        """    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (access(kSysCachePath, R_OK | X_OK) == 0) {
+        sState.store(1, std::memory_order_release);
+        return kSysCachePath;
+    }
+    return nullptr;
+}
+#endif""",
+        """    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (access(kSysCachePath, R_OK | X_OK) == 0) {
+        sState.store(1, std::memory_order_release);
+        return kSysCachePath;
+    }
+    if (errno == EPERM || errno == EACCES) {
+        sState.store(-1, std::memory_order_release);
+    }
+    return nullptr;
+}
+
+static const char *nm_v2_ws_shared_air_cache_dir(void) {
+    static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled/denied
+    const int cur = sState.load(std::memory_order_acquire);
+    if (cur == 1) return "/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+    if (cur == -1) return nullptr;
+    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+    if (disableEnv && disableEnv[0] == '1') {
+        sState.store(-1, std::memory_order_release);
+        return nullptr;
+    }
+    static constexpr const char *kWsCachePath = "/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+    if (access(kWsCachePath, R_OK | X_OK) == 0) {
+        sState.store(1, std::memory_order_release);
+        return kWsCachePath;
+    }
+    if (errno == EPERM || errno == EACCES) {
+        sState.store(-1, std::memory_order_release);
+    }
+    return nullptr;
+}
+#endif""",
+    )
+
+    # 4. Wire in-process AIR RAM cache (":mem:") before pack/disk lookup, wire read-only
+    #    WindowServer live air-v3 fallback after system cache, and always populate RAM cache.
+    text = replace_once(
+        text,
+        """        if (!x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
+            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                haveKey = true;
+            }
+        }
+        if (haveKey && airPack) {
+            std::vector<uint8_t> blob;
+            if (airPack->load(cacheKey.bytes, blob)) {
+                if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!cacheHit && haveKey && cacheDir) {
+            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }""",
+        """        const char *memOrWritableDir = cacheDir ? cacheDir : ":mem:";
+        // Dynamic threadgroup specializations have layout-dependent IR3; never reuse or
+        // publish them through the layout-agnostic AIR RAM/pack/disk cache.
+        if (!x1e_tg::current() && !captureDebug) {
+            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                haveKey = true;
+            }
+        }
+        if (haveKey) {
+            if (nm_air_cache_load(":mem:", cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (!cacheHit && haveKey && airPack && !x1e_tg::current() && !captureDebug) {
+            std::vector<uint8_t> blob;
+            if (airPack->load(cacheKey.bytes, blob)) {
+                // On hit, nm_air_cache_decode_blob validates SHA-256/chip/key and backfills
+                // x1e_air_mem_cache so subsequent lookups hit ":mem:" with 0 pack reads.
+                if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!cacheHit && haveKey && std::strcmp(memOrWritableDir, ":mem:") != 0) {
+            if (nm_air_cache_load(memOrWritableDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }""",
+    )
+    text = replace_once(
+        text,
+        """        if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
+            if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }""",
+        """        if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
+            if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (!cacheHit && haveKey) {
+            const char *wsSharedDir = nm_v2_ws_shared_air_cache_dir();
+            if (wsSharedDir && (!cacheDir || strcmp(wsSharedDir, cacheDir) != 0) &&
+                (!sysCacheDir || strcmp(wsSharedDir, sysCacheDir) != 0)) {
+                if (nm_air_cache_load(wsSharedDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }""",
+    )
+    text = replace_once(
+        text,
+        """                if (ast == NM_AIR_OK && haveKey) {
+                    if (airPack) {
+                        uint8_t *blob = nullptr;
+                        size_t blobSize = 0;
+                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+                            blob && blobSize > 0) {
+                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                            free(blob);
+                        }
+                    } else if (cacheDir) {
+                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                    }
+                }""",
+        """                if (ast == NM_AIR_OK && haveKey) {
+                    if (airPack) {
+                        uint8_t *blob = nullptr;
+                        size_t blobSize = 0;
+                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+                            blob && blobSize > 0) {
+                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                            free(blob);
+                        }
+                    }
+                    // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
+                    (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
+                }""",
+    )
+
+    # 5. In-process MSL -> MTLB RAM LRU (64 entries / 32 MiB / 8 MiB single, with
+    #    DISPATCH_SOURCE_TYPE_MEMORYPRESSURE warn/critical trimming) + pack/disk/seed backfill.
+    msl_marker = """- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
+                               options:(MTLCompileOptions *)options
+                                 error:(NSError **)error {"""
+    text = replace_once(
+        text,
+        msl_marker,
+        """#if NM_V2_HAS_AIR_COMPILER
+static constexpr size_t kX1EMslMemCacheMaxEntries = 64u;
+static constexpr size_t kX1EMslMemCacheMaxBytes = 32u * 1024u * 1024u;
+static constexpr size_t kX1EMslMemCacheMaxSingleBytes = 8u * 1024u * 1024u;
+
+static X1EBoundedLruCache<NSData *> &nm_v2_msl_mem_cache(void) {
+    static X1EBoundedLruCache<NSData *> *cache = nullptr;
+    static dispatch_source_t sSrc = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = new X1EBoundedLruCache<NSData *>(
+            kX1EMslMemCacheMaxEntries, kX1EMslMemCacheMaxBytes, kX1EMslMemCacheMaxSingleBytes);
+        sSrc = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (sSrc) {
+            dispatch_source_set_event_handler(sSrc, ^{
+                @autoreleasepool {
+                    const unsigned long flags = dispatch_source_get_data(sSrc);
+                    (void)cache->trim_for_memory_pressure(
+                        (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0UL);
+                }
+            });
+            dispatch_resume(sSrc);
+        }
+    });
+    return *cache;
+}
+
+static NSData *nm_v2_msl_mem_cache_lookup(NSString *cachePath) {
+    if (!cachePath || cachePath.length == 0) return nil;
+    const char *utf8 = cachePath.UTF8String;
+    if (!utf8 || !utf8[0]) return nil;
+    NSData *hit = nil;
+    return nm_v2_msl_mem_cache().get(std::string(utf8), hit) ? hit : nil;
+}
+
+static void nm_v2_msl_mem_cache_store(NSString *cachePath, NSData *metallib) {
+    if (!cachePath || cachePath.length == 0 || !metallib ||
+        metallib.length < 4u || metallib.length > kX1EMslMemCacheMaxSingleBytes) {
+        return;
+    }
+    const char *utf8 = cachePath.UTF8String;
+    if (!utf8 || !utf8[0]) return;
+    NSData *immutable = [metallib copy];
+    if (!immutable || immutable.length < 4u || immutable.length > kX1EMslMemCacheMaxSingleBytes) {
+        return;
+    }
+    nm_v2_msl_mem_cache().put(std::string(utf8), immutable, static_cast<size_t>(immutable.length));
+}
+#endif
+
+""" + msl_marker,
+    )
+    text = replace_once(
+        text,
+        """        NSString *cachePath = mslPack ? nil : nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
+
+        if (haveMslKey && mslPack) {
+            std::vector<uint8_t> cachedVec;
+            if (mslPack->load(mslKey, cachedVec) &&
+                cachedVec.size() >= 4u && memcmp(cachedVec.data(), "MTLB", 4) == 0) {
+                NSData *cached = [NSData dataWithBytes:cachedVec.data() length:(NSUInteger)cachedVec.size()];
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = [self _newLibraryFromMetallibNSData:cached error:&cacheErr];
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    return cachedLib;
+                }
+            }
+        } else if (cachePath.length > 0) {
+            // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
+            NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+            if (cached) {
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
+                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                    : nil;
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    return cachedLib;
+                }
+                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
+                (void)unlink(cachePath.UTF8String);
+            }
+        }
+        // Optional read-only system MSL seed pack (/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v1/libraries0.{data,list}).
+        if (haveMslKey && sysMslSeed) {
+            std::vector<uint8_t> seedVec;
+            if (sysMslSeed->load(mslKey, seedVec) &&
+                seedVec.size() >= 4u && memcmp(seedVec.data(), "MTLB", 4) == 0) {
+                NSData *seedData = [NSData dataWithBytes:seedVec.data() length:(NSUInteger)seedVec.size()];
+                NSError *seedErr = nil;
+                id<MTLLibrary> seedLib = [self _newLibraryFromMetallibNSData:seedData error:&seedErr];
+                if (seedLib) {
+                    if ([seedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)seedLib, options);
+                    }
+                    return seedLib;
+                }
+            }
+        }""",
+        """        NSString *cachePath = mslPack ? nil : nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
+        char mslKeyHex[65]{};
+        if (haveMslKey) x1e_metal_cache::bytes_to_hex32(mslKey, mslKeyHex);
+        NSString *memKey = cachePath.length > 0 ? cachePath
+            : (haveMslKey ? [NSString stringWithFormat:@"pack:%s", mslKeyHex] : nil);
+        NSData *memCached = nm_v2_msl_mem_cache_lookup(memKey);
+        if (memCached && memCached.length >= 4u && memcmp(memCached.bytes, "MTLB", 4) == 0) {
+            NSError *memErr = nil;
+            id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memCached error:&memErr];
+            if (memLib) {
+                if ([memLib isKindOfClass:[NMV2Library class]]) {
+                    nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
+                }
+                return memLib;
+            }
+            memCached = nil;
+        }
+        if (haveMslKey && mslPack) {
+            std::vector<uint8_t> cachedVec;
+            if (mslPack->load(mslKey, cachedVec) &&
+                cachedVec.size() >= 4u && memcmp(cachedVec.data(), "MTLB", 4) == 0) {
+                NSData *cached = [NSData dataWithBytes:cachedVec.data() length:(NSUInteger)cachedVec.size()];
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = [self _newLibraryFromMetallibNSData:cached error:&cacheErr];
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    nm_v2_msl_mem_cache_store(memKey, cached);
+                    return cachedLib;
+                }
+            }
+        } else if (cachePath.length > 0) {
+            NSData *cached = memCached;
+            if (!cached) {
+                // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
+                cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+            }
+            if (cached) {
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
+                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                    : nil;
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    nm_v2_msl_mem_cache_store(memKey, cached);
+                    return cachedLib;
+                }
+                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
+                (void)unlink(cachePath.UTF8String);
+            }
+        }
+        // Optional read-only system MSL seed pack (/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v1/libraries0.{data,list}).
+        if (haveMslKey && sysMslSeed) {
+            std::vector<uint8_t> seedVec;
+            if (sysMslSeed->load(mslKey, seedVec) &&
+                seedVec.size() >= 4u && memcmp(seedVec.data(), "MTLB", 4) == 0) {
+                NSData *seedData = [NSData dataWithBytes:seedVec.data() length:(NSUInteger)seedVec.size()];
+                NSError *seedErr = nil;
+                id<MTLLibrary> seedLib = [self _newLibraryFromMetallibNSData:seedData error:&seedErr];
+                if (seedLib) {
+                    if ([seedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)seedLib, options);
+                    }
+                    nm_v2_msl_mem_cache_store(memKey, seedData);
+                    return seedLib;
+                }
+            }
+        }""",
+    )
+    text = replace_once(
+        text,
+        """                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    if (haveMslKey && mslPack) {""",
+        """                // Publish to RAM/pack/disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    nm_v2_msl_mem_cache_store(memKey, metallib);
+                    if (haveMslKey && mslPack) {""",
+    )
+    return text
+
 
 def air_compiler_pool(text):
     """Enable bounded parallel NmAirCompiler pool and deadlock-free VS || FS compilation."""
