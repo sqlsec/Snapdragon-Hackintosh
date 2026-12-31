@@ -977,9 +977,292 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = accept_library_paths_without_scheme(text)
     text = fix_gl_mipmap_and_target_arch(text)
     text = upgrade_gl_bgfx_compat(text)
+    text = harden_sysmem_policy_and_remove_vfs_polling(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
+
+
+def harden_sysmem_policy_and_remove_vfs_polling(text):
+    """Apply PixelFormatView Linear/non-UBWC fallback, OwnedTexPool BO zeroing,
+    3D-clear FB-fetch sync, 64x16 macrotile scissor alignment, and remove
+    hot-path VFS polling for x1e_ws_async_commit."""
+    # Adreno X1-85 (0x43050c01, a7xx_gen2) has ubwc_all_formats_compatible == False
+    # (Mesa freedreno_devices.py:820,848,1074; tu_image.cc:426-454,585-630).
+    # Keep full UBWC 4.0 on all normal Private/Memoryless render targets, and disable UBWC/TILE6_3
+    # only when MTLTextureUsagePixelFormatView explicitly permits cross-format reinterpretation.
+    heap_pfv_marker = """    const MTLTextureUsage usage = desc.usage;
+    const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
+    const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
+    if (usage != MTLTextureUsageUnknown && !isRt && !isStorage) {
+        return NM_LAYOUT_LINEAR;
+    }"""
+    text = replace_once(text, heap_pfv_marker, """    const MTLTextureUsage usage = desc.usage;
+    if ((usage & MTLTextureUsagePixelFormatView) != 0) {
+        return NM_LAYOUT_LINEAR;
+    }
+    const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
+    const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
+    if (usage != MTLTextureUsageUnknown && !isRt && !isStorage) {
+        return NM_LAYOUT_LINEAR;
+    }""")
+
+    ubwc_pfv_marker = """         (!isDepthStencil && sampleCount == 1 &&
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));"""
+    text = replace_once(text, ubwc_pfv_marker, """         (!isDepthStencil && sampleCount == 1 &&
+          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
+          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));""")
+
+    # OwnedTexPool reuse invariant: always zero pooled TILED_6_3 and Linear BOs on reuse
+    # (matching UBWC 4.0's reset_ubwc_flag_plane()). Skipping memset(0) leaks stale pixels on
+    # partial/scissored draws (e.g. R8Unorm/A8Unorm masks where has_8bpp_ubwc == false on X1-85).
+    tiled_pool_zero_marker = """        } else if (info.cpu_ptr) {
+            // R7 Fix 2: Private/Memoryless render targets are cleared or discarded by their render pass
+            // and cannot be CPU-mapped; skip redundant memset(0) + dc cvac on pool hit (keep zeroing
+            // for Shared or non-RT textures so partial uploads / CPU reads never see stale bytes).
+            const BOOL skipPoolZero =
+                (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+            if (!skipPoolZero) {
+                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                    ? info.size_bytes
+                    : tiled.total_bo_bytes;
+                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags);
+            }
+        }"""
+    text = replace_once(text, tiled_pool_zero_marker, """        } else if (info.cpu_ptr) {
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                ? info.size_bytes
+                : tiled.total_bo_bytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+        }""")
+
+    linear_pool_zero_marker = """    } else if (info.cpu_ptr) {
+        // R7 Fix 2: Skip redundant memset(0) + dc cvac on pool hit for Private/Memoryless render targets
+        // (keep zeroing for Shared and non-RT textures so partial uploads / CPU reads never see stale bytes).
+        const BOOL skipPoolZero =
+            (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+            ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+        if (!skipPoolZero) {
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+                ? info.size_bytes
+                : totalBytes;
+            memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                            info.token_kind, info.token_flags);
+        }
+    }"""
+    text = replace_once(text, linear_pool_zero_marker, """    } else if (info.cpu_ptr) {
+        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+            ? info.size_bytes
+            : totalBytes;
+        memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                        info.token_kind, info.token_flags);
+    }""")
+
+    # 3D RB Clear Draw writes cleared pixels into CCU color cache without issuing
+    # CCU_CLEAN_COLOR + CACHE_INVALIDATE7. Track a pending FB-fetch sync flag so the first
+    # draw using [[color(0)]] flushes RB->TPL1 while non-FBF passes incur zero extra barriers.
+    t2_ivar_marker = """    // X1E_TRACKA_T6_SCISSOR_FBF: deferred scissor-disjoint FB-fetch barrier elision
+    BOOL _x1ePendingFbf;"""
+    text = replace_once(text, t2_ivar_marker, t2_ivar_marker + "\n    BOOL _x1eClearDrawPendingFbfSync;")
+
+    t2_clear_draw_marker = """        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        enc->_pipeline = nil;"""
+    text = replace_once(text, t2_clear_draw_marker, """        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        enc->_x1eClearDrawPendingFbfSync = YES;
+        enc->_pipeline = nil;""")
+
+    t2_barrier_clear_marker = """            _x1eFbfEverEmitted = YES;
+            _x1eDirtyRectCount = 0u;
+            _x1ePendingFbf = NO;
+        } else if (!fbFetchOnly) {
+            _x1ePendingFbf = NO;
+            _x1eDirtyRectCount = 0u;
+        }"""
+    text = replace_once(text, t2_barrier_clear_marker, """            _x1eFbfEverEmitted = YES;
+            _x1eDirtyRectCount = 0u;
+            _x1ePendingFbf = NO;
+            _x1eClearDrawPendingFbfSync = NO;
+        } else if (!fbFetchOnly) {
+            _x1ePendingFbf = NO;
+            _x1eDirtyRectCount = 0u;
+            _x1eClearDrawPendingFbfSync = NO;
+        }""")
+
+    # Deferred scissor-disjoint FB-fetch barrier elision:
+    # 1. Align scissor overlap tracking outward to Adreno A7xx UBWC 4.0 64x16 macrotile
+    #    boundaries so adjacent draws sharing a UBWC flag byte / CCU cache line cannot elide.
+    # 2. Keep _x1ePendingFbf = YES across disjoint scissor draws and clear it only when the
+    #    deferred barrier is actually emitted.
+    # 3. Sync 3D Clear Draw -> first FB-fetch draw before recording the draw's own dirty rect.
+    t6_scissor_marker = """    if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
+        const MTLScissorRect curSc = (_scissorCount == 1u)
+            ? _slots->scissors[0]
+            : MTLScissorRect{0u, 0u, (NSUInteger)_renderWidth, (NSUInteger)_renderHeight};
+        if (_x1ePendingFbf) {
+            BOOL overlaps = (_scissorCount != 1u);
+            if (!overlaps) {
+                const NSUInteger ax0 = curSc.x, ay0 = curSc.y;
+                const NSUInteger ax1 = ax0 + curSc.width, ay1 = ay0 + curSc.height;
+                for (uint32_t ri = 0u; ri < _x1eDirtyRectCount; ++ri) {
+                    const MTLScissorRect &dr = _x1eDirtyRects[ri];
+                    if (ax0 < dr.x + dr.width && dr.x < ax1 && ay0 < dr.y + dr.height && dr.y < ay1) {
+                        overlaps = YES;
+                        break;
+                    }
+                }
+            }
+            _x1ePendingFbf = NO;
+            if (overlaps) {
+                const int32_t brc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+                if (brc != NM_V2_OK) {
+                    [self _recordError:brc message:@"deferred fb-fetch barrier failed"];
+                    return NO;
+                }
+                _x1eDirtyRectCount = 0u;
+            }
+        }
+        if (_x1eDirtyRectCount < 8u) {
+            _x1eDirtyRects[_x1eDirtyRectCount++] = curSc;
+        } else {
+            MTLScissorRect &u = _x1eDirtyRects[7];
+            const NSUInteger x0 = (curSc.x < u.x) ? curSc.x : u.x;
+            const NSUInteger y0 = (curSc.y < u.y) ? curSc.y : u.y;
+            const NSUInteger x1 = ((curSc.x + curSc.width) > (u.x + u.width)) ? (curSc.x + curSc.width) : (u.x + u.width);
+            const NSUInteger y1 = ((curSc.y + curSc.height) > (u.y + u.height)) ? (curSc.y + curSc.height) : (u.y + u.height);
+            u = MTLScissorRect{x0, y0, x1 - x0, y1 - y0};
+        }
+    }"""
+    text = replace_once(text, t6_scissor_marker, """    if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
+        if (_x1eClearDrawPendingFbfSync && _pipeline && _pipeline->_fsFbFetchMask != 0u) {
+            const int32_t brc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+            if (brc != NM_V2_OK) {
+                [self _recordError:brc message:@"3d clear fb-fetch sync barrier failed"];
+                return NO;
+            }
+            _cmdBuf->_hasGpuCommands = YES;
+            _x1eClearDrawPendingFbfSync = NO;
+            _x1eFbfEverEmitted = YES;
+            _x1ePendingFbf = NO;
+            _x1eDirtyRectCount = 0u;
+        }
+        const MTLScissorRect rawSc = (_scissorCount == 1u)
+            ? _slots->scissors[0]
+            : MTLScissorRect{0u, 0u, (NSUInteger)_renderWidth, (NSUInteger)_renderHeight};
+        const NSUInteger rawX0 = (rawSc.x < (NSUInteger)_renderWidth) ? rawSc.x : (NSUInteger)_renderWidth;
+        const NSUInteger rawY0 = (rawSc.y < (NSUInteger)_renderHeight) ? rawSc.y : (NSUInteger)_renderHeight;
+        const NSUInteger rawX1 = (rawSc.width <= (NSUInteger)_renderWidth - rawX0)
+            ? (rawX0 + rawSc.width) : (NSUInteger)_renderWidth;
+        const NSUInteger rawY1 = (rawSc.height <= (NSUInteger)_renderHeight - rawY0)
+            ? (rawY0 + rawSc.height) : (NSUInteger)_renderHeight;
+        const NSUInteger mtX0 = rawX0 & ~(NSUInteger)63u;
+        const NSUInteger mtY0 = rawY0 & ~(NSUInteger)15u;
+        const NSUInteger mtX1 = (rawX1 > rawX0) ? ((rawX1 + 63u) & ~(NSUInteger)63u) : mtX0;
+        const NSUInteger mtY1 = (rawY1 > rawY0) ? ((rawY1 + 15u) & ~(NSUInteger)15u) : mtY0;
+        const MTLScissorRect curSc = MTLScissorRect{mtX0, mtY0, mtX1 - mtX0, mtY1 - mtY0};
+        if (_x1ePendingFbf) {
+            BOOL overlaps = (_scissorCount != 1u);
+            if (!overlaps) {
+                const NSUInteger ax0 = curSc.x, ay0 = curSc.y;
+                const NSUInteger ax1 = ax0 + curSc.width, ay1 = ay0 + curSc.height;
+                for (uint32_t ri = 0u; ri < _x1eDirtyRectCount; ++ri) {
+                    const MTLScissorRect &dr = _x1eDirtyRects[ri];
+                    if (ax0 < dr.x + dr.width && dr.x < ax1 && ay0 < dr.y + dr.height && dr.y < ay1) {
+                        overlaps = YES;
+                        break;
+                    }
+                }
+            }
+            if (overlaps) {
+                const int32_t brc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+                if (brc != NM_V2_OK) {
+                    [self _recordError:brc message:@"deferred fb-fetch barrier failed"];
+                    return NO;
+                }
+                _cmdBuf->_hasGpuCommands = YES;
+                _x1ePendingFbf = NO;
+                _x1eDirtyRectCount = 0u;
+            }
+        }
+        if (_x1eDirtyRectCount < 8u) {
+            _x1eDirtyRects[_x1eDirtyRectCount++] = curSc;
+        } else {
+            MTLScissorRect &u = _x1eDirtyRects[7];
+            const NSUInteger x0 = (curSc.x < u.x) ? curSc.x : u.x;
+            const NSUInteger y0 = (curSc.y < u.y) ? curSc.y : u.y;
+            const NSUInteger x1 = ((curSc.x + curSc.width) > (u.x + u.width)) ? (curSc.x + curSc.width) : (u.x + u.width);
+            const NSUInteger y1 = ((curSc.y + curSc.height) > (u.y + u.height)) ? (curSc.y + curSc.height) : (u.y + u.height);
+            u = MTLScissorRect{x0, y0, x1 - x0, y1 - y0};
+        }
+    } else if (_x1eClearDrawPendingFbfSync && _pipeline && _pipeline->_fsFbFetchMask != 0u) {
+        const int32_t brc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+        if (brc != NM_V2_OK) {
+            [self _recordError:brc message:@"3d clear fb-fetch sync barrier failed"];
+            return NO;
+        }
+        _cmdBuf->_hasGpuCommands = YES;
+        _x1eClearDrawPendingFbfSync = NO;
+        _x1eFbfEverEmitted = YES;
+        _x1ePendingFbf = NO;
+        _x1eDirtyRectCount = 0u;
+    }""")
+
+    # Fast-path in drawIndexedPrimitives: do not skip _x1eDirtyRects recording or
+    # _x1ePendingFbf overlap checks when deferred scissor FB-fetch tracking is active.
+    r14_fastpath_marker = """        _pipeline->_fsFbFetchMask == 0u &&
+        (!_vertexBuffersDirty || _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
+        !sLogDrawsFast) {"""
+    text = replace_once(text, r14_fastpath_marker, """        _pipeline->_fsFbFetchMask == 0u &&
+        (!_vertexBuffersDirty || _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
+        !(nm_v2_is_window_server_proc() && ((x1e_ws_trackA_flags() & 0x20u) != 0u) &&
+          (_x1ePendingFbf || _x1eDirtyRectCount == 0u)) &&
+        !sLogDrawsFast) {""")
+
+    # Eliminate 2-second hot-path open("/Library/GPUBundles/x1e_ws_async_commit") polling;
+    # read X1E_WS_ASYNC_COMMIT once via dispatch_once (default 0 = inline commit).
+    text = replace_once(
+        text,
+        """            static std::atomic<uint64_t> sWsAsyncLastCheckNs{0ULL};
+            static std::atomic<uint32_t> sWsAsyncMode{0u};
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint64_t lastNs = sWsAsyncLastCheckNs.load(std::memory_order_relaxed);
+            if (lastNs == 0ULL || (nowNs - lastNs) >= 2000000000ULL) {
+                sWsAsyncLastCheckNs.store(nowNs, std::memory_order_relaxed);
+                uint32_t m = 0u;
+                if (const char *env = getenv("X1E_WS_ASYNC_COMMIT")) {
+                    if (env[0] == '1') m = 1u;
+                    else if (env[0] == '2') m = 2u;
+                } else {
+                    const int fd = open("/Library/GPUBundles/x1e_ws_async_commit", O_RDONLY);
+                    if (fd >= 0) {
+                        char ch = '0';
+                        if (read(fd, &ch, 1) == 1) {
+                            if (ch == '1') m = 1u;
+                            else if (ch == '2') m = 2u;
+                        }
+                        close(fd);
+                    }
+                }
+                sWsAsyncMode.store(m, std::memory_order_relaxed);
+            }
+            const uint32_t mode = sWsAsyncMode.load(std::memory_order_relaxed);""",
+        """            static uint32_t sWsAsyncMode = 0u;
+            static dispatch_once_t sWsAsyncOnce;
+            dispatch_once(&sWsAsyncOnce, ^{
+                if (const char *env = getenv("X1E_WS_ASYNC_COMMIT")) {
+                    if (env[0] == '1') sWsAsyncMode = 1u;
+                    else if (env[0] == '2') sWsAsyncMode = 2u;
+                }
+            });
+            const uint32_t mode = sWsAsyncMode;""",
+    )
+    return text
 
 def sandbox_cache_and_ro_pcm(text):
     """Enable sandbox-safe Metal pack shader cache, persistent 16 MiB worker, and shared RO-PCM."""
