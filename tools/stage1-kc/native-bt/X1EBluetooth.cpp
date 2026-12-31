@@ -34,12 +34,17 @@
 
 extern "C" {
 #include "X1EGeniUart.h"
+#include "X1EBtIrqPolicy.h"
 #include "X1EQcaBt.h"
 #include "X1EBtH4.h"
 #include "X1EBtTty.h"
 void thread_set_thread_name(thread_t th, const char *name);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+IOReturn armcpu_spi_set_affinity(uint32_t intid, uint32_t logicalCpu);
+uint64_t armcpu_spi_get_router(uint32_t intid);
+extern volatile uint32_t armcpu_smp_running;
 extern volatile uint64_t x1e_bt_h4_pacfix_count;
 }
 
@@ -129,6 +134,7 @@ struct BtState {
     // B2 IRQ & worker wakeup state
     bool irqAttached = false;
     bool irqStormFallback = false;
+    volatile uint32_t irqCpu = 0;
     uint32_t irqReadback = 0;
     uint64_t irqRouter = ~0ULL;
     uint64_t irqCount = 0;
@@ -331,11 +337,18 @@ void btUartIrq(void *)
     uint32_t sIrq = 0, mIrq = 0;
     x1e_geni_uart_isr_mask_and_clear(&gBt.uart, &sIrq, &mIrq);
 
+    if (__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
+        (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
+        return;
+    }
+
     __atomic_add_fetch(&gBt.irqCount, 1ULL, __ATOMIC_RELAXED);
     if (sIrq == 0u && mIrq == 0u) {
         __atomic_add_fetch(&gBt.irqEmpty, 1ULL, __ATOMIC_RELAXED);
-        if (++gBt.irqConsecEmpty >= 1000u)
+        if (++gBt.irqConsecEmpty >= 1000u) {
+            (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
             __atomic_store_n(&gBt.irqStormFallback, true, __ATOMIC_RELEASE);
+        }
     } else {
         gBt.irqConsecEmpty = 0u;
     }
@@ -345,6 +358,7 @@ void btUartIrq(void *)
         gBt.irqWindowStartMs = nowMs;
         gBt.irqWindowCount = 1u;
     } else if (++gBt.irqWindowCount >= 50000u) {
+        (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
         __atomic_store_n(&gBt.irqStormFallback, true, __ATOMIC_RELEASE);
     }
 
@@ -587,9 +601,38 @@ void runB2Loop()
         const IOReturn rc = armcpu_spi_attach(X1E_UART14_INTID, false, btUartIrq, nullptr,
                                               &gBt.irqReadback, &gBt.irqRouter);
         if (rc == kIOReturnSuccess) {
-            gBt.irqAttached = true;
-            x1ebt_log("B2 GIC INTID %u attached (rb=%#x router=%#llx)\n",
-                      X1E_UART14_INTID, gBt.irqReadback, static_cast<unsigned long long>(gBt.irqRouter));
+            (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
+            __atomic_store_n(&gBt.irqCpu, 0u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
+                x1ebt_log("B2 GIC INTID %u tripped storm during attach -> polling fallback\n",
+                          X1E_UART14_INTID);
+            } else {
+                uint32_t appliedCpu = 0u;
+                const uint32_t onlineCpus = x1e_bt_online_cpus(
+                    __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+                const IOReturn affRc = static_cast<IOReturn>(x1e_bt_route_spi_offload(
+                    X1E_UART14_INTID, X1E_BT_DEFAULT_IRQ_CPU, onlineCpus,
+                    armcpu_spi_set_affinity, &appliedCpu,
+                    kIOReturnSuccess, kIOReturnNotReady));
+                __atomic_store_n(&gBt.irqCpu, appliedCpu, __ATOMIC_RELEASE);
+                if (appliedCpu != 0u) {
+                    gBt.irqRouter = armcpu_spi_get_router(X1E_UART14_INTID);
+                } else if (onlineCpus <= 1u) {
+                    x1ebt_log("B2 GIC INTID %u deferred affinity (ncpus=1, keeping cpu 0)\n",
+                              X1E_UART14_INTID);
+                } else if (affRc != kIOReturnSuccess) {
+                    x1ebt_log("B2 GIC INTID %u affinity pref=%u (ncpus=%u) failed rc=%#x (keeping cpu 0)\n",
+                              X1E_UART14_INTID, X1E_BT_DEFAULT_IRQ_CPU, onlineCpus, affRc);
+                }
+                if (!__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
+                    (void)armcpu_spi_set_enabled(X1E_UART14_INTID, true);
+                    gBt.irqAttached = true;
+                }
+            }
+            x1ebt_log("B2 GIC INTID %u attached=%u (cpu=%u rb=%#x router=%#llx)\n",
+                      X1E_UART14_INTID, gBt.irqAttached ? 1u : 0u,
+                      __atomic_load_n(&gBt.irqCpu, __ATOMIC_ACQUIRE),
+                      gBt.irqReadback, static_cast<unsigned long long>(gBt.irqRouter));
         } else {
             x1ebt_log("B2 GIC INTID %u attach failed rc=%#x -> polling fallback\n",
                       X1E_UART14_INTID, rc);
@@ -894,7 +937,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "qca: prod=%#x soc=%#x rom=%#x patch=%#x bid=%#x nvm=%s segs=%u/%u\n"
         "hci: ver=%u rev=%#x lmp=%u mfg=%#x sub=%#x bdaddr=%02x:%02x:%02x:%02x:%02x:%02x build=%s\n"
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
-        "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
+        "irq: want=%u attached=%u storm_fallback=%u intid=%u cpu=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
         "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
@@ -913,7 +956,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.info.build_info[0] ? gBt.info.build_info : "-",
         gBt.info.le_reports, gBt.info.le_unique_count, gBt.info.hw_errors, gBt.info.ibs_bytes_skipped,
         gBt.wantIrq, gBt.irqAttached ? 1u : 0u, gBt.irqStormFallback ? 1u : 0u,
-        X1E_UART14_INTID, gBt.irqReadback,
+        X1E_UART14_INTID, __atomic_load_n(&gBt.irqCpu, __ATOMIC_ACQUIRE), gBt.irqReadback,
         __atomic_load_n(&gBt.irqCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gBt.irqEmpty, __ATOMIC_RELAXED),
         ts.node_created ? 1u : 0u, ts.is_open ? 1u : 0u, ts.boot_state, ts.open_gen,

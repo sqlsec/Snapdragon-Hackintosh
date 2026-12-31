@@ -21,10 +21,15 @@
 extern "C" {
 #include "QcomGlink.h"
 #include "X1ECdspCore.h"
+#include "X1ECdspIrqPolicy.h"
 #include "../native-display/X1EFastRpcCore.h"
 void thread_set_thread_name(thread_t th, const char *name);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+IOReturn armcpu_spi_set_affinity(uint32_t intid, uint32_t logicalCpu);
+uint64_t armcpu_spi_get_router(uint32_t intid);
+extern volatile uint32_t armcpu_smp_running;
 }
 
 class IOSurface;
@@ -106,8 +111,10 @@ struct AneTraceState {
 static AneTraceState gAneTrace{};
 static bool          gAneSysctlRegistered = false;
 
+static IOLock           *gCdspIrqLock = nullptr;
 static volatile int32_t  gCdspCoherent = 0;
 static volatile int32_t  gCdspIrqEn = 0;
+static volatile uint32_t gCdspIrqCpu = 0u;
 static volatile bool     gCdspIrqAttached = false;
 static volatile bool     gCdspIrqTripped = false;
 static volatile uint64_t gCdspIrqOk = 0ULL;
@@ -269,6 +276,10 @@ static void kickPoller()
 
 static void cdspIpccIrqHandler(void *)
 {
+    if (__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE)) {
+        (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false);
+        return;
+    }
     const uint32_t cdspGlinkId = x1e_cdsp_pas::ipccId(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
     bool gotGlink = false;
     bool gotAny = false;
@@ -290,6 +301,7 @@ static void cdspIpccIrqHandler(void *)
         __atomic_fetch_add(&gCdspIrqStray, 1ULL, __ATOMIC_RELAXED);
         if (__atomic_fetch_add(&gCdspIrqConsecStray, 1u, __ATOMIC_RELAXED) + 1u > 10000u) {
             x1e_cdsp_pas::ipccRecvDisable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+            (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false);
             __atomic_store_n(&gCdspIrqTripped, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gCdspIrqEn, 0, __ATOMIC_RELEASE);
             kickPoller();
@@ -301,10 +313,18 @@ static void cdspIpccIrqHandler(void *)
 
 static int setCdspIrqEnabled(bool enable)
 {
-    if (!x1e_cdsp_pas::ipccReady()) return ENXIO;
+    if (gCdspIrqLock) IOLockLock(gCdspIrqLock);
+    if (!x1e_cdsp_pas::ipccReady()) {
+        if (gCdspIrqLock) IOLockUnlock(gCdspIrqLock);
+        return ENXIO;
+    }
     if (!enable) {
         x1e_cdsp_pas::ipccRecvDisable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+        if (__atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE)) {
+            (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false);
+        }
         __atomic_store_n(&gCdspIrqEn, 0, __ATOMIC_RELEASE);
+        if (gCdspIrqLock) IOLockUnlock(gCdspIrqLock);
         kickPoller();
         return 0;
     }
@@ -319,17 +339,64 @@ static int setCdspIrqEnabled(bool enable)
         const IOReturn rc = armcpu_spi_attach(x1e_cdsp_pas::kIpccSpiIntid, false,
                                               cdspIpccIrqHandler, nullptr, &rb, &router);
         if (rc != kIOReturnSuccess) {
+            if (gCdspIrqLock) IOLockUnlock(gCdspIrqLock);
             IOLog("[x1e-cdsp] IPCC SPI %u attach failed rc=%#x\n", x1e_cdsp_pas::kIpccSpiIntid, rc);
             return EIO;
         }
+        (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false);
+        if (!x1e_cdsp_can_arm_spi(__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&gCdspIrqAttached, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gCdspIrqEn, 0, __ATOMIC_RELEASE);
+            if (gCdspIrqLock) IOLockUnlock(gCdspIrqLock);
+            IOLog("[x1e-cdsp] IPCC SPI %u tripped storm during attach; keeping disabled\n",
+                  x1e_cdsp_pas::kIpccSpiIntid);
+            kickPoller();
+            return EIO;
+        }
+        uint32_t appliedCpu = 0u;
+        const uint32_t onlineCpus = x1e_cdsp_online_cpus(
+            __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+        const IOReturn affRc = static_cast<IOReturn>(x1e_cdsp_route_spi_offload(
+            x1e_cdsp_pas::kIpccSpiIntid, X1E_CDSP_DEFAULT_IRQ_CPU, onlineCpus,
+            armcpu_spi_set_affinity, &appliedCpu,
+            kIOReturnSuccess, kIOReturnNotReady));
+        if (appliedCpu != 0u) {
+            router = armcpu_spi_get_router(x1e_cdsp_pas::kIpccSpiIntid);
+        } else if (onlineCpus <= 1u) {
+            IOLog("[x1e-cdsp] IPCC SPI %u deferred affinity (ncpus=1, keeping cpu 0)\n",
+                  x1e_cdsp_pas::kIpccSpiIntid);
+        } else if (affRc != kIOReturnSuccess) {
+            IOLog("[x1e-cdsp] IPCC SPI %u affinity pref=%u (ncpus=%u) failed rc=%#x (keeping cpu 0)\n",
+                  x1e_cdsp_pas::kIpccSpiIntid, X1E_CDSP_DEFAULT_IRQ_CPU, onlineCpus, affRc);
+        }
+        __atomic_store_n(&gCdspIrqCpu, appliedCpu, __ATOMIC_RELEASE);
         __atomic_store_n(&gCdspIrqAttached, true, __ATOMIC_RELEASE);
-        IOLog("[x1e-cdsp] IPCC SPI %u attached (rb=%#x router=%#llx)\n",
-              x1e_cdsp_pas::kIpccSpiIntid, rb, static_cast<unsigned long long>(router));
+        IOLog("[x1e-cdsp] IPCC SPI %u attached (cpu=%u rb=%#x router=%#llx)\n",
+              x1e_cdsp_pas::kIpccSpiIntid, appliedCpu, rb, static_cast<unsigned long long>(router));
+    } else {
+        (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false);
+        if (__atomic_load_n(&gCdspIrqCpu, __ATOMIC_ACQUIRE) == 0u) {
+            uint32_t appliedCpu = 0u;
+            const uint32_t onlineCpus = x1e_cdsp_online_cpus(
+                __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+            if (onlineCpus > 1u &&
+                x1e_cdsp_route_spi_offload(x1e_cdsp_pas::kIpccSpiIntid, X1E_CDSP_DEFAULT_IRQ_CPU, onlineCpus,
+                                           armcpu_spi_set_affinity, &appliedCpu,
+                                           kIOReturnSuccess, kIOReturnNotReady) == kIOReturnSuccess &&
+                appliedCpu != 0u) {
+                __atomic_store_n(&gCdspIrqCpu, appliedCpu, __ATOMIC_RELEASE);
+                IOLog("[x1e-cdsp] IPCC SPI %u deferred affinity routed -> cpu=%u router=%#llx\n",
+                      x1e_cdsp_pas::kIpccSpiIntid, appliedCpu,
+                      static_cast<unsigned long long>(armcpu_spi_get_router(x1e_cdsp_pas::kIpccSpiIntid)));
+            }
+        }
     }
     __atomic_store_n(&gCdspIrqTripped, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gCdspIrqConsecStray, 0u, __ATOMIC_RELAXED);
     x1e_cdsp_pas::ipccRecvEnable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+    (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true);
     __atomic_store_n(&gCdspIrqEn, 1, __ATOMIC_RELEASE);
+    if (gCdspIrqLock) IOLockUnlock(gCdspIrqLock);
     kickPoller();
     return 0;
 }
@@ -1078,7 +1145,7 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
         "rootPdStage=%d calls=%u opensOk=%u opensMiss=%u activeNpu=%u cbMask=0x%x last=\"%s\" miss=\"%s\" "
         "iosurfImports=%llu aneOpens=%u aneCalls=%u "
         "planCleanNs=%llu planCount=%llu wtCleanNs=%llu wtCount=%llu scratchCleanNs=%llu scratchCount=%llu "
-        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu",
+        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqCpu=%u irqOk=%llu irqOther=%llu irqStray=%llu",
         static_cast<int>(__atomic_load_n(&x1e_cdsp_pas::gPas.stage, __ATOMIC_ACQUIRE)),
         x1e_cdsp_pas::gPas.glinkChanUp ? 1 : 0,
         __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE) ? 1 : 0,
@@ -1104,6 +1171,7 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
         __atomic_load_n(&gSurfCleanNs, __ATOMIC_RELAXED), __atomic_load_n(&gSurfCleanCount, __ATOMIC_RELAXED),
         static_cast<int>(__atomic_load_n(&gCdspCoherent, __ATOMIC_ACQUIRE)),
         static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE)),
+        __atomic_load_n(&gCdspIrqCpu, __ATOMIC_ACQUIRE),
         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOk, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOther, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)));
@@ -1265,6 +1333,7 @@ bool X1ECdspNpu::start(IOService *provider)
         return false;
 
     if (!gMux.lock) gMux.lock = IOLockAlloc();
+    if (!gCdspIrqLock) gCdspIrqLock = IOLockAlloc();
     x1e_cdsp_smmu::initGlobal();
 
     PE_parse_boot_argn("x1e-cdsp", &gBootMode, sizeof(gBootMode));
