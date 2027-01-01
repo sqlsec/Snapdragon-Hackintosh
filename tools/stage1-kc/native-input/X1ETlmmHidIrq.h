@@ -36,6 +36,8 @@ static constexpr uint32_t kX1ETlmmRegIntrCfg    = 0x08u;
 static constexpr uint32_t kX1ETlmmRegIntrStatus = 0x0Cu;
 
 static constexpr uint32_t kX1ETlmmSummaryIntid  = 240u; /* GIC SPI 208 + 32 */
+static constexpr uint32_t kX1ETlmmDefaultIrqCpu = 11u;  /* Cluster 2 core 3 */
+static constexpr uint32_t kX1ETlmmMaxSmpSlots   = 16u;  /* Matches ARMCPU_SMP_SLOTS */
 static constexpr uint64_t kX1EGicdPhysBase      = 0x17000000ULL;
 static constexpr uint32_t kX1EGicdSize          = 0x10000u;
 static constexpr uint32_t kX1EGicdIcenablerOff  = 0x180u;
@@ -91,6 +93,67 @@ static inline uint32_t x1e_tlmm_decide_timer_us(bool irq_active, bool needs_fast
     if (!irq_active)
         return poll_us;
     return needs_fast_tick ? poll_us : watchdog_us;
+}
+
+static inline uint32_t x1e_tlmm_online_cpus(uint32_t secondary_running)
+{
+    return (secondary_running < kX1ETlmmMaxSmpSlots)
+               ? (secondary_running + 1u)
+               : kX1ETlmmMaxSmpSlots;
+}
+
+static inline uint32_t x1e_tlmm_select_irq_cpu(uint32_t preferred_cpu, uint32_t online_cpus)
+{
+    const uint32_t ncpus = (online_cpus == 0u) ? 1u
+                         : ((online_cpus <= kX1ETlmmMaxSmpSlots) ? online_cpus : kX1ETlmmMaxSmpSlots);
+    if (ncpus <= 1u || preferred_cpu == 0u)
+        return 0u;
+    if (preferred_cpu < ncpus)
+        return preferred_cpu;
+    if (ncpus > 4u) {
+        const uint32_t pool = ncpus - 4u;
+        return (ncpus - 1u) - ((preferred_cpu - ncpus) % pool);
+    }
+    return 1u + ((preferred_cpu - 1u) % (ncpus - 1u));
+}
+
+template <typename SetAffinityFn>
+static inline int x1e_tlmm_route_spi_offload(uint32_t intid,
+                                             uint32_t preferred_cpu,
+                                             uint32_t online_cpus,
+                                             SetAffinityFn &&set_affinity_fn,
+                                             uint32_t *applied_cpu,
+                                             int success_code,
+                                             int not_ready_code)
+{
+    if (applied_cpu)
+        *applied_cpu = 0u;
+    const uint32_t ncpus = (online_cpus == 0u) ? 1u
+                         : ((online_cpus <= kX1ETlmmMaxSmpSlots) ? online_cpus : kX1ETlmmMaxSmpSlots);
+    const uint32_t primary = x1e_tlmm_select_irq_cpu(preferred_cpu, ncpus);
+    if (primary == 0u)
+        return success_code;
+    int rc = set_affinity_fn(intid, primary);
+    if (rc == success_code) {
+        if (applied_cpu)
+            *applied_cpu = primary;
+        return success_code;
+    }
+    if (rc != not_ready_code)
+        return rc;
+    for (uint32_t cand = ncpus - 1u; cand >= 1u; --cand) {
+        if (cand == primary)
+            continue;
+        rc = set_affinity_fn(intid, cand);
+        if (rc == success_code) {
+            if (applied_cpu)
+                *applied_cpu = cand;
+            return success_code;
+        }
+        if (rc != not_ready_code)
+            return rc;
+    }
+    return rc;
 }
 
 class X1ETlmmIrqCore {
@@ -232,6 +295,16 @@ public:
 
     uint32_t handleSummaryIrq(uint64_t nowUs)
     {
+        /* If storm was already tripped, unconditionally re-mask GICv3 INTID 240
+         * and return immediately so a LEVEL_HIGH livelock is impossible. */
+        if (__atomic_load_n(&stormTripped, __ATOMIC_ACQUIRE)) {
+            if (gicdBase) {
+                const uint32_t off = (kX1EGicdIcenablerOff + (summaryIntid / 32u) * 4u) / 4u;
+                gicdBase[off] = (1u << (summaryIntid % 32u));
+                x1e_tlmm_barrier();
+            }
+            return 0u;
+        }
         uint32_t handled = 0;
         for (int i = 0; i < kMaxSlots; i++) {
             Slot &s = slots[i];

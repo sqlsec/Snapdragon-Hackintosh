@@ -34,6 +34,7 @@
 #include "X1EUsb4Downstream.h"
 #include "X1EUsb4PcieTunnel.h"
 #include "X1EUsb4NvmeBlock.h"
+#include "X1EUsb4IrqPolicy.h"
 #include "../native-display/X1EPanPort.h"
 #include "../native-display/X1ETypecPanSnapshot.h"
 #include "QcomRpmh.h"
@@ -42,6 +43,10 @@
 extern "C" {
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *outReadback, uint64_t *outRouter);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+IOReturn armcpu_spi_set_affinity(uint32_t intid, uint32_t logicalCpu);
+uint64_t armcpu_spi_get_router(uint32_t intid);
+extern volatile uint32_t armcpu_smp_running;
 void thread_set_thread_name(thread_t th, const char *name);
 }
 
@@ -923,6 +928,7 @@ struct R1Context {
     volatile bool irqAttached = false;
     volatile bool irqStormFallback = false;
     uint32_t irqSpi = 0u;
+    volatile uint32_t irqCpu = 0u;
     uint32_t irqReadback = 0u;
     uint64_t irqRouter = 0ULL;
     volatile uint64_t irqCount = 0ULL;
@@ -1713,7 +1719,7 @@ struct R1Context {
 
     static uint32_t ringSpiForPort(uint32_t port)
     {
-        return (port == 0u) ? 472u : ((port == 1u) ? 605u : 429u);
+        return x1e_usb4_irq::ringSpiForPort(port);
     }
 
     static bool isSystemSleeping()
@@ -1800,6 +1806,12 @@ struct R1Context {
     {
         auto *self = static_cast<R1Context *>(arg);
         if (isSystemSleeping() || !self->routerOnline()) return;
+        if (__atomic_load_n(&self->irqStormFallback, __ATOMIC_ACQUIRE)) {
+            self->bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
+            if (self->irqSpi != 0u)
+                (void)armcpu_spi_set_enabled(32u + self->irqSpi, false);
+            return;
+        }
         const uint32_t pending = self->bus.nhiRd(kNhiIrqPending);
         if (pending != 0u) {
             self->bus.nhiWr(kNhiIrqAck, pending); // W1C 立即清除电平避免重入风暴
@@ -1809,6 +1821,8 @@ struct R1Context {
             __atomic_add_fetch(&self->irqEmpty, 1u, __ATOMIC_RELAXED);
             if (__atomic_add_fetch(&self->irqConsecEmpty, 1u, __ATOMIC_RELAXED) >= 1000u) {
                 self->bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
+                if (self->irqSpi != 0u)
+                    (void)armcpu_spi_set_enabled(32u + self->irqSpi, false);
                 __atomic_store_n(&self->irqStormFallback, true, __ATOMIC_RELEASE);
             }
         }
@@ -1819,6 +1833,8 @@ struct R1Context {
             __atomic_store_n(&self->irqWinCount, 1u, __ATOMIC_RELAXED);
         } else if (__atomic_add_fetch(&self->irqWinCount, 1u, __ATOMIC_RELAXED) >= 50000u) {
             self->bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
+            if (self->irqSpi != 0u)
+                (void)armcpu_spi_set_enabled(32u + self->irqSpi, false);
             __atomic_store_n(&self->irqStormFallback, true, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&self->keepaliveWakeHint, 1u, __ATOMIC_SEQ_CST);
@@ -1832,18 +1848,51 @@ struct R1Context {
         if (!wantIrq || __atomic_load_n(&irqStormFallback, __ATOMIC_ACQUIRE)) return;
         if (!__atomic_load_n(&irqAttached, __ATOMIC_ACQUIRE)) {
             irqSpi = ringSpiForPort(targetPort);
+            const uint32_t intid = 32u + irqSpi;
             bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
             bus.nhiWr(kNhiIrqAck, 0xFFFFFFFFu);
-            const IOReturn rc = armcpu_spi_attach(32u + irqSpi, false, nhiIrqHandler, this, &irqReadback, &irqRouter);
+            const IOReturn rc = armcpu_spi_attach(intid, false, nhiIrqHandler, this, &irqReadback, &irqRouter);
             if (rc == kIOReturnSuccess) {
+                (void)armcpu_spi_set_enabled(intid, false);
+                __atomic_store_n(&irqCpu, 0u, __ATOMIC_RELEASE);
+                if (__atomic_load_n(&irqStormFallback, __ATOMIC_ACQUIRE)) {
+                    bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
+                    IOLog("[x1e-usb4-irq] p%u SPI=%u INTID=%u tripped storm during attach, staying in poll mode\n",
+                          targetPort, irqSpi, intid);
+                    return;
+                }
+                uint32_t appliedCpu = 0u;
+                const uint32_t prefCpu = x1e_usb4_irq::preferredIrqCpuForPort(targetPort);
+                const uint32_t onlineCpus = x1e_usb4_irq::onlineCpusFromSecondaryCount(
+                    __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+                const IOReturn affRc = static_cast<IOReturn>(x1e_usb4_irq::routeSpiOffload(
+                    intid, prefCpu, onlineCpus,
+                    armcpu_spi_set_affinity, &appliedCpu,
+                    kIOReturnSuccess, kIOReturnNotReady));
+                __atomic_store_n(&irqCpu, appliedCpu, __ATOMIC_RELEASE);
+                if (appliedCpu != 0u) {
+                    irqRouter = armcpu_spi_get_router(intid);
+                } else if (onlineCpus <= 1u) {
+                    IOLog("[x1e-usb4-irq] p%u SPI=%u INTID=%u deferred affinity (ncpus=1, keeping cpu 0)\n",
+                          targetPort, irqSpi, intid);
+                } else if (affRc != kIOReturnSuccess) {
+                    IOLog("[x1e-usb4-irq] p%u SPI=%u INTID=%u affinity pref=%u (ncpus=%u) failed rc=%#x (keeping cpu 0)\n",
+                          targetPort, irqSpi, intid, prefCpu, onlineCpus, affRc);
+                }
+                if (__atomic_load_n(&irqStormFallback, __ATOMIC_ACQUIRE)) {
+                    bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
+                    return;
+                }
+                (void)armcpu_spi_set_enabled(intid, true);
                 __atomic_store_n(&irqAttached, true, __ATOMIC_RELEASE);
-                IOLog("[x1e-usb4-irq] attached GIC SPI=%u INTID=%u rb=%#x router=%#llx\n",
-                      irqSpi, 32u + irqSpi, irqReadback, static_cast<unsigned long long>(irqRouter));
+                IOLog("[x1e-usb4-irq] p%u attached GIC SPI=%u INTID=%u cpu=%u rb=%#x router=%#llx\n",
+                      targetPort, irqSpi, intid, appliedCpu, irqReadback, static_cast<unsigned long long>(irqRouter));
             } else {
                 IOLog("[x1e-usb4-irq] WARN attach GIC SPI=%u failed rc=%#x, staying in poll mode\n", irqSpi, rc);
                 return;
             }
         }
+        if (__atomic_load_n(&irqStormFallback, __ATOMIC_ACQUIRE)) return;
         bus.nhiWr(kNhiIrqAck, 0xFFFFFFFFu);
         bus.nhiWr(kNhiIrqEnable, kNhiIrqRx1Bit);
     }
@@ -4847,13 +4896,14 @@ struct R1Context {
         if (usb4Net) usb4Net->interfaceName(netName, sizeof(netName));
         const NhiDataRingStats ds = dataRing ? dataRing->stats() : NhiDataRingStats{};
         return snprintf(buf, cap,
-                        "r6 p%u live mode=%s l0=%08x spd=%uG cr=%u/%u qFull=%u peerPanel=%d ds=%d hp=%u/%u irq=%d/%llu(e=%u,fb=%d) pcs=%#x/%#x eq=%#x rev=%d pVen=%s pDev=%s net=%s(up=%d tx=%u/%u rx=%u csOk=%u tso=%u/%u) ring1(on=%d tx=%u rx=%u eth=%u drop=%u crc=%u ovf=%u txFull=%u multi=%u reasm=%u/%u trunc=%u e2e=%d) frag=%u\n",
+                        "r6 p%u live mode=%s l0=%08x spd=%uG cr=%u/%u qFull=%u peerPanel=%d ds=%d hp=%u/%u irq=%d/%llu(cpu=%u,e=%u,fb=%d) pcs=%#x/%#x eq=%#x rev=%d pVen=%s pDev=%s net=%s(up=%d tx=%u/%u rx=%u csOk=%u tso=%u/%u) ring1(on=%d tx=%u rx=%u eth=%u drop=%u crc=%u ovf=%u txFull=%u multi=%u reasm=%u/%u trunc=%u e2e=%d) frag=%u\n",
                         targetPort,
                         negotiatedModeLabel, lane0Cs[1], lastBondSpeedGbps,
                         unsigned(txPathCredits), unsigned(rxPathCredits), rxQueueFull,
                         xdomPanelPublished ? 1 : 0, devPanelPublished ? 1 : 0, hotplugDisconnects, hotplugReconnects,
                         __atomic_load_n(&irqAttached, __ATOMIC_ACQUIRE) ? 1 : 0,
                         static_cast<unsigned long long>(__atomic_load_n(&irqCount, __ATOMIC_RELAXED)),
+                        __atomic_load_n(&irqCpu, __ATOMIC_ACQUIRE),
                         __atomic_load_n(&irqEmpty, __ATOMIC_RELAXED),
                         __atomic_load_n(&irqStormFallback, __ATOMIC_ACQUIRE) ? 1 : 0,
                         portCs18, portCs19, unsigned(boot.rxEqUsed), boot.phyReverse ? 1 : 0,

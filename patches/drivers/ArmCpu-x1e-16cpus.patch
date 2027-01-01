@@ -54,7 +54,20 @@
      // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
      // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
      if (gSelfIpi) { signalCPU (this); }
-@@ -639,7 +641,12 @@
+@@ -630,16 +632,24 @@
+     if ((id & 0xffffff) == 27) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+-      armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
++      const uint32_t timerSlot = (logicalId < ARMCPU_SMP_SLOTS) ? logicalId : 0U;
++      armcpu_core_timer[timerSlot] = armcpu_core_timer[timerSlot] + 1;
+       armcpu_irq_phase=2;
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
+     } else if ((id & 0xffffff) == 0) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      const uint32_t sgiSlot = (logicalId < ARMCPU_SMP_SLOTS) ? logicalId : 0U;
++      armcpu_core_sgi[sgiSlot] = armcpu_core_sgi[sgiSlot] + 1;
        armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
@@ -66,9 +79,19 @@
 +        __asm__ volatile ("dsb sy" ::: "memory");
 +      }
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
-       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      const uint32_t sgiSlot = (logicalId < ARMCPU_SMP_SLOTS) ? logicalId : 0U;
++      armcpu_core_sgi[sgiSlot] = armcpu_core_sgi[sgiSlot] + 1;
        armcpu_irq_phase = 4;
-@@ -835,6 +837,10 @@
+@@ -680,6 +690,6 @@
+   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+   armcpu_ipi_sent = armcpu_ipi_sent + 1;
+-  if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
++  if (gSpiIpi) { spiIpiSend (gDist, (peer->logicalId < ARMCPU_SMP_SLOTS) ? peer->logicalId : 0U); return; }
+   __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
+ }
+@@ -835,6 +845,10 @@
    armcpu_smp_step[logicalId] = 4;
    int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
    armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
@@ -79,3 +102,86 @@
    return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
  }
  
+@@ -933,3 +947,82 @@
+   }
+   return 0;
+ }
++
++/*
++ * Per-registered-SPI desired logical CPU, MPIDR affinity router, and CPU offlining state.
++ * Serialized by an IRQ-disabled static atomic spinlock (gSpiAffinityLock) so concurrent
++ * armcpu_spi_set_affinity() calls never race or route to an offline core.
++ */
++static volatile uint32_t gSpiAffinityLock = 0U;
++static uint32_t gSpiTargetCpu[ARMCPU_SPI_SLOTS];
++static uint64_t gSpiTargetRouter[ARMCPU_SPI_SLOTS];
++static uint32_t gSpiSleepMigratedCpu[ARMCPU_SPI_SLOTS];
++static uint32_t gSpiCpuOfflining[ARMCPU_SMP_SLOTS];
++
++static inline uint64_t armcpuSpiLockIrqSave (void)
++{
++  uint64_t daif = 0ULL;
++  __asm__ volatile ("mrs %0, daif\n\tmsr daifset, #2" : "=r" (daif) :: "memory");
++  while (__atomic_exchange_n (&gSpiAffinityLock, 1U, __ATOMIC_ACQUIRE) != 0U) {
++    __asm__ volatile ("yield" ::: "memory");
++  }
++  return daif;
++}
++
++static inline void armcpuSpiUnlockIrqRestore (uint64_t daif)
++{
++  __atomic_store_n (&gSpiAffinityLock, 0U, __ATOMIC_RELEASE);
++  __asm__ volatile ("msr daif, %0" :: "r" (daif) : "memory");
++}
++
++static inline uint64_t armcpuReadIrouter64 (uintptr_t addr)
++{
++  uint64_t val = 0ULL;
++  __asm__ volatile ("ldr %0, [%1]" : "=r" (val) : "r" (addr) : "memory");
++  return val;
++}
++
++static inline void armcpuWriteIrouter64 (uintptr_t addr, uint64_t val)
++{
++  __asm__ volatile ("str %0, [%1]" :: "r" (val), "r" (addr) : "memory");
++}
++
++extern "C" uint64_t armcpu_spi_get_router (uint32_t intid)
++{
++  if (gDist == 0 || intid < 32U || intid >= 1020U) { return 0ULL; }
++  return armcpuReadIrouter64 (gDist + 0x6000ULL + 8ULL * static_cast<uint64_t> (intid));
++}
++
++extern "C" IOReturn armcpu_spi_set_affinity (uint32_t intid, uint32_t logicalCpu)
++{
++  if (gDist == 0) { return kIOReturnNotReady; }
++  if (intid < 32U || intid >= 1020U) { return kIOReturnBadArgument; }
++  if (logicalCpu >= ARMCPU_SMP_SLOTS) { return kIOReturnBadArgument; }
++  const uint64_t daif = armcpuSpiLockIrqSave ();
++  if (__atomic_load_n (&gSpiCpuReady[logicalCpu], __ATOMIC_ACQUIRE) == 0U ||
++      __atomic_load_n (&gSpiCpuOfflining[logicalCpu], __ATOMIC_ACQUIRE) != 0U) {
++    armcpuSpiUnlockIrqRestore (daif);
++    return kIOReturnNotReady;
++  }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  uint32_t foundSlot = ARMCPU_SPI_SLOTS;
++  for (uint32_t slot = 0; slot < used && slot < ARMCPU_SPI_SLOTS; slot++) {
++    if (gSpi[slot].id == intid) {
++      foundSlot = slot;
++      break;
++    }
++  }
++  if (foundSlot >= ARMCPU_SPI_SLOTS) {
++    armcpuSpiUnlockIrqRestore (daif);
++    return kIOReturnNotFound;
++  }
++  /* Route using real hardware MPIDR (Aff3..Aff0, IRM=0), never raw logical CPU index. */
++  const uint64_t router = gSpiCpuAffinity[logicalCpu] & 0xff00ffffffULL;
++  armcpuWriteIrouter64 (gDist + 0x6000ULL + 8ULL * static_cast<uint64_t> (intid), router);
++  __asm__ volatile ("dsb sy" ::: "memory");
++  gSpiTargetRouter[foundSlot] = router;
++  __atomic_store_n (&gSpiTargetCpu[foundSlot], logicalCpu, __ATOMIC_RELEASE);
++  gSpiSleepMigratedCpu[foundSlot] = 0U;
++  armcpuSpiUnlockIrqRestore (daif);
++  return kIOReturnSuccess;
++}

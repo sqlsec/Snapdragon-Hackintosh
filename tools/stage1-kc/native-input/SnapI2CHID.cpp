@@ -56,6 +56,10 @@ extern "C" {
 #include "touch-native.h"
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+IOReturn armcpu_spi_set_affinity(uint32_t intid, uint32_t logicalCpu);
+uint64_t armcpu_spi_get_router(uint32_t intid);
+extern volatile uint32_t armcpu_smp_running;
 }
 
 #include "X1ETlmmHidIrq.h"
@@ -234,6 +238,7 @@ public:
     bool surveyDone = false;
     bool spiAttempted = false;
     bool spiAttached = false;
+    volatile uint32_t spiIrqCpu = 0;
     uint32_t spiReadback = 0;
     uint64_t spiRouter = ~0ULL;
     IOReturn spiRc = kIOReturnNotReady;
@@ -340,10 +345,44 @@ public:
             spiRc = armcpu_spi_attach(kX1ETlmmSummaryIntid, false, summaryIrqHandler,
                                       nullptr, &spiReadback, &spiRouter);
             spiAttached = (spiRc == kIOReturnSuccess);
-            IOLog(LOG_PREFIX "G6-1 TLMM summary SPI attach INTID=%u rc=0x%x rb=0x%x router=0x%llx\n",
-                  kX1ETlmmSummaryIntid, spiRc, spiReadback, (unsigned long long)spiRouter);
+            if (spiAttached) {
+                (void)armcpu_spi_set_enabled(kX1ETlmmSummaryIntid, false);
+                __atomic_store_n(&spiIrqCpu, 0u, __ATOMIC_RELEASE);
+                if (__atomic_load_n(&core.stormTripped, __ATOMIC_ACQUIRE)) {
+                    spiAttached = false;
+                    IOLog(LOG_PREFIX "G6-1 TLMM SPI INTID=%u tripped storm during attach; keeping disabled -> poll fallback\n",
+                          kX1ETlmmSummaryIntid);
+                } else {
+                    uint32_t appliedCpu = 0u;
+                    const uint32_t onlineCpus = x1e_tlmm_online_cpus(
+                        __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+                    const IOReturn affRc = static_cast<IOReturn>(x1e_tlmm_route_spi_offload(
+                        kX1ETlmmSummaryIntid, kX1ETlmmDefaultIrqCpu, onlineCpus,
+                        armcpu_spi_set_affinity, &appliedCpu,
+                        kIOReturnSuccess, kIOReturnNotReady));
+                    __atomic_store_n(&spiIrqCpu, appliedCpu, __ATOMIC_RELEASE);
+                    if (appliedCpu != 0u) {
+                        spiRouter = armcpu_spi_get_router(kX1ETlmmSummaryIntid);
+                    } else if (onlineCpus <= 1u) {
+                        IOLog(LOG_PREFIX "G6-1 TLMM SPI INTID=%u deferred affinity (ncpus=1, keeping cpu 0)\n",
+                              kX1ETlmmSummaryIntid);
+                    } else if (affRc != kIOReturnSuccess) {
+                        IOLog(LOG_PREFIX "G6-1 TLMM SPI INTID=%u affinity pref=%u (ncpus=%u) failed rc=0x%x (keeping cpu 0)\n",
+                              kX1ETlmmSummaryIntid, kX1ETlmmDefaultIrqCpu, onlineCpus, affRc);
+                    }
+                    if (__atomic_load_n(&core.stormTripped, __ATOMIC_ACQUIRE)) {
+                        spiAttached = false;
+                    } else {
+                        (void)armcpu_spi_set_enabled(kX1ETlmmSummaryIntid, true);
+                    }
+                }
+            }
+            IOLog(LOG_PREFIX "G6-1 TLMM summary SPI attach INTID=%u attached=%u cpu=%u rc=0x%x rb=0x%x router=0x%llx\n",
+                  kX1ETlmmSummaryIntid, spiAttached ? 1u : 0u,
+                  __atomic_load_n(&spiIrqCpu, __ATOMIC_ACQUIRE),
+                  spiRc, spiReadback, (unsigned long long)spiRouter);
         }
-        const bool ok = spiAttached;
+        const bool ok = spiAttached && !__atomic_load_n(&core.stormTripped, __ATOMIC_ACQUIRE);
         IOLockUnlock(lock);
         return ok;
     }
