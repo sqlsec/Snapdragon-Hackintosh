@@ -76,6 +76,8 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 
 ✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). Optional `X1E_SOC` profiles cover the 12-core X1E-78-100 with 16 GB (`X1E_SOC=x1e-78-100-16g`) and the 10-core X1P-64-100 with 16 GB (`X1E_SOC=x1p-64-100-16g`); the X1P variant was tested with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
+Ports to other laptops (community-maintained): [MEDION 14 S1 Elite](https://github.com/izhyvaiev/medion-hakintosh) (SPRCHRGD 14 S1, X1E-78-100, 32 GB, 1800p LCD 60 Hz), with patches, a guide and a hardware table.
+
 ## Quick start
 
 The full walkthrough is in the **[install guide](docs/en/install.md)**. In short:

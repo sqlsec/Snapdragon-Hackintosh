@@ -76,6 +76,8 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 
 ✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。表中結果來自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。選配 `X1E_SOC` 設定涵蓋 12 核 X1E-78-100 + 16 GB（`X1E_SOC=x1e-78-100-16g`）與 10 核 X1P-64-100 + 16 GB（`X1E_SOC=x1p-64-100-16g`）；X1P 版本由社群在另含本機修正的建置版本上實測。[安裝教學](docs/zh-TW/install.md) · [社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
+其他機型移植（社群維護）：[MEDION 14 S1 Elite](https://github.com/izhyvaiev/medion-hakintosh)（SPRCHRGD 14 S1，X1E-78-100，32 GB，1800p LCD 60 Hz），包含修補、英文指南和硬體支援表。
+
 ## 快速開始
 
 完整步驟見 **[安裝教學](docs/zh-TW/install.md)**。大致流程如下：
