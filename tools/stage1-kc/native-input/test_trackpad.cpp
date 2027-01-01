@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #define X1E_TRACKPAD_TEST 1
+#include "X1EClickpad.h"
 #include "X1ETrackpad.h"
 #include "hid-mt2.h"
 
@@ -238,6 +239,232 @@ static void testPause(uint64_t pauseUs, uint32_t minMs, uint32_t maxMs, bool has
     }
 }
 
+static struct hid_ptp_contact makeContact(uint32_t id, uint8_t tip, uint8_t confident, int32_t x, int32_t y)
+{
+    struct hid_ptp_contact c = {};
+    c.id = id;
+    c.tip = tip;
+    c.confident = confident;
+    c.x = x;
+    c.y = y;
+    return c;
+}
+
+static void testBottomZone()
+{
+    auto layout = makeLayout(); // 133 x 78 mm, x: 0..13300, y: 0..7800 (100 counts/mm)
+    // bottomPct = 20 -> zoneStartY = 7800 - 1560 = 6240
+    struct hid_ptp_contact out[HID_PTP_MAX_CONTACTS] = {};
+    uint32_t conf = 99;
+
+    // 1. Disabled (bottomPct = 0): passes bottom-edge tap unchanged.
+    {
+        X1EBottomZone zone;
+        auto thumb = makeContact(1, 1, 1, 6000, 7000);
+        assert(zone.filter(layout, &thumb, 1, 0, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1);
+        assert(conf == 1 && out[0].id == 1 && out[0].tip == 1);
+    }
+
+    // 2. Bottom-edge tap (stationary, then lift): zero MT2 touches and zero frames leaked.
+    {
+        X1EBottomZone zone;
+        struct hid_mt2 mt = {};
+        assert(hid_mt2_init(&mt, &layout) == HID_MT2_OK);
+        uint8_t report[HID_MT2_MAX_REPORT] = {};
+        uint64_t nowUs = 1000000u;
+        for (int i = 0; i < 5; ++i, nowUs += 8000u) {
+            auto thumb = makeContact(2, 1, 1, 6000, 7000);
+            uint32_t m = zone.filter(layout, &thumb, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+            assert(m == 0 && conf == 0);
+            if (m > 0 || hid_mt2_busy(&mt))
+                assert(hid_mt2_frame(&mt, out, m, 0, uint32_t(nowUs / 100u), 1, nowUs, report, sizeof(report)));
+        }
+        auto lift = makeContact(2, 0, 1, 6000, 7000);
+        assert(zone.filter(layout, &lift, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        assert(conf == 0 && mt.stats.touches == 0 && mt.stats.frames == 0 && !hid_mt2_busy(&mt));
+    }
+
+    // 3. Main-zone landing stays tracked even after sliding into bottom zone; lifts cleanly.
+    {
+        X1EBottomZone zone;
+        auto c = makeContact(3, 1, 1, 5000, 3000);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        c = makeContact(3, 1, 1, 5000, 7200);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        c = makeContact(3, 0, 1, 5000, 7200);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && out[0].tip == 0);
+        assert(conf == 0);
+    }
+
+    // 4. Bottom-zone landing promotes once travel >= moveUm (2.5 mm = 250 counts here), then tracks & lifts.
+    {
+        X1EBottomZone zone;
+        auto c = makeContact(4, 1, 1, 6000, 7000);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0 && conf == 0);
+        c = makeContact(4, 1, 1, 6249, 7000); // 2.49 mm
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0 && conf == 0);
+        c = makeContact(4, 1, 1, 6250, 7000); // 2.50 mm -> promote
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        c = makeContact(4, 1, 1, 6250, 7100); // stays promoted even back inside bottom zone
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        c = makeContact(4, 0, 1, 6250, 7100);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && out[0].tip == 0);
+    }
+
+    // 5. Strict zone (moveUm = 0): holds large travel inside bottom band, promotes upon leaving band.
+    {
+        X1EBottomZone zone;
+        auto c = makeContact(5, 1, 1, 2000, 7000);
+        assert(zone.filter(layout, &c, 1, 20, 0, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        c = makeContact(5, 1, 1, 12000, 7000); // 100 mm horizontal inside bottom band
+        assert(zone.filter(layout, &c, 1, 20, 0, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        c = makeContact(5, 1, 1, 12000, 6239); // crossed above zoneStartY (6240)
+        assert(zone.filter(layout, &c, 1, 20, 0, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        c = makeContact(5, 1, 1, 12000, 7200); // back inside bottom band stays promoted
+        assert(zone.filter(layout, &c, 1, 20, 0, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+    }
+
+    // 6. Jump > 20 mm under same ID inside bottom zone re-anchors instead of false-promoting.
+    {
+        X1EBottomZone zone;
+        auto c = makeContact(6, 1, 1, 1000, 7000);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        c = makeContact(6, 1, 1, 5000, 7000); // 40 mm jump inside bottom zone
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        c = makeContact(6, 1, 1, 5100, 7000); // only 1 mm from new anchor
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        c = makeContact(6, 1, 1, 5260, 7000); // 2.6 mm from new anchor -> promote
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+    }
+
+    // 7. X1EClickpad: resting thumb in bottom + index in main -> left click (1), not right click (2).
+    {
+        X1EBottomZone zone;
+        X1EClickpad clickpad;
+        uint32_t dispatched = 0, calls = 0;
+        auto dispatch = [&](uint32_t mask) {
+            dispatched = mask;
+            ++calls;
+        };
+        struct hid_ptp_contact pair[2] = {
+            makeContact(1, 1, 1, 6000, 7000), // resting thumb in bottom zone
+            makeContact(2, 1, 1, 6000, 3000), // index finger in main zone
+        };
+        uint32_t m = zone.filter(layout, pair, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(m == 1 && conf == 1 && out[0].id == 2);
+        assert(clickpad.frame(1, conf, true, dispatch) == 0);
+        assert(calls == 1 && dispatched == 1); // LEFT click, not secondary (2)
+
+        // Thumb wobbles > 2.5 mm during drag while button stays held: latched left click remains 1.
+        pair[0] = makeContact(1, 1, 1, 6400, 7000);
+        m = zone.filter(layout, pair, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(m == 2 && conf == 2);
+        assert(clickpad.frame(1, conf, true, dispatch) == 0);
+        assert(calls == 1 && dispatched == 1);
+        assert(clickpad.frame(0, conf, true, dispatch) == 0);
+        assert(calls == 2 && dispatched == 0);
+
+        // Two fingers in main zone + physical click -> right click (2).
+        pair[0] = makeContact(3, 1, 1, 5000, 3500);
+        pair[1] = makeContact(4, 1, 1, 7000, 3500);
+        m = zone.filter(layout, pair, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(m == 2 && conf == 2);
+        assert(clickpad.frame(1, conf, true, dispatch) == 0);
+        assert(calls == 3 && dispatched == 2);
+        assert(clickpad.frame(0, conf, true, dispatch) == 0);
+        assert(calls == 4 && dispatched == 0);
+
+        // Single thumb physical click in bottom zone -> left click (1).
+        auto onlyThumb = makeContact(5, 1, 1, 6000, 7200);
+        m = zone.filter(layout, &onlyThumb, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(m == 0 && conf == 0);
+        assert(clickpad.frame(1, conf, true, dispatch) == 0);
+        assert(calls == 5 && dispatched == 1);
+        assert(clickpad.frame(0, conf, true, dispatch) == 0);
+        assert(calls == 6 && dispatched == 0);
+
+        // Two resting contacts in the band still allow a physical left click.
+        pair[0] = onlyThumb;
+        pair[1] = makeContact(6, 1, 1, 7000, 7100);
+        m = zone.filter(layout, pair, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(m == 0 && conf == 0);
+        assert(clickpad.frame(1, conf, true, dispatch) == 0);
+        assert(calls == 7 && dispatched == 1);
+        assert(clickpad.frame(0, conf, true, dispatch) == 0);
+        assert(calls == 8 && dispatched == 0);
+    }
+
+    // Repeated ID in the main area must not turn a single click into a right-click.
+    {
+        X1EBottomZone zone;
+        X1EClickpad click;
+        const auto c = makeContact(42, 1, 1, 6000, 1000);
+        const struct hid_ptp_contact same[2] = { c, c };
+        zone.filter(layout, same, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf);
+        assert(conf == 1);
+        uint32_t button = 0;
+        click.frame(1, conf, true, [&](uint32_t v) { button = v; });
+        assert(button == 1);
+        click.reset([&](uint32_t v) { button = v; });
+        assert(button == 0);
+    }
+
+    // 8. Vanished contact cleanup, duplicate IDs, negative y_min, disabling mid-touch, invalid layout, >10 fail-open.
+    {
+        X1EBottomZone zone;
+        auto c = makeContact(7, 1, 1, 6000, 7000);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        // Vanishes (empty frame), then lands at same spot: still tracked cleanly as a fresh bottom touch.
+        assert(zone.filter(layout, nullptr, 0, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        assert(zone.filter(layout, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        // Duplicate suppressed ID does not leak.
+        struct hid_ptp_contact dup[2] = { c, makeContact(7, 1, 1, 6000, 2000) };
+        assert(zone.filter(layout, dup, 2, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        // Disabling mid-touch resets and emits immediately.
+        assert(zone.filter(layout, &c, 1, 0, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        // Negative y_min layout: -4000..4000, bottom 25% -> zoneStartY = 2000.
+        auto neg = layout;
+        neg.y_min = -4000;
+        neg.y_max = 4000;
+        auto below = makeContact(8, 1, 1, 6000, 2000);
+        auto above = makeContact(9, 1, 1, 6000, 1999);
+        assert(zone.filter(neg, &below, 1, 25, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        assert(zone.filter(neg, &above, 1, 25, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 1);
+        // Duplicate lift + tip in same frame for a promoted contact stays clean.
+        struct hid_ptp_contact liftDup[2] = {
+            makeContact(9, 0, 1, 6000, 1999),
+            makeContact(9, 1, 1, 6000, 1999),
+        };
+        assert(zone.filter(neg, liftDup, 2, 25, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 2 && conf == 0);
+        // After sweep, slot 9 is freed; landing in bottom zone now suppresses again.
+        auto reland = makeContact(9, 1, 1, 6000, 2500);
+        assert(zone.filter(neg, &reland, 1, 25, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        // Invalid layout fails open.
+        auto bad = layout;
+        bad.height_um = 0;
+        assert(zone.filter(bad, &c, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1);
+        // 11 bottom-zone contacts: first 10 suppressed, 11th fails open.
+        zone.reset();
+        struct hid_ptp_contact many[11] = {};
+        struct hid_ptp_contact out11[11] = {};
+        for (uint32_t i = 0; i < 11; ++i)
+            many[i] = makeContact(100 + i, 1, 1, 1000 + int32_t(i) * 500, 7000);
+        assert(zone.filter(layout, many, 11, 20, 2500, out11, 11, &conf) == 1 && out11[0].id == 110);
+        // All previous IDs vanished. A fresh bottom contact must not leak for one frame.
+        zone.reset();
+        assert(zone.filter(layout, many, 10, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        assert(zone.filter(layout, &many[10], 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0);
+        assert(conf == 0);
+        // Non-confident (palm) contact promoted after crossing above stays non-confident.
+        zone.reset();
+        auto palm = makeContact(12, 1, 0, 6000, 7000);
+        assert(zone.filter(layout, &palm, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 0 && conf == 0);
+        palm.y = 5000;
+        assert(zone.filter(layout, &palm, 1, 20, 2500, out, HID_PTP_MAX_CONTACTS, &conf) == 1 && conf == 0 &&
+               !out[0].confident);
+    }
+}
+
 int main()
 {
     for (bool hasScan : { true, false }) { // 6.6 s: Scan Time has wrapped to a short delta
@@ -251,5 +478,6 @@ int main()
     testVendorFeature(0xc5, 4);    // Same usage as the blob, outside Touch Pad
     testFourFingerSwipe(false);
     testFourFingerSwipe(true);
-    puts("trackpad PASS: pauses between touches, idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
+    testBottomZone();
+    puts("trackpad PASS: pauses between touches, idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release, bottom-zone clickpad");
 }

@@ -193,14 +193,30 @@ void SnapI2CHIDPointer::ptpFrame(void *ctx, const struct hid_ptp_contact *c, uin
     self->fReleases += self->fTouching && !tips;
     self->fTouching = tips != 0;
     uint32_t mtButtons = buttons;
+    uint32_t clickFingers = confident;
+    const struct hid_ptp_contact *mtContacts = c;
+    uint32_t mtCount = n;
+    struct hid_ptp_contact filtered[HID_PTP_MAX_CONTACTS];
+    if (self->fHandover) {
+        const int bottomPct = __atomic_load_n(&gX1EBottomZonePct, __ATOMIC_ACQUIRE);
+        if (bottomPct > 0) {
+            const int moveUm = __atomic_load_n(&gX1EBottomZoneMoveUm, __ATOMIC_ACQUIRE);
+            mtCount = self->fBottomZone.filter(self->fEngine.l, c, n, uint32_t(bottomPct),
+                                               moveUm > 0 ? uint32_t(moveUm) : 0u, filtered, HID_PTP_MAX_CONTACTS,
+                                               &clickFingers);
+            mtContacts = filtered;
+        } else {
+            self->fBottomZone.reset();
+        }
+    }
     if (self->fHandover && self->fEngine.l.buttons == 1u) {
         const bool separate = __atomic_load_n(&gX1EClickpadMode, __ATOMIC_ACQUIRE) != 0;
-        mtButtons = self->fClickpad.frame(buttons, confident, separate, [&](uint32_t mask) {
+        mtButtons = self->fClickpad.frame(buttons, clickFingers, separate, [&](uint32_t mask) {
             self->dispatchRelativePointerEvent(self->fNow, 0, 0, mask);
         });
     }
-    if (self->fBus->fMT)
-        self->fBus->fMT->frame(c, n, mtButtons, scan, has_scan);
+    if (self->fBus->fMT && (n == 0 || mtCount > 0 || mtButtons || self->fBus->fMT->needsTick()))
+        self->fBus->fMT->frame(mtContacts, mtCount, mtButtons, scan, has_scan);
     if (self->fLoggedFrames >= 8u)
         return;
     self->fLoggedFrames++;
@@ -278,6 +294,7 @@ void SnapI2CHIDPointer::resetTouch()
         return;
     fTouching = false;
     clock_get_uptime(&fNow);
+    fBottomZone.reset();
     fClickpad.reset([&](uint32_t mask) { dispatchRelativePointerEvent(fNow, 0, 0, mask); });
     hid_ptp_engine_reset(&fEngine, uptimeUs(fNow), &fSink);
 }
