@@ -37,7 +37,24 @@ enum class X1EGpuSlumberAction : uint32_t {
     kWake  = 2u,
 };
 
+enum SlumberBlockReason : uint32_t {
+    kBlockNone       = 0u,
+    kBlockDisabled   = 1u,
+    kBlockOppLock    = 2u,
+    kBlockFailures   = 3u,
+    kBlockRingBusy   = 4u,
+    kBlockSubmit     = 5u,
+    kBlockInput      = 6u,
+    kBlockSwap       = 7u,
+    kBlockCompute    = 8u,
+    kBlockDdrFloor   = 9u,
+    kBlockIdleWindow = 10u,
+    kBlockCount      = 11u,
+};
+
 static constexpr uint32_t kDefaultIdleThresholdMs = 500u;
+static constexpr uint32_t kBatteryIdleThresholdMs = 200u;
+static constexpr uint32_t kLowPowerIdleThresholdMs = 150u;
 static constexpr uint32_t kMinIdleThresholdMs     = 100u;
 static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;
@@ -50,6 +67,36 @@ static inline uint32_t sanitizeIdleThresholdMs(uint32_t ms)
     if (ms > kMaxIdleThresholdMs)
         return kMaxIdleThresholdMs;
     return ms;
+}
+
+// Classifies the primary reason runtime Slumber did not enter on a non-slumbering slice.
+static inline SlumberBlockReason classifySlumberBlocker(const X1EGpuSlumberConfig &rawCfg,
+                                                        const X1EGpuSlumberInput &in)
+{
+    if (in.currentlySlumbering || in.systemSleeping)
+        return kBlockNone;
+    if (!in.slumberEnabled || rawCfg.mode == 0u)
+        return kBlockDisabled;
+    if (in.oppLock >= 0)
+        return kBlockOppLock;
+    if (in.consecutiveFailures >= kMaxConsecutiveFailures)
+        return kBlockFailures;
+    if (in.ringBusy)
+        return kBlockRingBusy;
+    if (in.submitPending)
+        return kBlockSubmit;
+    if (in.inputActive)
+        return kBlockInput;
+    if (in.swapActive)
+        return kBlockSwap;
+    if (in.computeActive)
+        return kBlockCompute;
+    if (in.ddrBwFloorIdx >= kDdrBwFloorBlockIdx)
+        return kBlockDdrFloor;
+    const uint32_t thresholdMs = sanitizeIdleThresholdMs(rawCfg.idleThresholdMs);
+    if (!in.displayOff && in.idleDurationMs < thresholdMs)
+        return kBlockIdleWindow;
+    return kBlockNone;
 }
 
 static inline X1EGpuSlumberAction evaluateSlumberAction(const X1EGpuSlumberConfig &rawCfg,
@@ -99,6 +146,24 @@ static inline uint64_t interpolateAlwaysOnCounter(uint64_t savedGpuTicks,
 {
     const uint64_t delta = (nowCntvct > enterCntvct) ? (nowCntvct - enterCntvct) : 0ULL;
     return savedGpuTicks + delta;
+}
+
+// Adaptive GPU DCVS sleep interval: stays at 10 ms (90 Hz aligned) when active or
+// approaching Slumber entry, and relaxes cleanly when Slumbering or deeply idle
+// (woken immediately via wakeupDcvsThread() on any submit/swap/compute/sleep event).
+static inline uint32_t dcvsSleepMs(bool systemSleeping,
+                                   bool isSlumbering,
+                                   uint64_t idleDurationMs,
+                                   bool slumberEnabled,
+                                   bool atMinOpp)
+{
+    if (systemSleeping)
+        return 500u;
+    if (isSlumbering)
+        return 250u;
+    if (!slumberEnabled && atMinOpp && idleDurationMs >= 500ULL)
+        return 50u;
+    return 10u;
 }
 
 } // namespace x1e_slumber
