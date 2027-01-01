@@ -11,6 +11,16 @@ Read the counter in the EL0 vector instead, with two registers saved, and
 return. Also scale by 5/4 with a shift, not with two divisions; every
 kernel read of the clock goes through that function.
 
+Hardening over upstream PR #150:
+1. Validate full ESR_EL1 == 0x56000080 (EC=0x15 SVC64, IL=1, ISS=0x80
+   SWI_SYSCALL) so non-0x80 svc instructions never enter the fast path.
+2. Check SPSR_EL1.SS (bit 21) and fall back to the slow path when single-step
+   debugging is active so lldb single-step across svc #0x80 works cleanly.
+3. Keep 32-bit w16 trap comparisons across all 3 cmn/ccmn sites to match
+   real macOS libsystem_kernel.dylib / dyld ABI (mov w16, #-3 / mov w16, #-4
+   zero-extends to 0x00000000FFFFFFFD / 0x00000000FFFFFFFC) and XNU's slow
+   path sleh.c ((int)state->x[16]).
+
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
@@ -47,7 +57,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  #include <mach_kdp.h>
  #include <config_dtrace.h>
  #include "assym.s"
-@@ -1014,7 +1015,57 @@
+@@ -1014,7 +1015,61 @@
  	mov		sp, x1
  .endmacro
  
@@ -63,15 +73,19 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 + * this CPU between the two loads and the counter read. The exception entry is context synchronizing: the counter is not read
 + * before the instructions ahead of the svc.
 + *
-+ * x16 can hold the trap number at any synchronous exception, so the syndrome decides.
++ * x16 can hold the trap number at any synchronous exception, so the full ESR_EL1 syndrome (EC=0x15, IL=1, ISS=0x80) and
++ * SPSR_EL1.SS (single-step bit 21) decide whether the fast path may answer directly.
 + */
 +	.align 6
 +Lel0_sync_timebase:
 +	stp		x0, x1, [sp, #-16]!
 +	mrs		x0, ESR_EL1
-+	lsr		x0, x0, #ESR_EC_SHIFT
-+	cmp		x0, #ESR_EC_SVC_64
++	movz	w1, #0x0080
++	movk	w1, #0x5600, lsl #16					// EC=0x15 (ESR_EC_SVC_64), IL=1, ISS=0x80 (SWI_SYSCALL)
++	cmp		x0, x1
 +	b.ne	Lel0_sync_timebase_slow
++	mrs		x0, SPSR_EL1
++	tbnz	x0, #21, Lel0_sync_timebase_slow		// SPSR_EL1.SS: preserve lldb single-step via slow path
 +	adrp	x1, EXT(ml_timebase_fast_trap)@page
 +	ldr		w1, [x1, EXT(ml_timebase_fast_trap)@pageoff]
 +	cbz		w1, Lel0_sync_timebase_slow
@@ -79,7 +93,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 +	ldr		x1, [x1, ACT_CPUDATAP]
 +	ldr		x1, [x1, CPU_BASE_TIMEBASE]
 +	mrs		x0, CNTVCT_EL0
-+	add		x0, x0, x0, lsr #2					// timebase_from_counter: floor(counter * 5 / 4)
++	add		x0, x0, x0, lsr #2						// timebase_from_counter: floor(counter * 5 / 4)
 +	add		x0, x0, x1
 +	cmn		w16, #-(MACH_ARM_TRAP_CONTTIME)
 +	b.ne	1f

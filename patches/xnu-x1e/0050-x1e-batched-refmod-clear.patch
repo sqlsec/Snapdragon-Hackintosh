@@ -1,5 +1,5 @@
 From: Snapdragon-Hackintosh contributors
-Subject: [PATCH] x1e: clear a range's referenced and modified bits in one pass
+Subject: [PATCH] x1e: batched refmod clear and region range TLBI (FEAT_TLBIRANGE)
 
 libmalloc returns memory with madvise(MADV_FREE_REUSABLE). XNU has a batched
 path for it, pmap_clear_refmod_range_options, which updates all the page table
@@ -7,28 +7,68 @@ entries and flushes the TLB once, but it is only built with
 __ARM_RANGE_TLBI__. The BCM2837 configuration describes a Cortex-A53, which has
 no FEAT_TLBIRANGE, so every page took its own broadcast TLBI and DSB.
 
-Build the batched path. Do not use the range TLBIs for everything, though: on
-Oryon one of them costs 3.8 us (six cores busy) to 6.2 us (idle) whatever its
-length, against 0.5 to 0.6 us for four single-page ones, and the break-even is
-near 100 pages of 4 KiB. The batched path takes a range TLBI from 128 pages up
-(checked against ID_AA64ISAR0_EL1 at boot) and single-page ones below; every
-other caller, and the shared region switch in pmap_switch, flushes as before.
+Build the batched path and also upgrade flush_mmu_tlb_region_asid_async() for
+BCM2837 (Oryon):
+- < 128 pages (< 512 KiB): keep per-page tlbi vae1is / vaae1is (break-even on
+  Oryon is ~100 4 KiB pages; one range TLBI + DSB costs 3.8..6.2 us).
+- 128 .. ARM64_TLB_RANGE_MAX_PAGES pages: emit exact non-overlapping chunked
+  tlbi rvae1is / rvaale1is (aligned to granule in {65536, 2048, 64}, units in
+  1..32, plus per-page flush_mmu_tlb_*entries_async for any < 64-page tail),
+  never relying on Apple SoC overlapping-range assumptions.
+- > ARM64_TLB_RANGE_MAX_PAGES pages: fall back to tlbi aside1is / full flush.
+- Keep ARM64_FULL_TLB_FLUSH_THRESHOLD as a pure compile-time constant
+  (ARM64_TLB_RANGE_MAX_PAGES) so pmap.c's static_assert compiles cleanly, and
+  evaluate the runtime threshold inside flush_mmu_tlb_region_asid_async().
+- Gate flush_mmu_tlb_region_asid_async() range TLBI on boot-arg
+  x1e-range-tlbi-region (default 1; set 0 to revert immediately to the prior
+  > 64-page tlbi aside1is behavior) and expose read-only telemetry sysctls
+  debug.x1e_range_tlbi_region_hits and debug.x1e_range_tlbi_region_enable
+  (CTLFLAG_RD | CTLFLAG_LOCKED).
 
-Measured on a Yoga Slim 7x, idle, all pages resident, median us per call:
-pages of 4 KiB          1     4    16    64   256   512   4096
-before               1.56  3.75  11.7  44.4   188   382   3114
-this policy          1.46  2.19  5.10  16.8  55.0   105    856
+The shared region switch in pmap_switch still skips Apple's overlapping range
+TLBI path on BCM2837.
 
+Correctness fixes over upstream PR #151:
+1. phys_attribute_clear_range gates strictly on pmap->type == PMAP_TYPE_USER
+   and computes the flush range from flush_range.ptfr_start..ptfr_end.
+2. Exact while (remaining > 0) chunking loop matching generate_rtlbi_param()
+   guarantees zero missed pages, zero overlaps, and zero over-flushes across
+   all arbitrary non-aligned page counts.
+3. Explicit if/else block in phys_attribute_clear_range keeps any post-flush
+   epilogue reachable.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -530,6 +530,14 @@ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_max, "I",
+     "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
++extern uint64_t x1e_range_tlbi_region_hits;
++extern uint32_t x1e_range_tlbi_region_enable;
++SYSCTL_QUAD(_debug, OID_AUTO, x1e_range_tlbi_region_hits,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_range_tlbi_region_hits,
++    "Count of X1E chunked range TLBI flushes in flush_mmu_tlb_region_asid_async");
++SYSCTL_UINT(_debug, OID_AUTO, x1e_range_tlbi_region_enable,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_range_tlbi_region_enable, 0,
++    "X1E chunked range TLBI enabled in flush_mmu_tlb_region_asid_async (boot-arg x1e-range-tlbi-region)");
+ #endif /* defined(__arm64__) && defined(BCM2837) */
+ 
+ 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -1150,6 +1150,15 @@
+@@ -1150,6 +1150,19 @@
  	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
  
  #if __ARM_RANGE_TLBI__
 +#if defined(BCM2837)
 +/* Set by pmap_bootstrap from ID_AA64ISAR0_EL1.TLB: the CPU has the range TLBI instructions. */
 +static SECURITY_READ_ONLY_LATE(bool) x1e_range_tlbi_available = false;
++/* Boot-arg x1e-range-tlbi-region (default 1): 0 reverts flush_mmu_tlb_region_asid_async to tlbi aside1is. */
++SECURITY_READ_ONLY_LATE(uint32_t) x1e_range_tlbi_region_enable = 1U;
++/* Read-only hit counter exported via debug.x1e_range_tlbi_region_hits. */
++uint64_t x1e_range_tlbi_region_hits = 0ULL;
 +/*
 + * One broadcast range TLBI and its DSB take 3.8 us (cores busy) to 6.2 us (idle) on Oryon whatever the range; one page at a
 + * time is 0.04 to 0.06 us per page. Measured break-even: about 100 pages of 4 KiB.
@@ -38,17 +78,23 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  PMAP_SUPPORT_PROTOTYPES(
  	vm_map_address_t,
  	phys_attribute_clear_range, (pmap_t pmap,
-@@ -2262,6 +2271,9 @@
+@@ -2262,6 +2275,15 @@
  
  #if defined(__arm64__)
  	arm64_icache_check_cpu_ctr();
 +#if __ARM_RANGE_TLBI__ && defined(BCM2837)
 +	x1e_range_tlbi_available = ((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xf) >= 2;
++	{
++		uint32_t region_tlbi = 1U;
++		if (PE_parse_boot_argn("x1e-range-tlbi-region", &region_tlbi, sizeof(region_tlbi))) {
++			x1e_range_tlbi_region_enable = (region_tlbi != 0U) ? 1U : 0U;
++		}
++	}
 +#endif /* __ARM_RANGE_TLBI__ && defined(BCM2837) */
  	{
  		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
  		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
-@@ -4780,7 +4792,7 @@
+@@ -4780,7 +4802,7 @@
  	 * and will not be protected by the ASID.  It should also be cheaper to flush the
  	 * entire local TLB rather than to do a broadcast MMU flush by VA region. */
  	if (__improbable(do_shared_region_flush)) {
@@ -57,39 +103,151 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  		uint64_t page_shift_prev = pt_attr_leaf_shift(last_nested_pmap_attr);
  		vm_map_offset_t npages_prev = last_nested_region_size >> page_shift_prev;
  
-@@ -7524,6 +7536,17 @@
+@@ -7524,13 +7546,59 @@
  	}
  	pmap_unlock(pmap, PMAP_LOCK_SHARED);
  	if (flush_range.ptfr_flush_needed) {
+-		pmap_get_pt_ops(pmap)->flush_tlb_region_async(
+-			flush_range.ptfr_start,
+-			flush_range.ptfr_end - flush_range.ptfr_start,
+-			flush_range.ptfr_pmap,
+-			true,
+-			false);
+-		sync_tlb_flush();
 +#if defined(BCM2837)
++		const vm_map_address_t fstart = flush_range.ptfr_start;
++		const vm_map_address_t fend = flush_range.ptfr_end;
 +		const uint64_t page_shift = pt_attr_leaf_shift(pt_attr);
-+		const uint64_t npages = (end - start) >> page_shift;
++		const uint64_t page_size = 1ULL << page_shift;
++		const uint64_t npages = (fend > fstart) ? ((fend - fstart) >> page_shift) : 0ULL;
 +
-+		if (x1e_range_tlbi_available && (pmap->type != PMAP_TYPE_NESTED) &&
++		if (x1e_range_tlbi_available && (pmap->type == PMAP_TYPE_USER) &&
 +		    (npages >= X1E_RANGE_TLBI_MIN_PAGES) && (npages <= ARM64_TLB_RANGE_MAX_PAGES)) {
-+			flush_mmu_tlb_range_async(generate_rtlbi_param((ppnum_t)npages, pmap->hw_asid, start, page_shift), true, false);
++			__builtin_arm_dsb(DSB_ISHST);
++			vm_map_address_t cur_va = fstart;
++			uint64_t remaining = npages;
++			while (remaining > 0ULL) {
++				uint64_t granule;
++				if (remaining >= (1ULL << 16)) {
++					granule = (1ULL << 16);
++				} else if (remaining >= (1ULL << 11)) {
++					granule = (1ULL << 11);
++				} else if (remaining >= (1ULL << 6)) {
++					granule = (1ULL << 6);
++				} else {
++					flush_mmu_tlb_entries_async(
++						tlbi_asid(pmap->hw_asid) | tlbi_addr(cur_va),
++						tlbi_asid(pmap->hw_asid) | tlbi_addr(cur_va + (remaining << page_shift)),
++						page_size,
++						true,
++						false);
++					break;
++				}
++				uint64_t units = remaining / granule;
++				if (units > 32ULL) {
++					units = 32ULL;
++				}
++				const uint64_t chunk_pages = units * granule;
++				flush_mmu_tlb_range_async(
++					generate_rtlbi_param((ppnum_t)chunk_pages, pmap->hw_asid, cur_va, page_shift),
++					true,
++					false);
++				cur_va += chunk_pages << page_shift;
++				remaining -= chunk_pages;
++			}
 +			sync_tlb_flush();
-+			return va;
-+		}
++		} else
 +#endif /* defined(BCM2837) */
- 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(
- 			flush_range.ptfr_start,
- 			flush_range.ptfr_end - flush_range.ptfr_start,
-@@ -10621,7 +10644,7 @@
++		{
++			pmap_get_pt_ops(pmap)->flush_tlb_region_async(
++				flush_range.ptfr_start,
++				flush_range.ptfr_end - flush_range.ptfr_start,
++				flush_range.ptfr_pmap,
++				true,
++				false);
++			sync_tlb_flush();
++		}
+ 	}
+ 	return va;
+ }
+@@ -10621,7 +10689,14 @@
   * an ARM small page (4K).
   */
  
 -#if __ARM_RANGE_TLBI__
-+#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
++/*
++ * X1E (Oryon): keep per-page TLBI below 128 pages; ARM64_FULL_TLB_FLUSH_THRESHOLD
++ * must remain a compile-time constant for the static_assert immediately below.
++ */
++#define ARM64_RANGE_TLB_FLUSH_THRESHOLD (X1E_RANGE_TLBI_MIN_PAGES - 1)
++#define ARM64_FULL_TLB_FLUSH_THRESHOLD  ARM64_TLB_RANGE_MAX_PAGES
++#elif __ARM_RANGE_TLBI__
  #define ARM64_RANGE_TLB_FLUSH_THRESHOLD (ARM64_TLB_RANGE_MIN_PAGES - 1)
  #define ARM64_FULL_TLB_FLUSH_THRESHOLD  ARM64_TLB_RANGE_MAX_PAGES
  #else
-@@ -10659,7 +10682,7 @@
+@@ -10644,6 +10719,13 @@
+ 	asid = pmap->hw_asid;
+ 
++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
++	const size_t full_tlb_threshold =
++	    (x1e_range_tlbi_available && x1e_range_tlbi_region_enable) ?
++	    (size_t)ARM64_FULL_TLB_FLUSH_THRESHOLD : (size_t)64U;
++	if (npages > full_tlb_threshold) {
++#else
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++#endif /* __ARM_RANGE_TLBI__ && defined(BCM2837) */
+ 		boolean_t       flush_all = FALSE;
+ 
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -10659,7 +10741,49 @@
  		}
  		return;
  	}
 -#if __ARM_RANGE_TLBI__
-+#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
++	if (x1e_range_tlbi_available && x1e_range_tlbi_region_enable &&
++	    npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++		__builtin_arm_dsb(DSB_ISHST);
++		vm_offset_t cur_va = va;
++		uint64_t remaining = (uint64_t)npages;
++		const bool is_nested = (pmap->type == PMAP_TYPE_NESTED);
++		while (remaining > 0ULL) {
++			uint64_t granule;
++			if (remaining >= (1ULL << 16)) {
++				granule = (1ULL << 16);
++			} else if (remaining >= (1ULL << 11)) {
++				granule = (1ULL << 11);
++			} else if (remaining >= (1ULL << 6)) {
++				granule = (1ULL << 6);
++			} else {
++				vm_offset_t tail_start = tlbi_asid(asid) | tlbi_addr(cur_va);
++				vm_offset_t tail_end = tlbi_asid(asid) | tlbi_addr(cur_va + (remaining << pmap_page_shift));
++				if (is_nested) {
++					flush_mmu_tlb_allentries_async(tail_start, tail_end, pmap_page_size, last_level_only, strong);
++				} else {
++					flush_mmu_tlb_entries_async(tail_start, tail_end, pmap_page_size, last_level_only, strong);
++				}
++				break;
++			}
++			uint64_t units = remaining / granule;
++			if (units > 32ULL) {
++				units = 32ULL;
++			}
++			const uint64_t chunk_pages = units * granule;
++			const uint64_t param = generate_rtlbi_param((ppnum_t)chunk_pages, asid, cur_va, pmap_page_shift);
++			if (is_nested) {
++				flush_mmu_tlb_allrange_async(param, last_level_only, strong);
++			} else {
++				flush_mmu_tlb_range_async(param, last_level_only, strong);
++			}
++			cur_va += chunk_pages << pmap_page_shift;
++			remaining -= chunk_pages;
++		}
++		__atomic_fetch_add(&x1e_range_tlbi_region_hits, 1ULL, __ATOMIC_RELAXED);
++		return;
++	}
++#elif __ARM_RANGE_TLBI__
  	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
  		/**
  		 * Note that casting npages to 32 bits here is always safe thanks to
@@ -101,8 +259,8 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
  #define __ARM_DEBUG__             7
  #define __ARM64_PMAP_SUBPAGE_L1__ 1
 +/*
-+ * X1E (Oryon): builds the batched refmod clear, pmap_clear_refmod_range_options. The range TLBIs that come with it are
-+ * slow on this CPU, so pmap.c keeps the per-page and per-ASID ones everywhere else.
++ * X1E (Oryon): enables FEAT_TLBIRANGE for batched refmod clear and chunked
++ * flush_mmu_tlb_region_asid_async() (>= 128 pages, gated by x1e-range-tlbi-region).
 + */
 +#define __ARM_RANGE_TLBI__        1
  
