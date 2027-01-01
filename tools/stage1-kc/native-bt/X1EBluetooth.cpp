@@ -36,6 +36,7 @@ extern "C" {
 #include "X1EGeniUart.h"
 #include "X1EQcaBt.h"
 #include "X1EBtH4.h"
+#include "X1EBtCoexHold.h"
 #include "X1EBtTty.h"
 void thread_set_thread_name(thread_t th, const char *name);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -137,6 +138,9 @@ struct BtState {
     uint64_t irqWindowStartMs = 0;
     uint32_t irqWindowCount = 0;
     uint32_t workerPending = 0;
+    uint32_t coexEdges = 0;
+    uint32_t coexApplied = 0;
+    uint32_t coexPending = 0;
     uint32_t lastOpenGen = 0;
 
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
@@ -609,6 +613,8 @@ void runB2Loop()
 
     uint8_t rxChunk[512];
     uint8_t txChunk[512];
+    x1e_bt_coex_hold coexHold{};
+    bool previousRequest = false;
 
     for (;;) {
         bool didWork = false;
@@ -618,8 +624,21 @@ void runB2Loop()
                 __atomic_store_n(&shared->wifiBtCoexNotifyFn, btCoexNotifyCb, __ATOMIC_RELEASE);
             const bool coex2g = (gBt.wantCoex != 0u) &&
                                 (__atomic_load_n(&shared->wifiBtCoex2gActive, __ATOMIC_ACQUIRE) != 0u);
-            if (coex2g != gBt.h4.coex_2g_active)
-                x1e_bt_h4_set_coex_2g(&gBt.h4, coex2g);
+            if (coex2g != previousRequest) {
+                __atomic_add_fetch(&gBt.coexEdges, 1u, __ATOMIC_RELAXED);
+                previousRequest = coex2g;
+            }
+            // Recheck on the existing worker timeout even if no further edge arrives.
+            const bool applied = gBt.h4.coex_2g_active;
+            const bool wasPending = coexHold.pending;
+            const bool target = x1e_bt_coex_target(&coexHold, gBt.wantCoex != 0u, coex2g,
+                                                   applied, applied && !coex2g ? btNowMs(nullptr) : 0);
+            if (coexHold.pending != wasPending)
+                __atomic_store_n(&gBt.coexPending, coexHold.pending ? 1u : 0u, __ATOMIC_RELAXED);
+            if (target != applied) {
+                __atomic_add_fetch(&gBt.coexApplied, 1u, __ATOMIC_RELAXED);
+                x1e_bt_h4_set_coex_2g(&gBt.h4, target);
+            }
         }
 
         uint32_t openGen = x1e_bt_tty_open_gen();
@@ -894,6 +913,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "qca: prod=%#x soc=%#x rom=%#x patch=%#x bid=%#x nvm=%s segs=%u/%u\n"
         "hci: ver=%u rev=%#x lmp=%u mfg=%#x sub=%#x bdaddr=%02x:%02x:%02x:%02x:%02x:%02x build=%s\n"
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
+        "coex: edges=%u applied=%u hold=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
         "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
@@ -912,6 +932,9 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.info.bdaddr[2], gBt.info.bdaddr[1], gBt.info.bdaddr[0],
         gBt.info.build_info[0] ? gBt.info.build_info : "-",
         gBt.info.le_reports, gBt.info.le_unique_count, gBt.info.hw_errors, gBt.info.ibs_bytes_skipped,
+        __atomic_load_n(&gBt.coexEdges, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.coexApplied, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.coexPending, __ATOMIC_RELAXED),
         gBt.wantIrq, gBt.irqAttached ? 1u : 0u, gBt.irqStormFallback ? 1u : 0u,
         X1E_UART14_INTID, gBt.irqReadback,
         __atomic_load_n(&gBt.irqCount, __ATOMIC_RELAXED),

@@ -43,7 +43,7 @@
 | `native-input/` | X1EI2CHID | GENI I²C + HID：键盘、精确式触控板、Goodix 触摸屏（基于 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（独立构建的 GPL Ath12k 组件）、Apple80211 接口、AWDL（隔空投送） 为找回换信道的已保存网络，未关联时的首次短多网络扫描会补查当前允许的非 DFS 信道 36–48 和 149–165。AWDL 共存期间跳过补查。保留原请求频率和 macOS 选网偏好。 |
-| `native-bt/` | X1EBluetooth | GENI UART + QCA 蓝牙、`/dev/cu.BLTH`、H4 |
+| `native-bt/` | X1EBluetooth | GENI UART + QCA 蓝牙、`/dev/cu.BLTH`、H4。2.4 GHz 扫描保护立即生效，请求消失满 1,250 毫秒后在下次检查时解除。`debug.x1e_bt_stats` 记录请求变化次数（`edges`）、H4 策略切换次数（`applied`）和是否等待解除（`hold`）。 |
 | `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire v2.0 四扬声器（4× WSA8845，按 `unique_id` 绑定低/高音通道与 `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` 诊断），以及配套的 CoreAudio HAL 插件 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬件编解码 + VideoToolbox 守护进程 |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |

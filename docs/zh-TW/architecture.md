@@ -43,7 +43,7 @@
 | `native-input/` | X1EI2CHID | GENI I²C + HID：鍵盤、精確式觸控板、Goodix 觸控螢幕（基於 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） 為找回更換頻道的已儲存網路，未連線時首次短多網路掃描會補查目前允許的非 DFS 頻道 36–48 和 149–165。AWDL 共存期間略過補查。保留原請求頻率和 macOS 選網偏好。 |
-| `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
+| `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4。2.4 GHz 掃描保護立即生效，請求消失滿 1,250 毫秒後在下次檢查時解除。`debug.x1e_bt_stats` 記錄請求變化次數（`edges`）、H4 策略切換次數（`applied`）及是否等待解除（`hold`）。 |
 | `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire v2.0 四揚聲器（4× WSA8845，依 `unique_id` 綁定低/高音通道與 `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` 診斷），以及配套的 CoreAudio HAL 外掛 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
