@@ -26,6 +26,8 @@
 
 #include "../../stage1-kc/native-camera/X1ECameraABI.h"
 #include "X1ECameraFormats.h"
+#import "X1EVideoEffectsPipeline.h"
+#import "X1EVideoEffectsState.h"
 
 enum { SW = 1920, SH = 1080 };  /* ISP scratch: the sensor's centred 16:9 window */
 
@@ -40,10 +42,35 @@ static void releaseStream(void)
 
 static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsDictionary(t, kCFAllocatorDefault)); }
 
+static double x1eMonotonicNowSeconds(void)
+{
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
 /* ------------------------------------------------------------------------------------------------------------ */
+/* CMIOExtensionStream subclass forwarding system UI reaction triggers (OSStatus completionHandler ABI). */
+
+@class X1EStreamSource;
+
+@interface X1EExtensionStream : CMIOExtensionStream
+- (void)enqueueReactionEffect:(NSString *)reactionType completionHandler:(void (^)(int32_t status))completionHandler;
+@end
 
 @interface X1EStreamSource : NSObject <CMIOExtensionStreamSource>
 @property(nonatomic, strong) CMIOExtensionStream *stream;
+- (void)enqueueReactionEffect:(NSString *)reactionType completionHandler:(void (^)(int32_t status))completionHandler;
+@end
+
+@implementation X1EExtensionStream
+- (void)enqueueReactionEffect:(NSString *)reactionType completionHandler:(void (^)(int32_t status))completionHandler
+{
+    id src = self.source;
+    if ([src respondsToSelector:@selector(enqueueReactionEffect:completionHandler:)]) {
+        [(X1EStreamSource *)src enqueueReactionEffect:reactionType completionHandler:completionHandler];
+    } else if (completionHandler) {
+        completionHandler(kCMIOHardwareUnsupportedOperationError);
+    }
+}
 @end
 
 @implementation X1EStreamSource {
@@ -58,6 +85,10 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     atomic_bool _running;
     atomic_bool _finished;
     _Atomic uint64_t _gen;  /* bumped per start: a worker left over from a quick stop/start exits quietly */
+    /* Stream-side video effects state (pipeline itself is allocated lazily per worker generation). */
+    BOOL _effectsEnabledByEnv;
+    BOOL _effectsVerboseLog;
+    X1EVideoEffectsState *_effectsState;
 }
 
 - (instancetype)init
@@ -90,6 +121,9 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
                                                             validFrameDurations:nil]];
     }
     _formats = formats;
+    _effectsEnabledByEnv = x1eVideoEffectsFeatureEnabledByEnv() ? YES : NO;
+    _effectsVerboseLog = x1eVideoEffectsVerboseLogEnabledByEnv() ? YES : NO;
+    _effectsState = [X1EVideoEffectsState new];
     return self;
 }
 
@@ -108,8 +142,15 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 
 - (NSSet<CMIOExtensionProperty> *)availableProperties
 {
-    return [NSSet setWithObjects:CMIOExtensionPropertyStreamActiveFormatIndex, CMIOExtensionPropertyStreamFrameDuration,
-                                 CMIOExtensionPropertyStreamMaxFrameDuration, nil];
+    NSMutableSet<CMIOExtensionProperty> *props = [NSMutableSet setWithObjects:
+        CMIOExtensionPropertyStreamActiveFormatIndex,
+        CMIOExtensionPropertyStreamFrameDuration,
+        CMIOExtensionPropertyStreamMaxFrameDuration,
+        nil];
+    if (_effectsEnabledByEnv) {
+        [props unionSet:[X1EVideoEffectsState availableProperties]];
+    }
+    return props;
 }
 
 - (CMIOExtensionStreamProperties *)streamPropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties
@@ -129,11 +170,15 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         p.frameDuration = timeDict(duration);
     if ([properties containsObject:CMIOExtensionPropertyStreamMaxFrameDuration])
         p.maxFrameDuration = timeDict(CMTimeMake(1, X1E_CMIO_MIN_FPS));
+    if (_effectsEnabledByEnv) {
+        [_effectsState fillStreamProperties:p forRequested:properties nowSeconds:x1eMonotonicNowSeconds()];
+    }
     return p;
 }
 
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)p error:(NSError **)outError
 {
+    /* Pre-validate format, frame duration, and effects properties before mutating state so mixed payloads remain atomic. */
     NSUInteger nextActive = 0;
     CMTime nextDuration = kCMTimeInvalid;
     if (p.activeFormatIndex) {
@@ -156,6 +201,9 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         if (CMTimeCompare(t, maxD) > 0) t = maxD;
         nextDuration = t;
     }
+    if (_effectsEnabledByEnv && ![_effectsState validateStreamProperties:p error:outError]) {
+        return NO;
+    }
     @synchronized(_stateLock) {
         if (p.activeFormatIndex) _active = nextActive;
         if (p.frameDuration) _duration = nextDuration;
@@ -165,7 +213,43 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         os_log(gLog, "active format %lu (%ux%u %s)", (unsigned long)nextActive, spec->width, spec->height,
                spec->is420v ? "420v" : "BGRA");
     }
+    if (_effectsEnabledByEnv) {
+        NSDictionary<CMIOExtensionProperty, CMIOExtensionPropertyState *> *changed = nil;
+        if (![_effectsState applyStreamProperties:p
+                                       nowSeconds:x1eMonotonicNowSeconds()
+                                       changedOut:&changed
+                                            error:outError]) {
+            return NO;
+        }
+        if (changed.count > 0u) {
+            if ([self.stream respondsToSelector:@selector(notifyPropertiesChanged:)]) {
+                [self.stream notifyPropertiesChanged:changed];
+            }
+            if (_effectsVerboseLog) {
+                os_log(gLog, "video effects properties updated (%lu keys)", (unsigned long)changed.count);
+            }
+        }
+    }
     return YES;
+}
+
+- (void)enqueueReactionEffect:(NSString *)reactionType completionHandler:(void (^)(int32_t status))completionHandler
+{
+    if (!_effectsEnabledByEnv) {
+        if (completionHandler) completionHandler(kCMIOHardwareUnsupportedOperationError);
+        return;
+    }
+    NSDictionary<CMIOExtensionProperty, CMIOExtensionPropertyState *> *changed = nil;
+    const int32_t st = [_effectsState enqueueReactionEffect:reactionType
+                                                 nowSeconds:x1eMonotonicNowSeconds()
+                                                 changedOut:&changed];
+    if (changed.count > 0u && [self.stream respondsToSelector:@selector(notifyPropertiesChanged:)]) {
+        [self.stream notifyPropertiesChanged:changed];
+    }
+    if (_effectsVerboseLog || st != noErr) {
+        os_log(gLog, "enqueueReactionEffect(%{public}@) -> %d", reactionType ?: @"(nil)", st);
+    }
+    if (completionHandler) completionHandler(st);
 }
 
 - (BOOL)authorizedToStartStreamForClient:(CMIOExtensionClient *)client
@@ -252,8 +336,11 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     x1e_isp_init(isp, 64);
     const struct x1e_cam_live_header *hd = (const struct x1e_cam_live_header *)buf;
     uint32_t seq = 0, prevSeq = 0, frames = 0, fails = 0, poolFails = 0;
+    uint32_t fxFrames = 0, fxFallbacks = 0, fxIdleFrames = 0;
     BOOL haveSeq = NO, hadDrop = NO, sentAny = NO;
     uint64_t lastPtsNs = 0;
+    X1EVideoEffectsPipeline *effectsPipeline = nil;
+    BOOL effectsPipelineInitFailed = NO;
     float boost = 1.0f;
     BOOL first = YES;
     BOOL shutterWasClosed = NO;
@@ -333,6 +420,67 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             hadDrop = YES;
             continue;
         }
+        if (![self owns:gen]) {
+            CVPixelBufferRelease(pb);
+            break;
+        }
+
+        /* Stream-side video effects pass: 100% zero-copy passthrough when inactive or suppressed;
+         * preserves BT.709 420v / sRGB BGRA colorimetry and 24-buffer pool threshold, and degrades
+         * safely to the untouched original frame pb on any allocation or Metal error. */
+        if (!closed && _effectsEnabledByEnv) {
+            const double fxNowSec = x1eMonotonicNowSeconds();
+            X1EVideoEffectsSnapshot fxSnap;
+            NSDictionary<CMIOExtensionProperty, CMIOExtensionPropertyState *> *expiredChanged = nil;
+            [_effectsState copySnapshotAtSeconds:fxNowSec outSnapshot:&fxSnap expiredChangedOut:&expiredChanged];
+            if (expiredChanged.count > 0u && [self.stream respondsToSelector:@selector(notifyPropertiesChanged:)]) {
+                [self.stream notifyPropertiesChanged:expiredChanged];
+            }
+            if (x1eVideoEffectsNeedsProcessing(&fxSnap)) {
+                fxIdleFrames = 0u;
+                if (!effectsPipeline && !effectsPipelineInitFailed) {
+                    effectsPipeline = [[X1EVideoEffectsPipeline alloc] init];
+                    if (!effectsPipeline) {
+                        effectsPipelineInitFailed = YES;
+                        os_log_error(gLog, "video effects pipeline init failed; degrading to zero-copy passthrough");
+                    }
+                }
+                if (effectsPipeline) {
+                    CVPixelBufferRef dstPb = NULL;
+                    CVReturn dstCvr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                        kCFAllocatorDefault, _pool[fi], (__bridge CFDictionaryRef)poolAux, &dstPb);
+                    if (dstCvr == kCVReturnSuccess && dstPb) {
+                        x1eCmioAttachColorSpace(dstPb, spec);
+                        if ([effectsPipeline processSourcePixelBuffer:pb
+                                                intoOutputPixelBuffer:dstPb
+                                                             snapshot:&fxSnap
+                                                           nowSeconds:fxNowSec]) {
+                            CVPixelBufferRelease(pb);
+                            pb = dstPb;
+                            dstPb = NULL;
+                            ++fxFrames;
+                        } else {
+                            CVPixelBufferRelease(dstPb);
+                            dstPb = NULL;
+                            ++fxFallbacks;
+                        }
+                    } else {
+                        if (dstPb) CVPixelBufferRelease(dstPb);
+                        ++fxFallbacks;
+                    }
+                }
+            } else if (effectsPipeline) {
+                [effectsPipeline resetTemporalState];
+                /* Reclaim full-resolution private working textures (~15-20 MB at 1080p) after ~5 s idle. */
+                if (++fxIdleFrames == 150u) {
+                    [effectsPipeline releaseWorkingTextures];
+                }
+            }
+            x1eVideoEffectsSnapshotRelease(&fxSnap);
+        } else if (closed && effectsPipeline) {
+            [effectsPipeline resetTemporalState];
+        }
+
         const uint64_t hostNsRaw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint64_t hostNs = hostNsRaw > lastPtsNs ? hostNsRaw : lastPtsNs + 1000ull;
         lastPtsNs = hostNs;
@@ -362,12 +510,27 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             hadDrop = YES;
         }
         if (hostNs - tick >= 5000000000ull) {
-            os_log(gLog, "%u frames in 5 s, kernel fps %u.%02u, gain x%u/16, boost %.1f, format %lu (%s)", frames,
-                   hd->fps_x100 / 100u, hd->fps_x100 % 100u, hd->again_x16, (double)boost, (unsigned long)fi,
-                   spec->is420v ? "420v" : "BGRA");
+            if (fxFrames > 0u || fxFallbacks > 0u || _effectsVerboseLog) {
+                os_log(gLog,
+                       "%u frames in 5 s, kernel fps %u.%02u, gain x%u/16, boost %.1f, format %lu (%s), fx=%u fb=%u gpu=%.2fms seg=%.2fms",
+                       frames, hd->fps_x100 / 100u, hd->fps_x100 % 100u, hd->again_x16, (double)boost,
+                       (unsigned long)fi, spec->is420v ? "420v" : "BGRA", fxFrames, fxFallbacks,
+                       effectsPipeline ? [effectsPipeline lastRenderMs] : 0.0,
+                       effectsPipeline ? [effectsPipeline lastSegmentationMs] : 0.0);
+            } else {
+                os_log(gLog, "%u frames in 5 s, kernel fps %u.%02u, gain x%u/16, boost %.1f, format %lu (%s)", frames,
+                       hd->fps_x100 / 100u, hd->fps_x100 % 100u, hd->again_x16, (double)boost, (unsigned long)fi,
+                       spec->is420v ? "420v" : "BGRA");
+            }
             frames = 0;
+            fxFrames = 0;
+            fxFallbacks = 0;
             tick = hostNs;
         }
+    }
+    if (effectsPipeline) {
+        [effectsPipeline invalidate];
+        effectsPipeline = nil;
     }
     [self finish:gen];
     free(isp);
@@ -397,11 +560,11 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
                                             legacyDeviceID:@"x1e-ov02c10-front"
                                                     source:self];
     _streamSource = [X1EStreamSource new];
-    _streamSource.stream = [CMIOExtensionStream streamWithLocalizedName:@"X1E FaceTime HD Camera"
-                                                               streamID:strID
-                                                              direction:CMIOExtensionStreamDirectionSource
-                                                              clockType:CMIOExtensionStreamClockTypeHostTime
-                                                                 source:_streamSource];
+    _streamSource.stream = [[X1EExtensionStream alloc] initWithLocalizedName:@"X1E FaceTime HD Camera"
+                                                                    streamID:strID
+                                                                   direction:CMIOExtensionStreamDirectionSource
+                                                                   clockType:CMIOExtensionStreamClockTypeHostTime
+                                                                      source:_streamSource];
     NSError *e = nil;
     if (![_device addStream:_streamSource.stream error:&e]) os_log_error(gLog, "addStream: %{public}@", e);
     return self;
