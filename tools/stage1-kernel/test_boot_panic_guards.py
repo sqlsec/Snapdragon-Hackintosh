@@ -348,6 +348,32 @@ def test_abi_drift_guard_execution() -> None:
     assert drift, f"expected drift on stale -DIOASSERT=0 recipe: {out}"
     assert not sentinel_ok, "expected OBJDIR purge on drift"
     assert cpp_ok, "legacy drift purge must preserve ArmDTPlatform.cpp source"
+
+    # Case 2b: split clang -MJ arguments ["-D", "IOASSERT=0"] with want_0043=True (want_ioassert=0)
+    # must NOT false-trigger ABI drift / destructive OBJDIR purge.
+    drift, sentinel_ok, cpp_ok, obj_ok, out = _run_abi_drift_guard(
+        legacy_shared_platform=True,
+        want_0043=True,
+        obj_mach_assert=0,
+        obj_proc_ref_debug=0,
+        obj_makefile_dev_ioassert=0,
+        recipe_args=["clang++", "-D", "DEVELOPMENT=1", "-D", "IOASSERT=0"],
+    )
+    assert not drift, f"unexpected false drift on split -D IOASSERT=0 recipe: {out}"
+    assert sentinel_ok and cpp_ok and obj_ok
+
+    # Case 2c: split clang -MJ arguments ["-D", "IOASSERT=0"] with want_0043=False (want_ioassert=1)
+    # MUST trigger ABI drift on stale IOASSERT=0 recipe.
+    drift, sentinel_ok, cpp_ok, obj_ok, out = _run_abi_drift_guard(
+        legacy_shared_platform=True,
+        want_0043=False,
+        obj_mach_assert=1,
+        obj_proc_ref_debug=1,
+        obj_makefile_dev_ioassert=1,
+        recipe_args=["clang++", "-D", "DEVELOPMENT=1", "-D", "IOASSERT=0"],
+    )
+    assert drift, f"expected drift on stale split -D IOASSERT=0 recipe: {out}"
+    assert not sentinel_ok and cpp_ok
     assert not obj_ok, "expected built ArmDTPlatform.o to be removed on drift"
 
     # Case 3: legacy (0043=1, want_ioassert=0), stale iokit Makefile has BOTH CFLAGS_RELEASE -DIOASSERT=0
