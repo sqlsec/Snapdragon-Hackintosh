@@ -2,8 +2,7 @@
 // X1EMetalPackCache.hpp — Standalone host-testable C++17 primitives for NativeAdrenoMetalV2:
 //   1. MetalPackStore: crash-safe, zero-mmap, multi-process flock() flat-pack cache
 //      compatible with macOS Seatbelt com.apple.metal/<tag>/(functions|libraries)[0-9]*.(data|list)(.tmp)?
-//   2. CacheTargetSelector: generic bundle-ID + real open/write/unlink Tier A/B/C cache selection
-//   3. LargeStackWorker: POD static persistent reusable 16 MiB stack worker (zero __cxa_atexit)
+//   2. CacheTargetSelector: generic bundle-ID + real open/write/unlink Tier A/B/C/D cache selection
 //
 // Zero XNU / Objective-C / Foundation headers; compiles cleanly on Linux & macOS (arm64e).
 #pragma once
@@ -1082,6 +1081,16 @@ inline CacheTarget select_cache_target_impl(const CacheEnvInputs &in,
         if (!user_caches.empty() && !enclosing_bid.empty()) {
             add_unique(join_path(user_caches, enclosing_bid));
         }
+        // App Container / WKWebView sandboxes may only allow persistent com.apple.metal
+        // flat-pack writes under <user_caches>/<main_bid> or container <user_caches>.
+        // Append after existing candidates so Chrome/Electron resolution order is unchanged;
+        // <tmp_dir>/com.apple.metal is probed in Tier D after Tier C (TmpDir).
+        if (!user_caches.empty() && !in.main_bundle_id.empty()) {
+            add_unique(join_path(user_caches, in.main_bundle_id));
+        }
+        if (!user_caches.empty()) {
+            add_unique(user_caches);
+        }
 
         char pack_probe[64];
         std::snprintf(pack_probe, sizeof(pack_probe), "functions9999%lu.list.tmp", in.pid);
@@ -1155,6 +1164,35 @@ inline CacheTarget select_cache_target_impl(const CacheEnvInputs &in,
         }
     }
 
+    // 6. Tier D (mode=metal-pack in tmp_dir): strict WebContent/Seatbelt fallback when
+    //    arbitrary files in tmp_dir are blocked by Seatbelt, permitting only Metal-regex
+    //    flat-pack files under <tmp_dir>/com.apple.metal/x1e-nmv2-v1.
+    if (!tmp_dir.empty()) {
+        char pack_probe[64];
+        std::snprintf(pack_probe, sizeof(pack_probe), "functions9999%lu.list.tmp", in.pid);
+        const std::string metal_dir = join_path(tmp_dir, "com.apple.metal");
+        const std::string pack_dir = join_path(metal_dir, "x1e-nmv2-v1");
+        bool dirs_ok = true;
+        if (ops.mkdir_fn(ops.ctx, metal_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            last_err = errno;
+            if (!detail::is_existing_dir(ops, metal_dir)) dirs_ok = false;
+        }
+        if (dirs_ok && ops.mkdir_fn(ops.ctx, pack_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            last_err = errno;
+            if (!detail::is_existing_dir(ops, pack_dir)) dirs_ok = false;
+        }
+        if (dirs_ok) {
+            int err = 0;
+            if (detail::probe_file_writable(ops, pack_dir, pack_probe, &err)) {
+                out.mode = CacheMode::MetalPack;
+                out.pack_dir = pack_dir;
+                out.last_err = 0;
+                return out;
+            }
+            if (err) last_err = err;
+        }
+    }
+
     out.mode = CacheMode::Disabled;
     out.last_err = last_err;
     return out;
@@ -1168,152 +1206,6 @@ inline CacheTarget select_cache_target(const CacheEnvInputs &in, const ProbeOps 
     CacheTarget out = detail_impl::select_cache_target_impl(in, ops, os_tag);
     detail::check_sys_ro_pcm(ops, in, os_tag, out);
     return out;
-}
-
-// ============================================================================
-// 5. Persistent Reusable 16 MiB Stack Worker (POD Static, Zero __cxa_atexit)
-// ============================================================================
-
-inline constexpr size_t kLargeStackDefaultBytes = 16u << 20; // 16 MiB
-
-struct LargeStackWorker {
-    pthread_mutex_t call_mu;
-    pthread_mutex_t work_mu;
-    pthread_cond_t  work_cond;
-    pthread_cond_t  done_cond;
-    pthread_t       worker_tid;
-    bool            worker_ready;
-    bool            has_work;
-    bool            stop;
-    bool            exited;
-    void          (*fn)(void *);
-    void           *ctx;
-};
-
-static_assert(std::is_trivially_destructible<LargeStackWorker>::value,
-              "LargeStackWorker must be trivially destructible (zero __cxa_atexit)");
-
-#define X1E_LARGE_STACK_WORKER_INIT { \
-    PTHREAD_MUTEX_INITIALIZER, \
-    PTHREAD_MUTEX_INITIALIZER, \
-    PTHREAD_COND_INITIALIZER, \
-    PTHREAD_COND_INITIALIZER, \
-    pthread_t{}, false, false, false, false, nullptr, nullptr \
-}
-
-namespace detail {
-
-inline void *large_stack_worker_main(void *arg) {
-    auto *w = static_cast<LargeStackWorker *>(arg);
-    pthread_mutex_lock(&w->work_mu);
-    for (;;) {
-        while (!w->has_work && !w->stop) {
-            pthread_cond_wait(&w->work_cond, &w->work_mu);
-        }
-        if (w->stop && !w->has_work) {
-            w->exited = true;
-            w->worker_ready = false;
-            pthread_cond_broadcast(&w->done_cond);
-            pthread_mutex_unlock(&w->work_mu);
-            return nullptr;
-        }
-        void (*local_fn)(void *) = w->fn;
-        void *local_ctx = w->ctx;
-        pthread_mutex_unlock(&w->work_mu);
-
-        struct DoneGuard {
-            LargeStackWorker *worker;
-            ~DoneGuard() {
-                pthread_mutex_lock(&worker->work_mu);
-                worker->fn = nullptr;
-                worker->ctx = nullptr;
-                worker->has_work = false;
-                pthread_cond_signal(&worker->done_cond);
-                // Keep work_mu locked for next iteration of outer loop.
-            }
-        } guard{w};
-
-        if (local_fn) {
-            local_fn(local_ctx);
-        }
-    }
-}
-
-} // namespace detail
-
-inline void large_stack_worker_run(LargeStackWorker *w,
-                                   void (*fn)(void *),
-                                   void *ctx,
-                                   size_t stack_bytes = kLargeStackDefaultBytes) {
-    if (!fn) return;
-    if (!w) {
-        fn(ctx);
-        return;
-    }
-
-    // Reentrancy guard (TSan-clean under work_mu; never acquires call_mu on recursive call).
-    pthread_mutex_lock(&w->work_mu);
-    const bool is_self = w->worker_ready && (pthread_equal(pthread_self(), w->worker_tid) != 0);
-    pthread_mutex_unlock(&w->work_mu);
-    if (is_self) {
-        fn(ctx);
-        return;
-    }
-
-    pthread_mutex_lock(&w->call_mu);
-    pthread_mutex_lock(&w->work_mu);
-    if (!w->worker_ready) {
-        w->stop = false;
-        w->exited = false;
-        pthread_attr_t attr;
-        bool spawned = false;
-        if (pthread_attr_init(&attr) == 0) {
-            const bool attr_ok =
-                (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0) &&
-                (pthread_attr_setstacksize(&attr, stack_bytes) == 0);
-            if (attr_ok) {
-                pthread_t tid{};
-                if (pthread_create(&tid, &attr, detail::large_stack_worker_main, w) == 0) {
-                    w->worker_tid = tid;
-                    w->worker_ready = true;
-                    spawned = true;
-                }
-            }
-            pthread_attr_destroy(&attr);
-        }
-        if (!spawned) {
-            pthread_mutex_unlock(&w->work_mu);
-            pthread_mutex_unlock(&w->call_mu);
-            fn(ctx);
-            return;
-        }
-    }
-
-    w->fn = fn;
-    w->ctx = ctx;
-    w->has_work = true;
-    pthread_cond_signal(&w->work_cond);
-    while (w->has_work) {
-        pthread_cond_wait(&w->done_cond, &w->work_mu);
-    }
-    pthread_mutex_unlock(&w->work_mu);
-    pthread_mutex_unlock(&w->call_mu);
-}
-
-// Host-test-only graceful shutdown so sanitizers observe clean worker exit.
-inline void large_stack_worker_shutdown_for_test(LargeStackWorker *w) {
-    if (!w) return;
-    pthread_mutex_lock(&w->call_mu);
-    pthread_mutex_lock(&w->work_mu);
-    if (w->worker_ready) {
-        w->stop = true;
-        pthread_cond_broadcast(&w->work_cond);
-        while (!w->exited) {
-            pthread_cond_wait(&w->done_cond, &w->work_mu);
-        }
-    }
-    pthread_mutex_unlock(&w->work_mu);
-    pthread_mutex_unlock(&w->call_mu);
 }
 
 } // namespace x1e_metal_cache
