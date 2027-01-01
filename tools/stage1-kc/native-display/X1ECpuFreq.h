@@ -30,7 +30,10 @@ struct ScmiShmem {
     volatile uint32_t flags;          // bit 0: INTR_ENABLED (0 = polling)
     volatile uint32_t length;         // 4 (header) + payload bytes
     volatile uint32_t msg_header;
-    volatile uint32_t msg_payload[64];
+    // 112 words = 448 B -> total struct 476 B fits the 0x200 B CPUCP SCMI shared
+    // memory region, while allowing a full 13-entry SCMI v4 DESCRIBE_LEVELS response
+    // (1 + 13*5 = 66 words) to be read without truncation.
+    volatile uint32_t msg_payload[112];
 };
 
 static constexpr uint32_t kChanFree        = (1u << 0);
@@ -39,17 +42,17 @@ static constexpr uint32_t kChanError       = (1u << 1);
 static constexpr uint8_t  kProtoPerf       = 0x13u;
 static constexpr uint8_t  kMsgVersion      = 0x00u;
 static constexpr uint8_t  kMsgDomAttrs     = 0x03u;
-static constexpr uint8_t  kMsgDescLevels   = 0x05u;
+static constexpr uint8_t  kMsgDescLevels   = 0x04u; // SCMI PERF_DESCRIBE_LEVELS (0x05 is LIMITS_SET)
 static constexpr uint8_t  kMsgLevelSet     = 0x07u;
 static constexpr uint8_t  kMsgLevelGet     = 0x08u;
 
 static constexpr uint32_t kNumDomains      = 3u;
 
 struct XferResult {
-    int rc;             // 0 = OK, negative = transport error, >0 = SCMI error (negated)
+    int rc;             // 0 = OK, negative = transport error
     int32_t scmiStatus; // 0 = SCMI_SUCCESS
     uint32_t rxWords;   // payload words excluding status
-    uint32_t rx[32];
+    uint32_t rx[96];
 };
 
 static inline uint32_t makeHeader(uint8_t proto, uint8_t msgId, uint16_t token)
@@ -59,15 +62,17 @@ static inline uint32_t makeHeader(uint8_t proto, uint8_t msgId, uint16_t token)
          | (((uint32_t)token & 0x3FFu) << 18);
 }
 
-static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
-                                  uint8_t proto, uint8_t msgId,
-                                  const uint32_t *txWords, uint32_t txCount,
-                                  uint16_t token, void (*delayUs)(uint32_t))
+static inline void scmiXferInto(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
+                                uint8_t proto, uint8_t msgId,
+                                const uint32_t *txWords, uint32_t txCount,
+                                uint16_t token, void (*delayUs)(uint32_t),
+                                XferResult &r)
 {
-    XferResult r = {};
     r.rc = -1;
+    r.scmiStatus = 0;
+    r.rxWords = 0u;
     if (!txBase || !shmemBase || txCount > 48u)
-        return r;
+        return;
 
     volatile ScmiShmem *shm = reinterpret_cast<volatile ScmiShmem *>(shmemBase);
 
@@ -82,14 +87,15 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
     if (!freeOk) {
         r.rc = -2; // channel busy timeout
-        return r;
+        return;
     }
 
     // 2. Populate SCMI shared memory in polling mode (flags = 0)
+    const uint32_t expectedHdr = makeHeader(proto, msgId, token);
     shm->channel_status = 0u;
     shm->flags = 0u;
     shm->length = 4u + txCount * 4u;
-    shm->msg_header = makeHeader(proto, msgId, token);
+    shm->msg_header = expectedHdr;
     for (uint32_t i = 0; i < txCount; ++i) {
         shm->msg_payload[i] = txWords[i];
     }
@@ -107,7 +113,7 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
             doneOk = true;
             if (st & kChanError) {
                 r.rc = -4;
-                return r;
+                return;
             }
             break;
         }
@@ -115,24 +121,42 @@ static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *sh
     }
     if (!doneOk) {
         r.rc = -3; // response timeout
-        return r;
+        return;
     }
 
     __asm__ volatile("dmb sy" ::: "memory");
+    const uint32_t rxHdr = shm->msg_header;
+    if ((rxHdr & 0x0FFFFFFFu) != (expectedHdr & 0x0FFFFFFFu)) {
+        r.rc = -7; // response header/token mismatch
+        return;
+    }
     uint32_t len = shm->length;
     if (len < 8u) {
         r.rc = -5;
-        return r;
+        return;
+    }
+    if (len > 0x200u) {
+        r.rc = -7; // response length exceeds 0x200 shmem window
+        return;
     }
     r.scmiStatus = static_cast<int32_t>(shm->msg_payload[0]);
     uint32_t dataBytes = len - 8u;
     uint32_t words = (dataBytes + 3u) / 4u;
-    if (words > 32u) words = 32u;
+    if (words > 96u) words = 96u;
     r.rxWords = words;
     for (uint32_t i = 0; i < words; ++i) {
         r.rx[i] = shm->msg_payload[1u + i];
     }
     r.rc = (r.scmiStatus == 0) ? 0 : -6;
+}
+
+static inline XferResult scmiXfer(volatile uint8_t *txBase, volatile uint8_t *shmemBase,
+                                  uint8_t proto, uint8_t msgId,
+                                  const uint32_t *txWords, uint32_t txCount,
+                                  uint16_t token, void (*delayUs)(uint32_t))
+{
+    XferResult r = {};
+    scmiXferInto(txBase, shmemBase, proto, msgId, txWords, txCount, token, delayUs, r);
     return r;
 }
 
@@ -155,5 +179,39 @@ static inline int perfSetLevel(volatile uint8_t *txBase, volatile uint8_t *shmem
     auto r = scmiXfer(txBase, shmemBase, kProtoPerf, kMsgLevelSet, req, 2, token, delayUs);
     return r.rc;
 }
+
+// Pure atomic non-blocking reentrancy guard for periodic governor ticks
+// (e.g. x1eCpuGovTick triggered concurrently by delayed timer, HID input,
+// and display frame swap). Uses a SeqCst Dekker handshake so at most one
+// CPU executes the tick body at a time without ever dropping a concurrent wake.
+struct TickReentryGuard {
+    volatile uint32_t running = 0u;
+    volatile uint32_t repend  = 0u;
+
+    void reset()
+    {
+        __atomic_store_n(&repend, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+    }
+
+    bool tryEnter()
+    {
+        if (__atomic_exchange_n(&running, 1u, __ATOMIC_SEQ_CST) != 0u) {
+            __atomic_store_n(&repend, 1u, __ATOMIC_SEQ_CST);
+            // Re-check running after publishing repend so a concurrent exit
+            // cannot miss our wake request.
+            if (__atomic_exchange_n(&running, 1u, __ATOMIC_SEQ_CST) != 0u)
+                return false;
+        }
+        __atomic_store_n(&repend, 0u, __ATOMIC_SEQ_CST);
+        return true;
+    }
+
+    bool leaveAndShouldRepend()
+    {
+        __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+        return __atomic_exchange_n(&repend, 0u, __ATOMIC_SEQ_CST) != 0u;
+    }
+};
 
 } // namespace x1e_cpufreq
