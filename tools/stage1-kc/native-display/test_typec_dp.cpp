@@ -141,12 +141,17 @@ struct MockAux {
     uint32_t auxCtrl = 0u, timeout = 0u, limits = 0u, intr = 0u, trans = 0u;
     uint8_t  fifo[32] = {};
     uint32_t fifoLen = 0u, rdIdx = 0u;
-    uint8_t  edid[256] = {};
+    uint8_t  edid[512] = {};
     uint32_t edidPtr = 0u;
-    uint32_t goLog[64] = {};
+    uint8_t  edidSeg = 0u;
+    uint32_t segWrites = 0u;
+    uint32_t maxI2cChunk = 16u;
+    int      i2cDefers = 0;
+    uint32_t goLog[512] = {};
     uint32_t goCount = 0u;
     uint32_t phyClearWrites = 0u;
     bool     nackI2c = false;
+    bool     nackSeg = false;
     bool     failDsc = false;
     uint8_t  reply[17] = {};
 };
@@ -180,8 +185,8 @@ void auxWr(void *c, uint32_t off, uint32_t v)
     if (off == kDpAuxTransCtrl) {
         m->trans = v;
         if (!(v & kDpAuxTransGo)) return;
-        assert(m->goCount < 64u);
-        m->goLog[m->goCount++] = v;
+        if (m->goCount < 512u) m->goLog[m->goCount] = v;
+        ++m->goCount;
         /* Contract checks: AUX was initialised, I2C goes with NO_SEND_ADDR */
         assert(m->timeout == 0xFFFFu && m->limits == 0xFFFFu && (m->auxCtrl & 1u));
         const bool rd = (m->fifo[0] & 0x10u) != 0u;
@@ -189,15 +194,27 @@ void auxWr(void *c, uint32_t off, uint32_t v)
         if (v & kDpAuxTransI2c) {
             assert(v & kDpAuxTransNoSendAddr);
             assert(((v & kDpAuxTransNoSendStop) != 0u) == !rd);
-            assert(m->fifo[2] == 0x50u && (m->fifo[0] & 0xEFu) == 0u);
+            assert((m->fifo[2] == 0x50u || m->fifo[2] == 0x30u) && (m->fifo[0] & 0xEFu) == 0u);
+            if (m->i2cDefers > 0) { --m->i2cDefers; m->intr |= kDpIntrI2cDefer; return; }
+            if (m->fifo[2] == 0x30u) {
+                assert(!rd && m->fifoLen == 5u && len == 1u);
+                if (m->nackSeg) { m->intr |= kDpIntrAuxDone | kDpIntrI2cNack; return; }
+                m->edidSeg = m->fifo[4];
+                ++m->segWrites;
+                m->intr |= kDpIntrAuxDone;
+                return;
+            }
             if (m->nackI2c) { m->intr |= kDpIntrAuxDone | kDpIntrI2cNack; return; }
             if (!rd) {
                 assert(m->fifoLen == 5u && len == 1u);
                 m->edidPtr = m->fifo[4];
             } else {
+                if (len > m->maxI2cChunk) { m->intr |= kDpIntrWrongCnt; return; }
                 m->reply[0] = 0x00u; /* reply cmd byte (discarded) */
-                for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->edid[(m->edidPtr + i) & 0xFFu];
+                const uint32_t base = (uint32_t(m->edidSeg) * 256u) & 0x1FFu;
+                for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->edid[base + ((m->edidPtr + i) & 0xFFu)];
                 m->edidPtr += len;
+                if (!(v & kDpAuxTransNoSendStop)) m->edidSeg = 0u; /* VESA E-DDC: STOP resets segment to 0 */
             }
         } else {
             assert(rd && m->fifo[0] == 0x10u);
@@ -625,6 +642,156 @@ void testGeniI2cMock()
     assert(st.irqEn == 0x55u);
 }
 
+void testPs8830Program()
+{
+    using namespace x1e_typec_dp;
+    struct MockPs {
+        uint8_t regs[3] = {0, 0, 0};
+        uint8_t curIdx = 0;
+        uint32_t txLen = 0, rxLen = 0;
+        uint32_t wrCount = 0;
+        uint8_t wrOrder[16] = {};
+        uint8_t wrVals[16] = {};
+        bool forceStickyUsb3Once = false;
+        bool forceStickyUsb3Always = false;
+        uint32_t readCount = 0;
+        uint32_t irq = 0;
+        uint32_t rxFifoWord = 0;
+        uint32_t rxFifoCnt = 0;
+        uint8_t txBuf[8] = {};
+        uint32_t txPos = 0;
+    };
+    auto rd = [](void *c, uint32_t off) -> uint32_t {
+        auto *m = static_cast<MockPs *>(c);
+        if (off == kGeniFwRevisionRo) return (3u << 8);
+        if (off == kGeniMIrqStatus) return m->irq;
+        if (off == kGeniRxFifoStatus) return m->rxFifoCnt;
+        if (off == kGeniRxFifo) {
+            if (m->rxFifoCnt) m->rxFifoCnt--;
+            return m->rxFifoWord;
+        }
+        return 0u;
+    };
+    auto wr = [](void *c, uint32_t off, uint32_t val) {
+        auto *m = static_cast<MockPs *>(c);
+        if (off == kGeniMIrqClear) { m->irq &= ~val; return; }
+        if (off == kGeniTxTransLen) { m->txLen = val; m->txPos = 0; return; }
+        if (off == kGeniRxTransLen) { m->rxLen = val; return; }
+        if (off == kGeniTxFifo) {
+            for (uint32_t b = 0; b < 4u && m->txPos < m->txLen && m->txPos < sizeof(m->txBuf); ++b)
+                m->txBuf[m->txPos++] = static_cast<uint8_t>((val >> (8u * b)) & 0xFFu);
+            if (m->txPos >= m->txLen) {
+                if (m->txLen == 1u) {
+                    m->curIdx = m->txBuf[0];
+                } else if (m->txLen == 2u && m->txBuf[0] < 3u) {
+                    uint8_t reg = m->txBuf[0];
+                    uint8_t v = m->txBuf[1];
+                    if (m->wrCount < 16u) {
+                        m->wrOrder[m->wrCount] = reg;
+                        m->wrVals[m->wrCount] = v;
+                        m->wrCount++;
+                    }
+                    m->regs[reg] = v;
+                }
+                m->irq = 1u;
+            }
+            return;
+        }
+        if (off == kGeniMCmd0) {
+            const uint32_t op = (val >> 27) & 0x1Fu;
+            if (op == 2u) { // READ
+                m->readCount++;
+                uint8_t r0 = m->regs[0], r1 = m->regs[1], r2 = m->regs[2];
+                if (m->forceStickyUsb3Always || (m->forceStickyUsb3Once && m->readCount == 1u))
+                    r0 |= 0x20u;
+                m->rxFifoWord = uint32_t(r0) | (uint32_t(r1) << 8) | (uint32_t(r2) << 16);
+                m->rxFifoCnt = 1u;
+                m->irq = 1u;
+            }
+            return;
+        }
+    };
+    auto delayUs = [](void *, uint32_t) {};
+
+    // Case 1: 00.00.00 -> 01.87.00 writes {1, 2, 0}
+    {
+        MockPs m{};
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x00, 0x00, 0x00}, tgt[3] = {0x01, 0x87, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = true, armed = false; uint32_t slept = 0;
+        int rc = ps8830Program(io, bef, tgt, true, aft, wrc, r1, sticky, armed, [&](uint32_t ms){ slept += ms; });
+        assert(rc == 0 && wrc == 0 && r1 == 0 && !sticky && armed && slept == 30u);
+        assert(m.wrCount == 3u && m.wrOrder[0] == 1u && m.wrOrder[1] == 2u && m.wrOrder[2] == 0u);
+        assert(aft[0] == 0x01u && aft[1] == 0x87u && aft[2] == 0x00u);
+    }
+    // Case 2: active 21.00.00 -> 01.87.00 clears safe {2,1,0} first, then arms {1,2,0}
+    {
+        MockPs m{}; m.regs[0] = 0x21;
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x21, 0x00, 0x00}, tgt[3] = {0x01, 0x87, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = false, armed = false; uint32_t slept = 0;
+        int rc = ps8830Program(io, bef, tgt, true, aft, wrc, r1, sticky, armed, [&](uint32_t ms){ slept += ms; });
+        assert(rc == 0 && !sticky && armed && slept == 60u && m.wrCount == 6u);
+        assert(m.wrOrder[0] == 2u && m.wrOrder[1] == 1u && m.wrOrder[2] == 0u);
+        assert(m.wrOrder[3] == 1u && m.wrOrder[4] == 2u && m.wrOrder[5] == 0u);
+    }
+    // Case 3: safe disconnect 01.87.00 -> 00.00.00 writes {2, 1, 0}, armed=false
+    {
+        MockPs m{}; m.regs[0] = 0x01; m.regs[1] = 0x87;
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x01, 0x87, 0x00}, tgt[3] = {0x00, 0x00, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = false, armed = true;
+        int rc = ps8830Program(io, bef, tgt, false, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == 0 && !armed && m.wrCount == 3u && m.wrOrder[0] == 2u && m.wrOrder[1] == 1u && m.wrOrder[2] == 0u);
+        assert(aft[0] == 0u && aft[1] == 0u && aft[2] == 0u);
+    }
+    // Case 4: transient 0x20 bit cleared on reg0 retry -> exact match, sticky=false, armed=true
+    {
+        MockPs m{}; m.forceStickyUsb3Once = true;
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x00, 0x00, 0x00}, tgt[3] = {0x01, 0x87, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = true, armed = false;
+        int rc = ps8830Program(io, bef, tgt, true, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == 0 && !sticky && armed && m.wrCount == 4u && m.wrOrder[3] == 0u && aft[0] == 0x01u);
+    }
+    // Case 5: persistent sticky 0x20 bit (normal & flipped 03->23)
+    {
+        MockPs m{}; m.forceStickyUsb3Always = true;
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x00, 0x00, 0x00}, tgt[3] = {0x01, 0x87, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = false, armed = false;
+        int rc = ps8830Program(io, bef, tgt, true, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == 0 && sticky && armed && aft[0] == 0x21u && aft[1] == 0x87u);
+
+        m.wrCount = 0; m.readCount = 0; sticky = false; armed = false;
+        uint8_t tgtFlip[3] = {0x03, 0x87, 0x00};
+        rc = ps8830Program(io, bef, tgtFlip, true, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == 0 && sticky && armed && aft[0] == 0x23u && aft[1] == 0x87u);
+
+        m.wrCount = 0; m.readCount = 0; sticky = false; armed = false;
+        rc = ps8830Program(io, bef, tgt, false, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == -5 && !sticky && armed);
+    }
+    // Case 6: already-active 01.87.00 -> 01.87.00 skips safe clear (only 3 writes, 30ms sleep)
+    {
+        MockPs m{}; m.regs[0] = 0x01; m.regs[1] = 0x87;
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x01, 0x87, 0x00}, tgt[3] = {0x01, 0x87, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = false, armed = false; uint32_t slept = 0;
+        int rc = ps8830Program(io, bef, tgt, true, aft, wrc, r1, sticky, armed, [&](uint32_t ms){ slept += ms; });
+        assert(rc == 0 && !sticky && armed && m.wrCount == 3u && slept == 30u);
+    }
+    // Case 7: 00.00.00 -> 00.00.00 idempotent safe clear
+    {
+        MockPs m{};
+        MmioOps io{&m, rd, wr, delayUs};
+        uint8_t bef[3] = {0x00, 0x00, 0x00}, tgt[3] = {0x00, 0x00, 0x00}, aft[3] = {};
+        int wrc = -1, r1 = -1; bool sticky = false, armed = true;
+        int rc = ps8830Program(io, bef, tgt, false, aft, wrc, r1, sticky, armed, [](uint32_t){});
+        assert(rc == 0 && !armed && m.wrCount == 3u && m.wrOrder[0] == 2u && m.wrOrder[1] == 1u && m.wrOrder[2] == 0u);
+    }
+}
+
 void testClockAndGdscOffsets()
 {
     static_assert(x1e_typec_dp::kGccPhysSize == 0x200000ULL, "GCC size mismatch");
@@ -878,8 +1045,9 @@ void testFastMirror()
     fillEdidChecksum(cta);
     assert(cta144Mode(full, 256, normal, fast) && fast.pclkKhz == 644290u && !fast.vNeg);
     ExternalTimings menu{};
+    /* Generic monitors on HBR2 now also get all valid lower-bandwidth EDID timings */
     menu.build(fast, full, 256, 5400, 4);
-    assert(menu.count == 1);
+    assert(menu.count == 3 && menu.hz(0) == 144 && menu.hz(1) == 120 && menu.hz(2) == 60);
     full[8] = 0x0f;
     full[9] = 0x33;
     full[10] = 0x5a;
@@ -894,15 +1062,17 @@ void testFastMirror()
     assert(menu.count == 2 && menu.hz(0) == 120 && menu.hz(1) == 60);
     menu.build(normal, full, 256, 5400, 4);
     assert(menu.count == 1 && menu.hz(0) == 60);
+    /* Narrower links still include lower-pclk modes that fit, while rejecting 120 Hz */
     menu.build(fast, full, 256, 2700, 4);
-    assert(menu.count == 1);
+    assert(menu.count == 2 && menu.hz(0) == 144 && menu.hz(1) == 60);
     menu.build(fast, full, 256, 5400, 2);
-    assert(menu.count == 1);
+    assert(menu.count == 2 && menu.hz(0) == 144 && menu.hz(1) == 60);
+    /* Damaged or truncated CTA block still preserves valid Block 0 modes */
     menu.build(fast, full, 255, 5400, 4);
-    assert(menu.count == 1);
+    assert(menu.count == 3 && menu.hz(0) == 144 && menu.hz(1) == 120 && menu.hz(2) == 60);
     full[255] ^= 1;
     menu.build(fast, full, 256, 5400, 4);
-    assert(menu.count == 1);
+    assert(menu.count == 3 && menu.hz(0) == 144 && menu.hz(1) == 120 && menu.hz(2) == 60);
     full[255] ^= 1;
     assert(validFrameSample(18, 125000000, 144) && validFrameSample(15, 125000000, 120));
     assert(validFrameSample(7, 125000000, 60) && validFrameSample(8, 125000000, 60));
@@ -1531,6 +1701,207 @@ void testDpuMirror()
 
 } // namespace
 
+void testMultiBlockEdidAndTimings()
+{
+    using namespace x1e_typec_dp;
+
+    /* 1. 4-block E-DDC read: segment 0x30 used ONLY on blocks 2..3, not blocks 0..1 */
+    MockAux m{};
+    for (uint32_t i = 0; i < 512u; ++i) m.edid[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    MmioOps io{&m, auxRd, auxWr, auxDelay};
+    dpAuxInit(io);
+    uint8_t blk[128] = {};
+    for (uint8_t b = 0; b < 4u; ++b) {
+        m.segWrites = 0u;
+        assert(dpAuxReadEdidBlock(io, b, blk) == 0);
+        assert(memcmp(blk, m.edid + uint32_t(b) * 128u, 128u) == 0);
+        assert((b < 2u && m.segWrites == 0u) || (b >= 2u && m.segWrites == 8u));
+    }
+
+    /* 2. Slow MST hub / DP-to-HDMI bridge: 64 I2C_DEFERs succeed (old limit was 32) */
+    m.i2cDefers = 64;
+    assert(dpAuxReadEdidBlock(io, 2u, blk) == 0);
+    assert(memcmp(blk, m.edid + 256u, 128u) == 0 && m.i2cDefers == 0);
+
+    /* 3. Bridge rejecting 16-byte I2C burst (max 4B) falls back cleanly and persists chunk size */
+    m.maxI2cChunk = 4u;
+    uint32_t persistedChunk = 16u;
+    assert(dpAuxReadEdidBlock(io, 3u, blk, nullptr, nullptr, &persistedChunk) == 0);
+    assert(memcmp(blk, m.edid + 384u, 128u) == 0 && persistedChunk == 4u);
+    /* Subsequent block starts directly at chunk=4 without re-probing 16/8 */
+    m.goCount = 0u;
+    assert(dpAuxReadEdidBlock(io, 1u, blk, nullptr, nullptr, &persistedChunk) == 0);
+    assert(memcmp(blk, m.edid + 128u, 128u) == 0 && m.goCount == 64u);
+    m.maxI2cChunk = 16u;
+
+    /* 4. Non-E-DDC adapter NACKing 0x30 fails fast on block 2 */
+    m.nackSeg = true;
+    assert(dpAuxReadEdidBlock(io, 2u, blk) == -6);
+    m.nackSeg = false;
+
+    /* 5. Build a realistic 3-block (384B) 4K monitor EDID:
+     *    Block 0: 3840x2160@60 preferred DTD + 2560x1440@60 DTD
+     *    Block 1: CTA-861 with VIC 97 (4K60), 96 (4K50), 95 (4K30), 63 (1080p120), 16 (1080p60), 4 (720p60)
+     *    Block 2: DisplayID 2.0 (tag 0x70, ver 0x20, Type VII 0x22) with 3840x2160@120 (1188000 kHz) */
+    uint8_t edid[384] = {};
+    const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    memcpy(edid, hdr, 8u);
+    edid[8] = 0x10u; edid[9] = 0xACu; /* DEL */
+    edid[10] = 0x21u; edid[11] = 0x40u;
+    edid[126] = 2u; /* 2 extension blocks = 384 bytes */
+    writeDtd(edid + 54u, 59400u, 3840u, 560u, 2160u, 90u);
+    edid[62] = 176u; edid[63] = 88u; edid[64] = 0x8Au; edid[71] = 0x1Eu;
+    writeDtd(edid + 72u, 24150u, 2560u, 160u, 1440u, 41u);
+    edid[80] = 48u; edid[81] = 32u; edid[82] = 0x35u; edid[89] = 0x1Au;
+    fillEdidChecksum(edid);
+
+    uint8_t *cta = edid + 128u;
+    cta[0] = 0x02u; cta[1] = 0x03u; cta[2] = 11u;
+    cta[4] = (2u << 5) | 6u; /* Video Data Block with 6 VICs */
+    cta[5] = 97u; cta[6] = 96u; cta[7] = 95u; cta[8] = 63u; cta[9] = 16u; cta[10] = 4u;
+    fillEdidChecksum(cta);
+
+    uint8_t *did = edid + 256u;
+    did[0] = 0x70u; did[1] = 0x20u; did[2] = 23u; did[3] = 0x02u; did[4] = 0x00u;
+    did[5] = 0x22u; did[6] = 0x00u; did[7] = 20u; /* Type VII Timing, 1 descriptor */
+    /* 3840x2160@120: pclk = 1188000 kHz -> raw-1 = 1187999 = 0x12209F */
+    uint8_t *t7 = did + 8u;
+    const uint32_t raw = 1188000u - 1u;
+    t7[0] = raw & 0xFFu; t7[1] = (raw >> 8) & 0xFFu; t7[2] = (raw >> 16) & 0xFFu; t7[3] = 0x00u;
+    auto wr16 = [](uint8_t *p, uint16_t v) { p[0] = v & 0xFFu; p[1] = v >> 8; };
+    wr16(t7 + 4, 3840u - 1u); wr16(t7 + 6, 560u - 1u); wr16(t7 + 8, (176u - 1u) | 0x8000u); wr16(t7 + 10, 88u - 1u);
+    wr16(t7 + 12, 2160u - 1u); wr16(t7 + 14, 90u - 1u); wr16(t7 + 16, (8u - 1u) | 0x8000u); wr16(t7 + 18, 10u - 1u);
+    fillEdidChecksum(did);
+
+    /* HBR3 wants Block 2's 4K@120 mode! */
+    assert(externalWantsHbr3(edid, 384u, 4u));
+    assert(!externalWantsHbr3(edid, 256u, 4u)); /* truncated 256B misses Block 2 */
+
+    VideoMode best3{}, best2{};
+    assert(bestExternalMode(edid, 384u, 8100u, 4u, 240u, best3));
+    assert(best3.hdisplay == 3840u && best3.vdisplay == 2160u && (modeMilliHz(best3) + 500u) / 1000u == 120u);
+    assert(bestExternalMode(edid, 384u, 5400u, 4u, 240u, best2));
+    assert(best2.hdisplay == 3840u && best2.vdisplay == 2160u && (modeMilliHz(best2) + 500u) / 1000u == 60u);
+
+    /* Multi-resolution + multi-rate ExternalTimings on HBR3 (active = 4K@120) */
+    ExternalTimings t3{};
+    t3.build(best3, edid, 384u, 8100u, 4u);
+    assert(t3.count == 8u);
+    assert(t3.modes[0].hdisplay == 3840u && t3.hz(0) == 120u);
+    assert(t3.modes[1].hdisplay == 3840u && t3.hz(1) == 60u);
+    assert(t3.modes[2].hdisplay == 3840u && t3.hz(2) == 50u);
+    assert(t3.modes[3].hdisplay == 3840u && t3.hz(3) == 30u);
+    assert(t3.modes[4].hdisplay == 2560u && t3.modes[4].vdisplay == 1440u && t3.hz(4) == 60u);
+    assert(t3.modes[5].hdisplay == 1920u && t3.modes[5].vdisplay == 1080u && t3.hz(5) == 120u);
+    assert(t3.modes[6].hdisplay == 1920u && t3.modes[6].vdisplay == 1080u && t3.hz(6) == 60u);
+    assert(t3.modes[7].hdisplay == 1280u && t3.modes[7].vdisplay == 720u && t3.hz(7) == 60u);
+
+    /* Multi-resolution + multi-rate ExternalTimings on HBR2 (active = 4K@60): excludes 4K@120 fast mode */
+    ExternalTimings t2{};
+    t2.build(best2, edid, 384u, 5400u, 4u);
+    assert(t2.count == 7u);
+    assert(t2.modes[0].hdisplay == 3840u && t2.hz(0) == 60u);
+    assert(t2.modes[1].hdisplay == 3840u && t2.hz(1) == 50u);
+    assert(t2.modes[2].hdisplay == 3840u && t2.hz(2) == 30u);
+    assert(t2.modes[3].hdisplay == 2560u && t2.hz(3) == 60u);
+    assert(t2.modes[4].hdisplay == 1920u && t2.hz(4) == 120u);
+    assert(t2.modes[5].hdisplay == 1920u && t2.hz(5) == 60u);
+    assert(t2.modes[6].hdisplay == 1280u && t2.hz(6) == 60u);
+
+    /* 6. buildConsistentEdid(): verbatim when complete, self-consistent checksum when truncated,
+     *    and Block Map (0xF0) cleanup on truncation */
+    uint8_t pub[512] = {};
+    assert(buildConsistentEdid(edid, 384u, pub, sizeof(pub)) == 384u);
+    assert(buildConsistentEdid(edid, 512u, pub, sizeof(pub)) == 384u && pub[126] == 2u); /* clamps trailing bytes */
+    assert(memcmp(pub, edid, 384u) == 0);
+    assert(buildConsistentEdid(edid, 256u, pub, sizeof(pub)) == 256u);
+    assert(pub[126] == 1u && edidBlockSumOk(pub) && edidBlockSumOk(pub + 128u));
+
+    uint8_t mapEdid[512] = {};
+    memcpy(mapEdid, edid, 128u);
+    mapEdid[126] = 3u;
+    fillEdidChecksum(mapEdid);
+    mapEdid[128] = 0xF0u; mapEdid[129] = 0x02u; mapEdid[130] = 0x70u;
+    fillEdidChecksum(mapEdid + 128u);
+    memcpy(mapEdid + 256u, edid + 128u, 128u);
+    memcpy(mapEdid + 384u, edid + 256u, 128u);
+    assert(buildConsistentEdid(mapEdid, 256u, pub, sizeof(pub)) == 128u && pub[126] == 0u && edidBlockSumOk(pub));
+    assert(buildConsistentEdid(mapEdid, 384u, pub, sizeof(pub)) == 384u);
+    assert(pub[126] == 2u && pub[129] == 0x02u && pub[130] == 0x00u && edidBlockSumOk(pub) && edidBlockSumOk(pub + 128u));
+
+    /* 7. Ultrawide 5120x1440@90 (782.1 MHz) & 5120x1440@60 (521.4 MHz) alongside active 3840x2160@90 (HBR3 4-lane) */
+    {
+        uint8_t ultrawideEdid[384]{};
+        memcpy(ultrawideEdid, edid, 128u);
+        ultrawideEdid[126] = 2u;
+        fillEdidChecksum(ultrawideEdid);
+        /* Block 1: empty CTA */
+        ultrawideEdid[128] = 0x02u; ultrawideEdid[129] = 0x03u; ultrawideEdid[130] = 4u;
+        fillEdidChecksum(ultrawideEdid + 128u);
+        /* Block 2: DisplayID 2.0 Type VII with 3840x2160@90, 5120x1440@90, 5120x1440@60, and >5120 (5760x2160) */
+        uint8_t *b2 = ultrawideEdid + 256u;
+        b2[0] = 0x70u; b2[1] = 0x20u; b2[2] = 83u; b2[3] = 0x00u; b2[4] = 0x00u;
+        b2[5] = 0x22u; b2[6] = 0x00u; b2[7] = 80u; /* 4 x 20B Type VII descriptors */
+        auto putDid7 = [](uint8_t *d, uint32_t pclkKhz, uint16_t ha, uint16_t hb, uint16_t hfp, uint16_t hsw,
+                          uint16_t va, uint16_t vb, uint16_t vfp, uint16_t vsw) {
+            const uint32_t p = pclkKhz - 1u;
+            d[0] = p & 0xFFu; d[1] = (p >> 8) & 0xFFu; d[2] = (p >> 16) & 0xFFu; d[3] = 0u;
+            d[4] = (ha - 1u) & 0xFFu; d[5] = ((ha - 1u) >> 8) & 0xFFu;
+            d[6] = (hb - 1u) & 0xFFu; d[7] = ((hb - 1u) >> 8) & 0xFFu;
+            d[8] = (hfp - 1u) & 0xFFu; d[9] = ((hfp - 1u) >> 8) & 0x7Fu;
+            d[10] = (hsw - 1u) & 0xFFu; d[11] = ((hsw - 1u) >> 8) & 0xFFu;
+            d[12] = (va - 1u) & 0xFFu; d[13] = ((va - 1u) >> 8) & 0xFFu;
+            d[14] = (vb - 1u) & 0xFFu; d[15] = ((vb - 1u) >> 8) & 0xFFu;
+            d[16] = (vfp - 1u) & 0xFFu; d[17] = ((vfp - 1u) >> 8) & 0x7Fu;
+            d[18] = (vsw - 1u) & 0xFFu; d[19] = ((vsw - 1u) >> 8) & 0xFFu;
+        };
+        putDid7(b2 + 8u,  772920u, 3840u, 80u, 8u, 32u, 2160u, 30u, 3u, 6u);  /* 3840x2160@90 */
+        putDid7(b2 + 28u, 782100u, 5120u, 80u, 8u, 32u, 1440u, 231u, 3u, 6u); /* 5120x1440@90 */
+        putDid7(b2 + 48u, 521400u, 5120u, 80u, 8u, 32u, 1440u, 231u, 3u, 6u); /* 5120x1440@60 */
+        putDid7(b2 + 68u, 820000u, 5760u, 80u, 8u, 32u, 2160u, 40u, 3u, 6u);  /* >5120 rejected */
+        fillEdidChecksum(b2);
+
+        VideoMode active90{};
+        assert(bestExternalMode(ultrawideEdid, sizeof(ultrawideEdid), 8100u, 4u, 90u, active90));
+        assert(active90.hdisplay == 3840u && active90.vdisplay == 2160u && (modeMilliHz(active90) + 500u) / 1000u == 90u);
+        ExternalTimings pt{};
+        pt.build(active90, ultrawideEdid, sizeof(ultrawideEdid), 8100u, 4u);
+        bool has5120_90 = false, has5120_60 = false, has5760 = false;
+        for (uint32_t i = 0; i < pt.count; ++i) {
+            if (pt.modes[i].hdisplay == 5120u && pt.modes[i].vdisplay == 1440u && pt.hz(i) == 90u) has5120_90 = true;
+            if (pt.modes[i].hdisplay == 5120u && pt.modes[i].vdisplay == 1440u && pt.hz(i) == 60u) has5120_60 = true;
+            if (pt.modes[i].hdisplay == 5760u) has5760 = true;
+        }
+        assert(has5120_90 && has5120_60 && !has5760);
+
+        /* HBR2 (5400 Mbps) with 3840x2160@60 CVT-RB2 (515.28 MHz) active still exposes 5120x1440@60 (521.4 MHz) */
+        VideoMode active60 = active90;
+        active60.pclkKhz = 515280u; /* ~60 Hz */
+        ExternalTimings pt2{};
+        pt2.build(active60, ultrawideEdid, sizeof(ultrawideEdid), 5400u, 4u);
+        bool hbr2Has5120_60 = false, hbr2Has5120_90 = false;
+        for (uint32_t i = 0; i < pt2.count; ++i) {
+            if (pt2.modes[i].hdisplay == 5120u && pt2.modes[i].vdisplay == 1440u && pt2.hz(i) == 60u) hbr2Has5120_60 = true;
+            if (pt2.modes[i].hdisplay == 5120u && pt2.modes[i].vdisplay == 1440u && pt2.hz(i) == 90u) hbr2Has5120_90 = true;
+        }
+        assert(hbr2Has5120_60 && !hbr2Has5120_90);
+
+        /* Bandwidth-aware dpuFastSourceFits: 4K90 CVT-RB2/RB1 (773..835 MHz) allows 5120x2880 HiDPI
+         * (<= 1140 MHz wide ceiling), while 4K90 CTA (891 MHz) & 4K120 (1127 MHz) reject oversized downscales,
+         * and 5120x1440 1:1 always passes at any fast pclk. */
+        assert(dpuFastSourceFits(5120u, 2880u, 3840u, 2160u, 772920u));
+        assert(dpuFastSourceFits(5120u, 2880u, 3840u, 2160u, 835000u));
+        assert(!dpuFastSourceFits(5120u, 2880u, 3840u, 2160u, 891000u));
+        assert(!dpuFastSourceFits(5120u, 3200u, 3840u, 2400u, 1127000u));
+        assert(dpuFastSourceFits(5120u, 1440u, 5120u, 1440u, 782100u));
+        /* dpuFastMaxSrcWidth: 4K90 RB2/RB1 gets 5120, 4K120 & 1440p@240+4K60 clamped safely below freeze */
+        assert(dpuFastMaxSrcWidth(3840u, 5120u, 772920u) == 5120u);
+        assert(dpuFastMaxSrcWidth(3840u, 5120u, 835000u) == 5120u);
+        assert(dpuFastMaxSrcWidth(3840u, 5120u, 1127000u) == 3884u);
+        assert(dpuFastMaxSrcWidth(2560u, 3840u, 990000u) == 2947u);
+    }
+}
+
 int main()
 {
     using namespace x1e_typec_dp;
@@ -1560,9 +1931,11 @@ int main()
     testConnectorSelection();
     testGenericModes();
     testFastModes();
+    testMultiBlockEdidAndTimings();
     testMdpClock();
     testPortArbitration();
     testGeniI2cMock();
+    testPs8830Program();
     testClockAndGdscOffsets();
     testQmpComInitDp();
     printf("test_typec_dp: ALL_PASSED\n");

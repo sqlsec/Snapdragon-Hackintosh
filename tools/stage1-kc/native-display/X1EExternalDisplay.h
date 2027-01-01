@@ -116,7 +116,9 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setExternalTiming(mode);
     display->fHostMaxHz = display->fRefreshHz;
     if (!display->createDisplayAttributes()) return kIOReturnError;
-    display->setProperty("IODisplayEDID", link->edid, link->edidLen);
+    uint8_t pubEdid[x1e_typec_dp::kMaxEdidBlocks * 128u];
+    const uint32_t pubEdidLen = x1e_typec_dp::buildConsistentEdid(link->edid, link->edidLen, pubEdid, sizeof(pubEdid));
+    if (pubEdidLen) display->setProperty("IODisplayEDID", pubEdid, pubEdidLen);
     display->setProperty("X1EExternalOnline", true);
     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
@@ -148,6 +150,7 @@ void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
     fDpuVTotal = mode.vtotal;
     fDpuVStart = mode.vtotal - mode.vdisplay;
     fDpuMilliHz = x1e_typec_dp::modeMilliHz(mode);
+    __atomic_store_n(&fExternalPclkKhz, mode.pclkKhz, __ATOMIC_RELEASE);
     __atomic_store_n(&fExternalFast, x1e_typec_dp::externalIsFast(mode), __ATOMIC_RELEASE);
     fRefreshHz = (fDpuMilliHz + 500u) / 1000u;
     fDpuPll = true;
@@ -157,7 +160,7 @@ void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
     setProperty("X1EDpuPanelMilliHz", fDpuMilliHz, 32);
 }
 
-IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
+IOReturn XnuDisplay::switchExternalMode(const x1e_typec_dp::VideoMode &target)
 {
     using namespace x1e_typec_dp;
     auto *link = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
@@ -165,13 +168,14 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained && link->linkMbps >= 1620u && link->linkLanes >= 1u &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
                desktopPort(gX1EDpConnectors.info(link->portIndex));
     };
-    if (!connected() || fDpuIntfOff != link->hardware().intfBase()) {
+    if (!connected() || fDpuIntfOff != link->hardware().intfBase() ||
+        !externalModeFits(target, link->linkMbps, link->linkLanes)) {
         IOLockUnlock(link->lock);
         return kIOReturnOffline;
     }
@@ -186,15 +190,24 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         return kIOReturnNotReady;
     }
     const auto &hardware = link->hardware();
-    const uint32_t previous = fRefreshHz;
+    const VideoMode previous = link->mode;
+    uint32_t activeLmW = previous.hdisplay;
+    uint32_t activeLmH = previous.vdisplay;
     const uint32_t counter = (fDpuIntfOff + x1e_typec_dp::kIntfFrameCount) / 4u;
     setExternalVsync(false);
     fVBL->cancelTimeout();
     IOLockLock(fDpuCtlLock);
     __atomic_fetch_or(&gX1EDp0Mirror, kRetiming, __ATOMIC_RELEASE);
+    const uint32_t vigSrcReg = fDpuMdp[(kMdpVig2 + kSsppSrcSize) / 4u];
+    const uint32_t mappedSrcW = fExternalWidth ? fExternalWidth : ((vigSrcReg & 0xFFFFu) * 2u);
+    const uint32_t mappedSrcH = fExternalHeight ? fExternalHeight : (vigSrcReg >> 16);
+    uint32_t activeSrcW = mappedSrcW;
+    uint32_t activeSrcH = mappedSrcH;
     IOLockUnlock(fDpuCtlLock);
-    auto apply = [&](uint32_t target) {
+
+    auto apply = [&](const VideoMode &want) {
         if (!connected()) return false;
+        const uint32_t wantHz = (modeMilliHz(want) + 500u) / 1000u;
         dp0WriteStateCtrl(hardware, 0x100u);
         IOSleep(32);
         dp0WriteStateCtrl(hardware, 0u);
@@ -203,17 +216,48 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         IOLockUnlock(fDpuCtlLock);
         IOSleep(40);
         char clock[96] = {}, health[96] = {};
-        if (!connected() || ctrlDp0TpgLocked(link, true, true, target == 60u ? 0u : target) ||
+        if (!connected() || ctrlDp0ModeLocked(link, want) ||
             dp0PrepDpuSourceLocked(link, clock, sizeof(clock), link->activeOptions) || !connected()) return false;
         dp0WriteStateCtrl(hardware, kDpStateSendVideo);
+        uint32_t extraFlush = 0u;
         IOLockLock(fDpuCtlLock);
         if (link->linkMbps == 8100u) dpuExternalDither(fDpuMdp, link->bpp == 18u);
-        dpuRetiming(fDpuMdp, link->mode, hardware);
+        uint32_t wantSrcW = mappedSrcW, wantSrcH = mappedSrcH;
+        const bool fitDirect = dpuExternalSourceFits(wantSrcW, wantSrcH, link->mode.hdisplay, link->mode.vdisplay) &&
+                               (!externalIsFast(link->mode) ||
+                                dpuFastSourceFits(wantSrcW, wantSrcH, link->mode.hdisplay, link->mode.vdisplay,
+                                                  link->mode.pclkKhz));
+        if (!fitDirect) {
+            wantSrcW = (wantSrcW < link->mode.hdisplay ? wantSrcW : link->mode.hdisplay) & ~1u;
+            wantSrcH = (wantSrcH < link->mode.vdisplay ? wantSrcH : link->mode.vdisplay);
+        }
+        const bool lmChanged  = (link->mode.hdisplay != activeLmW || link->mode.vdisplay != activeLmH);
+        const bool srcChanged = (wantSrcW != activeSrcW || wantSrcH != activeSrcH);
+        if (lmChanged || srcChanged) {
+            if (lmChanged) {
+                dpuExternalCursorLayer(fDpuMdp, link->activeOptions, false);
+                const uint32_t lmSize = (uint32_t(link->mode.vdisplay) << 16) | (link->mode.hdisplay / 2u);
+                fDpuMdp[(kMdpLm2 + kLmOutSize) / 4u] = lmSize;
+                fDpuMdp[(kMdpLm3 + kLmOutSize) / 4u] = lmSize;
+            }
+            if (wantSrcW >= 640u && wantSrcH >= 400u &&
+                dpuExternalGeometry(fDpuMdp, link->activeOptions, wantSrcW, wantSrcH,
+                                    link->mode.hdisplay, link->mode.vdisplay)) {
+                activeSrcW = wantSrcW;
+                activeSrcH = wantSrcH;
+            }
+            activeLmW = link->mode.hdisplay;
+            activeLmH = link->mode.vdisplay;
+            /* Preserve CTL_CONTROL + DMA_1 cursor unstage flush alongside VIG2/3 + LM2/3. */
+            extraFlush = mirrorPipeFlush(link->activeOptions) | kCtlFlushControl | kCtlFlushLm2 | (1u << 9) | (1u << 12);
+        }
+        dpuRetiming(fDpuMdp, link->mode, hardware, extraFlush);
         __asm__ volatile("dsb sy" ::: "memory");
         IOLockUnlock(fDpuCtlLock);
         link->desktopPrepared = false;
         link->streamReady = true;
-        IOSleep(38);
+        const uint32_t settleMs = (wantHz >= 24u && wantHz < 30u) ? (1000u / wantHz + 8u) : 38u;
+        IOSleep(settleMs);
         fDpuMdp[kMdpIntrClear / 4u] = hardware.underrun;
         const uint32_t startFrame = fDpuMdp[counter];
         const uint64_t start = mach_absolute_time();
@@ -223,22 +267,31 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
         const bool healthy = connected() && dp0HealthString(health, sizeof(health), link->linkLanes, hardware);
         const uint32_t underrun = fDpuMdp[kMdpIntrStatus / 4u] & hardware.underrun;
-        const uint32_t flush = fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] & (kCtlFlushIntf | kCtlFlushPeriph);
+        const uint32_t flush = fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] & (kCtlFlushIntf | kCtlFlushPeriph | extraFlush);
         const bool pixels = fDpuMdp[(fDpuIntfOff + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u;
         const bool valid = healthy && !underrun && !flush && pixels &&
                            fDpuMdp[(fDpuIntfOff + kIntfTimingEn) / 4u] && !(fDpuCb[0x58u / 4u] & kDpuSmmuFaultMask) &&
-                           validFrameSample(frames, elapsed, target) && connected();
+                           validFrameSample(frames, elapsed, wantHz) && connected();
         snprintf(link->status, sizeof(link->status),
-                 "extend %s port=%u intf=%u hz=%u bpp=%u pclk=%u frames=%u elapsedUs=%llu under=%u flush=%x pixels=%u %s %s",
-                 valid ? "on" : "failed", link->portIndex, hardware.intf, target, link->bpp, link->mode.pclkKhz,
-                 frames, (unsigned long long)(elapsed / 1000u), underrun, flush, pixels, health, clock);
+                 "extend %s port=%u intf=%u %ux%u@%uHz bpp=%u pclk=%u frames=%u elapsedUs=%llu under=%u flush=%x pixels=%u %s %s",
+                 valid ? "on" : "failed", link->portIndex, hardware.intf, link->mode.hdisplay, link->mode.vdisplay,
+                 wantHz, link->bpp, link->mode.pclkKhz, frames, (unsigned long long)(elapsed / 1000u),
+                 underrun, flush, pixels, health, clock);
         IOLog("X1EExternal: %s\n", link->status);
         return valid;
     };
-    const bool changed = apply(hz);
+    const bool changed = apply(target);
     if (changed || apply(previous)) {
+        IOLockLock(fScanoutLock);
+        fVideo.v_width = fRenderWidth = fPanelWidth = link->mode.hdisplay;
+        fVideo.v_height = fRenderHeight = fPanelHeight = link->mode.vdisplay;
+        fVideo.v_rowBytes = fRenderWidth * 4u;
+        fDpuScaledW = fDpuScaledH = 0u;
+        fHwGlyphSrcW = fHwGlyphSrcH = 0u;
+        IOLockUnlock(fScanoutLock);
         setExternalTiming(link->mode);
         IOLockLock(fDpuCtlLock);
+        fExternalWidth = fExternalHeight = 0u;
         __atomic_fetch_and(&gX1EDp0Mirror, ~kRetiming, __ATOMIC_RELEASE);
         IOLockUnlock(fDpuCtlLock);
         setExternalVsync(true);
@@ -247,7 +300,8 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
     } else {
         fDpuPll = false;
         __atomic_add_fetch(&gX1EDpRecoveries, 1u, __ATOMIC_RELEASE);
-        IOLog("X1EExternal: rate %u failed, requesting guarded reconnect\n", hz);
+        IOLog("X1EExternal: mode %ux%u@%u failed, requesting guarded reconnect\n",
+              target.hdisplay, target.vdisplay, (modeMilliHz(target) + 500u) / 1000u);
     }
     scheduleNextVBL();
     int disarmError = 0;
@@ -278,7 +332,8 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
         return false;
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
         if (__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) &&
-            !dpuFastSourceFits(width, height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))) return false;
+            !dpuFastSourceFits(width, height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height),
+                               __atomic_load_n(&fExternalPclkKhz, __ATOMIC_ACQUIRE))) return false;
         if (!dpuExternalGeometry(fDpuMdp, options, width, height, uint32_t(fVideo.v_width),
                                  uint32_t(fVideo.v_height))) return false;
         fExternalWidth = width;
