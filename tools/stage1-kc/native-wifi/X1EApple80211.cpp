@@ -184,6 +184,8 @@ bool gAssocModern;
 bool gJoinPending;
 bool gDriverAvailablePosted;
 unsigned gScanCursor, gScanning, gResultsShown;
+static uint32_t gScanGen = 0, gCachedScanGen = 0;
+static bool gCachedScanPending = false;
 // An unrelated background scan can populate the cache without the known
 // network. Track the initial multi-network attempt, not the BSS count.
 static unsigned gJoinCoverageDone;
@@ -455,21 +457,40 @@ void schedule_scan_cache_updated()
 
 void cancel_scan_cache_updated()
 {
-    bool cancel = false;
+    bool cancelEv = false;
+    bool cancelCached = false;
     if (gScanCacheLock) {
         IOSimpleLockLock(gScanCacheLock);
-        cancel = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
+        cancelEv = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
+        ++gScanGen;
+        cancelCached = gCachedScanPending;
+        gCachedScanPending = false;
         IOSimpleLockUnlock(gScanCacheLock);
     } else {
-        cancel = true;
+        cancelEv = true;
+        cancelCached = true;
     }
-    if (cancel && gScanCacheEv)
+    if (cancelEv && gScanCacheEv)
         thread_call_cancel(gScanCacheEv);
+    if (cancelCached && gCachedScan)
+        thread_call_cancel(gCachedScan);
 }
 
 void cached_scan_done(thread_call_param_t, thread_call_param_t)
 {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    bool emit = false;
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        if (gCachedScanPending && gScanGen == gCachedScanGen) {
+            gCachedScanPending = false;
+            emit = true;
+        }
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        emit = true;
+    }
+    if (!emit)
+        return;
     gScanCursor = 0;
     post_event(kEvScanDone, nullptr, 0);
     schedule_scan_cache_updated();
@@ -821,6 +842,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     }
     uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES];
     const uint8_t *ssid = nullptr;
+    bool hasWildcard = false;
+    sheng_wifi_scan_multiple *multiNames = nullptr;
     if (type == kScanReq) {
         const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
         if (copy_in(rq, raw, copied))
@@ -842,11 +865,13 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
             return EINVAL;
         frequencies = extract_scan_frequencies(raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
         scanType = names->scan_type;
-        sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+        hasWildcard = (names->wildcard != 0u);
+        multiNames = names;
+        sheng_wifi_scan_multiple_target_at(names, 0u, &ssid, &ssidLength);
     }
     {
         static unsigned said;
-        if (said++ < 16 || ssidLength)
+        if (said++ < 16 || (ssidLength && scanType != kScanTypeCached && (!hasWildcard || type == kScanReq)))
             log("a80211: scan request %d: type %u, ssid \"%.*s\", %u channels, %d networks held\n", type, scanType,
                 ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0, ssid ? reinterpret_cast<const char *>(ssid) : "",
                 frequencies, nw_wifi_bss_count());
@@ -865,7 +890,9 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     else if (!gLinkUpMs) gLinkUpMs = now;
     const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
     const uint32_t awdlCoex = (link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u;
-    const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && ssidLength == 0 && awdlCoex != 0u);
+    const bool validDirectedSsid = (ssid != nullptr && ssidLength > 0 && ssidLength <= 32);
+    const bool pureDirected = validDirectedSsid && (type == kScanReq || !hasWildcard);
+    const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && !pureDirected && awdlCoex != 0u);
     uint64_t unassocThrottleMs = 0;
     if (unassocBgScan) {
         if (awdlCoex & kX1EAwdlCoexDataActive)
@@ -878,19 +905,26 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     const uint64_t lastUnassocMs = __atomic_load_n(&gLastUnassocAirScanMs, __ATOMIC_RELAXED);
     const bool throttledByAwdl =
         unassocBgScan && lastUnassocMs != 0 && now >= lastUnassocMs && (now - lastUnassocMs) < unassocThrottleMs;
-    if (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan)
-            gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+    const bool bypassCachePolicy = (pureDirected && link != ShengWifiLinkJoining);
+    if (!bypassCachePolicy && (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now))) {
         static unsigned answered;
         if (++answered <= 8 || answered % 64 == 0)
             log("a80211: scan %u answered from the held networks (awdl=%#x)\n", answered, awdlCoex);
-        gScanning = 1;
         gScanCursor = 0;
         gResultsShown = 24;
-        uint64_t at;
-        clock_interval_to_deadline(throttledByAwdl ? 500u : 2000u, kMillisecondScale, &at);
-        if (gCachedScan)
+        if (gCachedScan) {
+            if (gScanCacheLock) {
+                IOSimpleLockLock(gScanCacheLock);
+                gCachedScanGen = ++gScanGen;
+                gCachedScanPending = true;
+                IOSimpleLockUnlock(gScanCacheLock);
+            }
+            uint64_t at;
+            clock_interval_to_deadline(throttledByAwdl ? 500u : 2000u, kMillisecondScale, &at);
             thread_call_enter_delayed(gCachedScan, at);
+        } else {
+            post_event(kEvScanDone, nullptr, 0);
+        }
         return 0;
     }
     if (unassocBgScan && (awdlCoex & kX1EAwdlCoexActivePeer) != 0u) {
@@ -910,9 +944,23 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
             }
         }
     }
+    bool cancelCached = false;
+    bool airBusy = false;
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        ++gScanGen;
+        cancelCached = gCachedScanPending;
+        gCachedScanPending = false;
+        airBusy = (gScanning != 0u);
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        airBusy = (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0);
+    }
+    if (cancelCached && gCachedScan)
+        thread_call_cancel(gCachedScan);
     const bool cover = hw_chans && joinCoverageEligible(type == kScanReqMultiple, scanType,
             link == ShengWifiLinkNone, awdlCoex,
-            __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0, frequencies,
+            airBusy, frequencies,
             __atomic_load_n(&gJoinCoverageDone, __ATOMIC_ACQUIRE) != 0);
     bool checkedChannels = false;
     if (cover) {
@@ -921,23 +969,52 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         frequencies = joinCoverage(mhz, frequencies, hw_chans, n,
                                    NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ | NW_CHAN_RADAR);
     }
-    const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-    gScanning = 1;
+    bool merged = false;
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        merged = (gScanning != 0u);
+        gScanning = 1u;
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        merged = (__atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0);
+    }
     gScanCursor = 0;
     static unsigned airScans;
     gResultsShown = link == ShengWifiLinkNone && airScans++ < 3 ? 0 : 24;   // the ring buffer is small
-    const int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr,
-                                                ssid && ssidLength <= 32 ? ssidLength : 0, frequencies ? mhz : nullptr, frequencies);
+    if (multiNames && multiNames->named > 1u) {
+        static uint32_t sMultiSsidCursor = 0u;
+        const uint32_t cursor = __atomic_fetch_add(&sMultiSsidCursor, 1u, __ATOMIC_RELAXED);
+        sheng_wifi_scan_multiple_target_at(multiNames, cursor, &ssid, &ssidLength);
+        if (cursor < 16u || (cursor % 32u) == 0u) {
+            log("a80211: multi-ssid on-air probe [%u/%u]: \"%.*s\", %u channels\n",
+                (cursor % (multiNames->named <= SHENG_WIFI_SCAN_SSID_MAX ? multiNames->named : SHENG_WIFI_SCAN_SSID_MAX)) + 1u,
+                multiNames->named, ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0,
+                ssid ? reinterpret_cast<const char *>(ssid) : "", frequencies);
+        }
+    }
+    const bool sendDirectedSsid = (ssid != nullptr && ssidLength > 0 && ssidLength <= 32);
+    const int result = nw_wifi_scan_frequencies(sendDirectedSsid ? ssid : nullptr,
+                                                sendDirectedSsid ? ssidLength : 0, frequencies ? mhz : nullptr, frequencies);
     if (result) {
-        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        if (!merged) {
+            if (gScanCacheLock) {
+                IOSimpleLockLock(gScanCacheLock);
+                gScanning = 0u;
+                IOSimpleLockUnlock(gScanCacheLock);
+            } else {
+                __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+            }
+        }
         return ENETDOWN;
     }
     if (!merged) {
         if (checkedChannels)
             __atomic_store_n(&gJoinCoverageDone, 1u, __ATOMIC_RELEASE);
-        sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
-        if (link == ShengWifiLinkNone)
-            __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+        if (!pureDirected) {
+            sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+            if (link == ShengWifiLinkNone)
+                __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+        }
     }
     x1e_wifi_wake();
     return 0;
@@ -1401,6 +1478,7 @@ extern "C" void x1e_a80211_init(void)
     gRingLock = IOSimpleLockAlloc();
     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
     gScanCacheLock = IOSimpleLockAlloc();
+    gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
     gConnStateLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
@@ -1454,7 +1532,13 @@ extern "C" void x1e_a80211_board_join_started(bool keyed)
 
 extern "C" void x1e_a80211_scan_done(void)
 {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        gScanning = 0u;
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    }
     gScanCursor = 0;
     post_event(kEvScanDone, nullptr, 0);
     schedule_scan_cache_updated();

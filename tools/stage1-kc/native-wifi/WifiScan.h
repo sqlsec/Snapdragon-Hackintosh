@@ -77,14 +77,29 @@ static inline int sheng_wifi_scan_multiple_parse(const uint8_t *req, size_t size
     return 0;
 }
 
-// What the radio probes for (nw_wifi_scan takes one name or none): every network when the request has the wildcard or no name, the one
-// name when it asks for exactly that one. Several names without the wildcard: every network too, which finds those that broadcast; a
-// hidden one answers only a probe with its name, which takes probing for each name (not done).
-static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_multiple *s, const uint8_t **ssid, uint32_t *length)
+// What the radio probes for (nw_wifi_scan takes one name or none):
+// airportd Auto-Join packs saved hidden SSIDs (named >= 1) together with a trailing wildcard entry
+// (wildcard == 1). Dropping the named SSID whenever wildcard == 1 prevents hidden networks from
+// ever being discovered on boot. Prefer probing a named SSID whenever named >= 1 (rotating across
+// s->ssid[0..named-1] via `cursor` if multiple hidden networks are saved); broadcasting APs are
+// still collected via the trailing wildcard probe / Beacons during the same scan.
+static inline void sheng_wifi_scan_multiple_target_at(const struct sheng_wifi_scan_multiple *s, uint32_t cursor,
+                                                      const uint8_t **ssid, uint32_t *length)
 {
-    if (s->named == 1 && !s->wildcard) {*ssid = s->ssid[0]; *length = s->length[0]; return;}
+    if (s && s->named >= 1u) {
+        const uint32_t count = s->named <= SHENG_WIFI_SCAN_SSID_MAX ? s->named : SHENG_WIFI_SCAN_SSID_MAX;
+        const uint32_t idx = cursor % count;
+        *ssid = s->ssid[idx];
+        *length = s->length[idx];
+        return;
+    }
     *ssid = NULL;
     *length = 0;
+}
+
+static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_multiple *s, const uint8_t **ssid, uint32_t *length)
+{
+    sheng_wifi_scan_multiple_target_at(s, 0u, ssid, length);
 }
 
 
