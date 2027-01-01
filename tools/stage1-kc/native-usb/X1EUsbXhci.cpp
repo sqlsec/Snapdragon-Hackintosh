@@ -1238,6 +1238,84 @@ class X1EUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(X1EUsbXhci)
 
 public:
+    bool start(IOService *provider) override
+    {
+        // IOPortType 2 = USB-C. Do not set controller port-number=bus:
+        // AppleUSBHostPort copies the provider's port-number into PortNumber, so
+        // every root port of a controller would get the same (bus) number and
+        // fail to power on. Per-port numbers are published below.
+        OSData *typeData = OSData::withBytes(&portTypeUsbC, sizeof(portTypeUsbC));
+        if (typeData) {
+            setProperty("port-type", typeData);
+            typeData->release();
+        }
+        const bool superStarted = AppleUSBXHCI::start(provider);
+        if (!superStarted)
+            return false;
+        publishPortProperties();
+        retain();
+        thread_t th = THREAD_NULL;
+        if (kernel_thread_start(publishThreadEntry, this, &th) == KERN_SUCCESS)
+            thread_deallocate(th);
+        else
+            release();
+        return true;
+    }
+
+    static void publishThreadEntry(void *arg, wait_result_t)
+    {
+        X1EUsbXhci *self = static_cast<X1EUsbXhci *>(arg);
+        if (!self)
+            return;
+        // AppleUSBXHCI creates the root port objects asynchronously; retry briefly
+        // so each root port gets its own IOPort properties.
+        for (int attempt = 0; attempt < 10; attempt++) {
+            IOSleep(200);
+            if (self->publishPortProperties())
+                break;
+        }
+        self->release();
+    }
+
+    static constexpr uint32_t portTypeUsbC = 2u; // IOPortType: USB-C
+
+    static uint32_t readU32Property(IOService *s, const char *key, uint32_t fallback)
+    {
+        uint32_t out = fallback;
+        OSObject *obj = s ? s->copyProperty(key) : nullptr;
+        if (!obj)
+            return out;
+        if (OSNumber *n = OSDynamicCast(OSNumber, obj))
+            out = n->unsigned32BitValue();
+        else if (OSData *d = OSDynamicCast(OSData, obj))
+            if (d->getLength() == sizeof(uint32_t) && d->getBytesNoCopy())
+                memcpy(&out, d->getBytesNoCopy(), sizeof(uint32_t));
+        obj->release();
+        return out;
+    }
+
+    uint32_t publishPortProperties()
+    {
+        uint32_t published = 0;
+        OSIterator *children = getChildIterator(gIOServicePlane);
+        if (!children)
+            return 0;
+        while (IOService *child = OSDynamicCast(IOService, children->getNextObject())) {
+            const uint32_t portNum = readU32Property(child, "usb-port-number", published + 1u);
+            OSData *typeData = OSData::withBytes(&portTypeUsbC, sizeof(portTypeUsbC));
+            OSData *numberData = OSData::withBytes(&portNum, sizeof(portNum));
+            if (typeData && numberData) {
+                child->setProperty("port-type", typeData);
+                child->setProperty("port-number", numberData);
+                published++;
+            }
+            OSSafeReleaseNULL(typeData);
+            OSSafeReleaseNULL(numberData);
+        }
+        children->release();
+        return published;
+    }
+
     IOUSBHostDevice *opaque299_226219(unsigned int speed, unsigned short address, unsigned int flags) override
     {
         const auto *shared = x1ePlatformShared();
