@@ -4051,6 +4051,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_status, CTLTYPE_STRING | CTLFLAG_RD 
             "X1E 5.15: QMI_SNS_CLIENT_SVC (0x190) probe & sensor telemetry");
 
 static X1EAmbientLightDevice *gX1EAlsDev = nullptr;
+// macOS is told about a light sensor only after the first real reading. Without one it would
+// steer the screen brightness by the fixed 200 lux start value (MEDION 14 S1: no readings arrive).
+static thread_call_t gX1EAlsPublishCall = nullptr;
+static uint32_t gX1EAlsPublishAsked = 0u;
 
 static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
                               uint16_t chromX10k, uint16_t chromY10k)
@@ -4058,10 +4062,13 @@ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
     (void)ctx;
     if (gX1EAlsDev) {
         (void)gX1EAlsDev->deliverSample(luxCentis, cctKelvin, chromX10k, chromY10k, 1u);
+    } else if (gX1EAlsPublishCall && !__atomic_exchange_n(&gX1EAlsPublishAsked, 1u, __ATOMIC_ACQ_REL)) {
+        // the caller holds the sensor lock, so publish from a thread of its own
+        thread_call_enter(gX1EAlsPublishCall);
     }
 }
 
-static void x1eAlsPublishStart()
+static void x1eAlsPublish(thread_call_param_t, thread_call_param_t)
 {
     if (gX1EAlsDev || !gX1EDisplay)
         return;
@@ -4072,14 +4079,20 @@ static void x1eAlsPublishStart()
         if (dev->start(gX1EDisplay)) {
             dev->registerService();
             gX1EAlsDev = dev;
-            gX1ESnsState.onAlsSample = x1eSnsAlsSampleCb;
-            gX1ESnsState.alsCtx = nullptr;
             IOLog("[x1e-als] published X1EAmbientLightDevice (VID=0x05AC Page=0x20 Usage=0x41 Built-In=1 ColorSupport=1)\n");
             return;
         }
         dev->detach(gX1EDisplay);
     }
     dev->release();
+}
+
+static void x1eAlsWaitForSample()
+{
+    if (!gX1EAlsPublishCall)
+        gX1EAlsPublishCall = thread_call_allocate(x1eAlsPublish, nullptr);
+    gX1ESnsState.alsCtx = nullptr;
+    gX1ESnsState.onAlsSample = x1eSnsAlsSampleCb;
 }
 
 static int x1eAlsStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -5047,7 +5060,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     x1e_vtpv::publish();
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
-    x1eAlsPublishStart();
+    x1eAlsWaitForSample();
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
