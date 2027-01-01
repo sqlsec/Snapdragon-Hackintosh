@@ -144,6 +144,8 @@ static uint64_t uptimeUs(uint64_t abs)
 static int32_t gHidIrqMode = 0; /* 0 = poll (default), 1 = read-only TLMM survey + poll, 2 = TLMM GPIO IRQ */
 static bool gHidIrqSysctlRegistered = false;
 static int gX1EClickpadMode = 1;
+static int gX1EBottomZonePct = 0;       /* 0 = disabled (default); 1..50 = bottom clickpad band % */
+static int gX1EBottomZoneMoveUm = 2500; /* 0 = strict zone (leave band only); 1..15000 = promote travel in um */
 static thread_call_t gHidIrqSysctlCall = nullptr;
 
 static int x1eHidIrqSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -181,6 +183,40 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_clickpad,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eClickpadSysctl, "I", "Physical click route (0=MT, 1=pointer)");
 
+static int x1eBottomZonePctSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int pct = __atomic_load_n(&gX1EBottomZonePct, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &pct, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (pct < 0 || pct > (int)X1EBottomZone::kMaxPct)
+        return EINVAL;
+    __atomic_store_n(&gX1EBottomZonePct, pct, __ATOMIC_RELEASE);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tpad_bottom_pct,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eBottomZonePctSysctl, "I",
+                  "Touchpad bottom button-zone height percent (0=off, 1..50)");
+
+static int x1eBottomZoneMoveUmSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int moveUm = __atomic_load_n(&gX1EBottomZoneMoveUm, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &moveUm, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (moveUm < 0 || moveUm > (int)X1EBottomZone::kMaxMoveUm)
+        return EINVAL;
+    __atomic_store_n(&gX1EBottomZoneMoveUm, moveUm, __ATOMIC_RELEASE);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_tpad_bottom_move_um,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eBottomZoneMoveUmSysctl, "I",
+                  "Touchpad bottom zone promotion travel in um (0=leave band only)");
+
 #if X1E_TRACKPAD_TEST
 static uint64_t gTrackpadTestState = 0;
 static constexpr uint64_t kTrackpadPending = 1ull << 63;
@@ -215,6 +251,8 @@ static void x1eRegisterHidIrqSysctl(thread_call_param_t, thread_call_param_t)
         return;
     sysctl_register_oid(&sysctl__debug_x1e_hid_irq);
     sysctl_register_oid(&sysctl__debug_x1e_clickpad);
+    sysctl_register_oid(&sysctl__debug_x1e_tpad_bottom_pct);
+    sysctl_register_oid(&sysctl__debug_x1e_tpad_bottom_move_um);
 #if X1E_TRACKPAD_TEST
     sysctl_register_oid(&sysctl__debug_x1e_trackpad_test);
 #endif
@@ -305,6 +343,12 @@ public:
             uint32_t bootMode = 0;
             if (PE_parse_boot_argn("x1e-hid-irq", &bootMode, sizeof(bootMode)))
                 gHidIrqMode = (int32_t)bootMode;
+            // Select the band only on the opt-in menu entry. Missing or invalid
+            // values keep the unmodified clickpad behaviour.
+            uint32_t band = 0;
+            if (PE_parse_boot_argn("x1e-tpad-bottom", &band, sizeof(band)) &&
+                band <= X1EBottomZone::kMaxPct)
+                __atomic_store_n(&gX1EBottomZonePct, (int)band, __ATOMIC_RELEASE);
             IOMemoryDescriptor *gmd = IOMemoryDescriptor::withPhysicalAddress(
                 kX1EGicdPhysBase, kX1EGicdSize, kIODirectionInOut);
             if (gmd) {
@@ -782,6 +826,7 @@ private:
     bool fTouching = false;
     bool fSuppressed = false, fHandover = false;
     X1EClickpad fClickpad;
+    X1EBottomZone fBottomZone;
 };
 
 class SnapI2CHIDTouchscreen : public IOHIDEventService {
@@ -852,6 +897,8 @@ kern_return_t x1e_i2c_hid_stop(kmod_info_t *, void *)
 #if X1E_TRACKPAD_TEST
         sysctl_unregister_oid(&sysctl__debug_x1e_trackpad_test);
 #endif
+        sysctl_unregister_oid(&sysctl__debug_x1e_tpad_bottom_move_um);
+        sysctl_unregister_oid(&sysctl__debug_x1e_tpad_bottom_pct);
         sysctl_unregister_oid(&sysctl__debug_x1e_clickpad);
         sysctl_unregister_oid(&sysctl__debug_x1e_hid_irq);
         gHidIrqSysctlRegistered = false;

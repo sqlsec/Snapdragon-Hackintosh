@@ -476,6 +476,14 @@ system_profiler SPDisplaysDataType
 
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
 
+### 触控板下缘防误触（可选）
+
+在选用的启动项后追加 `x1e-tpad-bottom=20`，把触控板底部 20% 设为按键区。默认值为 0（关闭），范围为 0–50。macOS 接管多点触控后，从下缘开始的轻触暂不上报，也不计入物理右键的手指数。手指离开按键区，或沿任一轴移动达到默认的 2.5 毫米后开始跟踪。从主区拖入下缘会保持跟踪。启用独立按键路径时，两个都还未开始跟踪的下缘触点按下会产生左击。
+
+添加后先运行 `python3 tools/check-bootargs-len.py`。当前 `macos-usb4` 项加上该参数会超过 1023 字节上限。使用该项时，请保留原启动参数，进入桌面后运行 `sudo sysctl debug.x1e_tpad_bottom_pct=20`。
+
+松开手指后可用 `sudo sysctl debug.x1e_tpad_bottom_pct=0` 临时关闭，改为 20 重新启用。`sudo sysctl debug.x1e_tpad_bottom_move_um=2500` 调整位移阈值（0–15000 微米，0 表示必须离开按键区）。重启后恢复启动配置。
+
 ## 9. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。

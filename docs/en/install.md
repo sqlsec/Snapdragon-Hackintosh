@@ -499,6 +499,14 @@ With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thun
 
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
 
+### Optional trackpad bottom zone
+
+Append `x1e-tpad-bottom=20` to the selected boot entry to reserve the bottom 20% of the trackpad for clicks. The range is 0–50 and the default is 0 (off). Once macOS takes over multitouch, contacts starting in this band are withheld from gestures and the physical secondary-click count until they leave it or move 2.5 mm along either axis by default. A drag that starts above the band continues into it. With separate button routing, pressing with two contacts still held back in the band produces a left click.
+
+After editing, run `python3 tools/check-bootargs-len.py`. Adding the option to the current `macos-usb4` entry exceeds the 1023-byte limit. For that entry, leave the boot arguments unchanged and run `sudo sysctl debug.x1e_tpad_bottom_pct=20` after login.
+
+Lift your fingers and run `sudo sysctl debug.x1e_tpad_bottom_pct=0` to disable the filter temporarily. Set it to 20 to re-enable it. Adjust the movement threshold with `sudo sysctl debug.x1e_tpad_bottom_move_um=2500` (0–15000 micrometres, 0 requires leaving the band). Restarting restores the boot configuration.
+
 ## 9. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.

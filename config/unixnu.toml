@@ -17,6 +17,7 @@ path = "Drivers/DarwinBoot.efi"
 connect = false
 enabled = true
 
+# Optional trackpad bottom zone (off by default): append x1e-tpad-bottom=20 if it fits (check with tools/check-bootargs-len.py).
 # Optional OV02C10 build only: append x1e-camera=3 to the chosen desktop entry to allow streaming.
 # x1e-camera-auto and x1e-camera-opts are bring-up diagnostics (default 0).
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
