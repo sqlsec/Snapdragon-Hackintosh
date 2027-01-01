@@ -7310,6 +7310,17 @@ void XnuDisplay::program_hardware_gated()
             surface = candidate;
         }
     }
+    for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {   // a layer this display cannot show: say so (8 times per boot)
+        static uint32_t told = 0;
+        IOSurface *odd = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
+        const uint32_t f = odd ? ioSurfacePixelFormat(odd) : 0;
+        if (odd && layer != 1 && told < 8 &&
+            (layer || (f != kFormatBGRA && f != kFormatRGhA && f != kFormatB3A8 && f != kFormatLosslessBGRA))) {
+            told++;
+            IOLog("[x1e-iomfb] layer %u of %#x cannot be shown: %llux%llu format %#x\n", layer, layers, ioSurfaceWidth(odd),
+                  ioSurfaceHeight(odd), f);
+        }
+    }
     uint32_t maskBit = 1u << (layers & 15u);
     if (!(fSeenLayerMasks & maskBit)) {   // log each layer mask once per boot instead of spamming on alternating cursor/desktop swaps
         fSeenLayerMasks |= maskBit;
@@ -10957,6 +10968,14 @@ bool XnuDisplay::createDisplayAttributes()
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
             setProperty("IOMFBMaxSrcPixels", sourceLimits) &&
             (iomfbHwScale ? setProperty("IOMFBScalingLimits", scalingLimits) : true);
+        // Only RGB surfaces can be shown (copySurface). Without these keys CoreAnimation takes YUV layers as supported and hands a
+        // video to the display by itself (seen: a lone 1920x1080 'x420'), which was dropped: black. Opt-in: x1e-iomfb-yuv=0 reports them as unsupported.
+        uint32_t yuvLayers = 1;
+        PE_parse_boot_argn("x1e-iomfb-yuv", &yuvLayers, sizeof(yuvLayers));
+        if (done && !yuvLayers)
+            done = setProperty("IOMFBYUVSupportKey", kOSBooleanFalse) && setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue) &&
+                setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
+        IOLog("[x1e-iomfb] video layers %s\n", yuvLayers ? "left on" : "reported as not supported");
         // x1e-fb-bgra=1: tell CoreAnimation this display does no ICC colour management in hardware (true for the GOP / DPU path).
         // QuartzCore 26B131's IOMFBDisplay::framebuffer_pixel_format() picks the 10-bit 'b3a8' framebuffer only when
         // supports_icc_color_management() and universal buffer compression (MobileGestalt IOSurfaceFormatDictionary) are both
