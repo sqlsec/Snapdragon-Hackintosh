@@ -88,3 +88,30 @@
  static void platformStageReset (void)
  {
    // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
+@@ -177,6 +170,26 @@
+     platformStageReset ();
+   }
+ 
++  // Read the UEFI RTC epoch written by DarwinBoot into /chosen/x1e-boot-epoch.
++  // The property is an 8-byte little-endian Unix epoch; zero/invalid values
++  // keep the 2026-12-02 floor until userspace time sync runs.
++  uint64_t bootEpoch = 0;
++  IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
++  if (chosen != nullptr) {
++    OSData *epochProp = OSDynamicCast (OSData, chosen->getProperty ("x1e-boot-epoch"));
++    if (epochProp != nullptr && epochProp->getLength () == sizeof (bootEpoch)) {
++      memcpy (&bootEpoch, epochProp->getBytesNoCopy (), sizeof (bootEpoch));
++    }
++    chosen->release ();
++  }
++  if (bootEpoch > 1577836800ULL && bootEpoch < 4102444800ULL) {
++    fClockBaseSecs = static_cast<long> (bootEpoch);
++    fClockBaseAbs = 0;
++    kprintf ("[x1e-rtc] boot epoch %llu from /chosen/x1e-boot-epoch\n", (unsigned long long)bootEpoch);
++  } else {
++    kprintf ("[x1e-rtc] /chosen/x1e-boot-epoch absent/invalid; using floor %ld\n", fClockBaseSecs);
++  }
++
+   // The inherited implementation publishes real IODTNVRAM from /chosen,
+   // then attaches the CPU and top-level nubs. No identity or resource is
+   // invented here; failure is returned instead of replaced with a stub.

@@ -117,6 +117,7 @@ def check_adt(adt_path: Path):
     assert len(chosen["random-seed"]) == 256
     win = struct.unpack("<Q", chosen["darwinboot-memory-size"])[0]
     assert 0x10000000 <= win <= 0x200000000 and win % 0x200000 == 0
+    assert chosen["x1e-boot-epoch"] == bytes(8), "ADT /chosen/x1e-boot-epoch must be an 8-byte zero placeholder"
     bank_size = struct.unpack("<I", chosen["nvram-bank-size"])[0]
     nvram = chosen["nvram-proxy-data"]
     assert bank_size == 8192 and len(nvram) == 8192

@@ -251,6 +251,9 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("dram-vendor", cstr("Samsung")),
         ("darwinboot-memory-size", u64(window_bytes)),
         ("darwinboot-memory-outside", bytes(16 * 16)),
+        # DarwinBoot fills this 8-byte placeholder with the UEFI RTC Unix epoch before ExitBootServices;
+        # ArmDTPlatform reads it as the initial wall clock without consuming boot-args bytes.
+        ("x1e-boot-epoch", bytes(8)),
         *empty_nvram_proxy(),
         ("debug-enabled", u32(1)),
         ("chip-id", u32(0xfe00)),

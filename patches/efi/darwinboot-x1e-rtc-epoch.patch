@@ -1,0 +1,163 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Guid/HobList.h>
+@@ -286,7 +287,7 @@
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *BootEpochOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -301,6 +302,7 @@
+   UINTN  ExcludedCandidate;
+   UINTN  ExcludedLength;
+   UINTN  InputsCandidate;
++  UINTN  EpochCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -314,6 +316,7 @@
+   ExcludedCandidate = MAX_UINTN;
+   ExcludedLength = 0;
+   InputsCandidate = MAX_UINTN;
++  EpochCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -368,6 +371,10 @@
+           !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
+       InputsCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "x1e-boot-epoch") == 0) {
++      if ((EpochCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
++      EpochCandidate = *Offset;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -406,9 +413,13 @@
+     if ((Path != 1) || (*InputsOffset != MAX_UINTN)) { return FALSE; }
+     *InputsOffset = InputsCandidate;
+   }
++  if (EpochCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*BootEpochOffset != MAX_UINTN) || !IsZeroBuffer (Data + EpochCandidate, 8)) { return FALSE; }
++    *BootEpochOffset = EpochCandidate;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, BootEpochOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -801,6 +812,49 @@
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
++// Convert a UEFI calendar reading to UTC seconds since 1970. EFI_TIME carries local
++// fields plus TimeZone (minutes east of UTC); 0x07ff means unspecified, in which case
++// firmware RTC fields are taken as UTC.
++STATIC
++BOOLEAN
++EfiTimeToUnixEpoch (
++  IN  CONST EFI_TIME *Time,
++  OUT UINT32         *Epoch
++  )
++{
++  if ((Time == NULL) || (Epoch == NULL) ||
++      (Time->Year < 2020) || (Time->Year > 2100) ||
++      (Time->Month < 1) || (Time->Month > 12) ||
++      (Time->Day < 1) || (Time->Day > 31) ||
++      (Time->Hour > 23) || (Time->Minute > 59) || (Time->Second > 59)) {
++    return FALSE;
++  }
++  if ((Time->TimeZone != 0x07FF) && ((Time->TimeZone < -1440) || (Time->TimeZone > 1440))) {
++    return FALSE;
++  }
++
++  INT32  Days;
++  INT32  Era;
++  UINT32 Yoe;
++  UINT32 Doy;
++  UINT32 Doe;
++  INT64  Secs;
++  UINT32 Month = Time->Month;
++  INT32  Year = (INT32)Time->Year;
++
++  if (Month <= 2) { Year -= 1; }
++  Era = (Year >= 0 ? Year : Year - 399) / 400;
++  Yoe = (UINT32)(Year - Era * 400);
++  Doy = (153 * (Month + (Month > 2 ? (UINT32)-3 : 9)) + 2) / 5 + Time->Day - 1;
++  Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
++  Days = Era * 146097 + (INT32)Doe - 719468;
++  Secs = (INT64)Days * 86400 + (INT64)Time->Hour * 3600 + (INT64)Time->Minute * 60 + (INT64)Time->Second;
++  if (Time->TimeZone != 0x07FF) { Secs -= (INT64)(INT32)Time->TimeZone * 60; }
++  if ((Secs < 1577836800LL) || (Secs > 4102444800LL)) { return FALSE; }
++  *Epoch = (UINT32)Secs;
++  return TRUE;
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -863,6 +917,7 @@
+   UINT64                          Allocated;
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
++  UINTN                           BootEpochOffset;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+@@ -931,10 +986,11 @@
+   ExcludedOffset = MAX_UINTN;
+   ExcludedCapacity = 0;
+   InputsOffset = MAX_UINTN;
++  BootEpochOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &BootEpochOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1040,6 +1096,20 @@
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if (BootEpochOffset != MAX_UINTN) {
++    EFI_TIME EfiTime;
++    UINT32   Epoch = 0;
++    ZeroMem (&EfiTime, sizeof (EfiTime));
++    Status = gRT->GetTime (&EfiTime, NULL);
++    if (!EFI_ERROR (Status) && EfiTimeToUnixEpoch (&EfiTime, &Epoch)) {
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + BootEpochOffset), (UINT64)Epoch);
++      Print (L"DARWINBOOT: RTC epoch %u (tz %d) -> /chosen/x1e-boot-epoch\n", Epoch, (INT32)EfiTime.TimeZone);
++    } else {
++      Print (L"DARWINBOOT: RTC epoch unavailable (%r), /chosen/x1e-boot-epoch left zero\n", Status);
++    }
++  } else {
++    Print (L"DARWINBOOT: /chosen/x1e-boot-epoch placeholder missing; RTC epoch not written\n");
++  }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -28,6 +28,7 @@
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+ 
