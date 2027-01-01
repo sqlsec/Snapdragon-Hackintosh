@@ -1,0 +1,540 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: sched_amp homogeneous all-P (12P / 3x4P) fallback, 3-cluster balancing, and L2 sharing
+
+On BCM2837 (Snapdragon X Elite X1E80100), XNU runs the AMP scheduler
+(sched_amp, !CONFIG_SCHED_EDGE, !HAS_CLUSTER). When booted with
+--cpu-topology 12p (all 12 Oryon cores marked cluster-type 'P' across
+3 physical Aff2 clusters of 4 cores / 12 MiB L2 each), ml_parse_cpu_topology()
+maps all 12 CPUs into a single P-core processor set (pcore_set = pset_array[0],
+cpu_bitmask = 0xfff) and leaves ecore_set == NULL and pset_array[1] == NULL.
+
+Stock sched_amp and !HAS_CLUSTER topology reporting fail in five places on
+all-P topologies:
+1. sched_amp_cpu_init_completed() panics on assert(pset_array[1] != NULL) and
+   assert(ecore_set != NULL) (triggered on first pd_mode=4 deep sleep).
+2. sched_amp_qos_max_parallelism() returns ecount == 0 for THREAD_QOS_UTILITY,
+   THREAD_QOS_BACKGROUND, and THREAD_QOS_MAINTENANCE, causing libdispatch /
+   pthread_workqueue to set wq_max_parallelism == 0 and stall background and
+   utility queues indefinitely.
+3. recommended_pset_type(), sched_amp_thread_eligible_for_pset(),
+   sched_amp_thread_avoid_processor(), and sched_amp_choose_processor() still
+   recommend PSET_AMP_E or attempt to switch to ecore_set (NULL assert / crash
+   if P-cores are transiently offline during S2Idle/PSCI sleep).
+4. choose_processor() falls back to lsb_first(idle_map) when CLPC's
+   perfcontrol_cpu_preferred_bitmask is 0, packing bursty 1..4-thread desktop
+   workloads onto cpu0..cpu3 (physical Cluster 0) and driving Cluster 0 to
+   100 C thermal throttling while Cluster 1 and Cluster 2 stay idle.
+5. ml_cpu_cache_sharing(2, CLUSTER_TYPE_P, ...) counts the single collapsed
+   logical cluster (12 CPUs) instead of the hardware 4-core Aff2 L2 cluster,
+   misreporting hw.perflevel0.cpusperl2 and hw.cacheconfig[2] as 12 instead of 4.
+
+This patch fixes all five in a strict zero-regression manner:
+- When ecore_set != NULL (default 8P+4E topology), sched_amp_allp_active() is
+  false and every new scheduler and cache-sharing branch is a strict no-op.
+- When ecore_set == NULL && pcore_set != NULL (12P / 3x4P all-P topology):
+  * sched_init() initializes Aff2 physical cluster bitmasks once during
+    single-threaded early boot (never relying on ml_cpu_init_completed(), which
+    ArmCpu does not call on boot), protected by a one-shot atomic guard
+    (sched_amp_allp_clusters_inited) to prevent any runtime re-init data race.
+  * sched_amp_cpu_init_completed() validates single-pset homogeneous topology.
+  * sched_amp_qos_max_parallelism() falls back to pcount / pcluster_count for
+    UTILITY, BACKGROUND, and MAINTENANCE (matching SMP sched_qos_max_parallelism).
+  * recommended_pset_type() and sched_amp_thread_eligible_for_pset() route all
+    QoS classes cleanly to PSET_AMP_P.
+  * sched_amp_choose_processor() and sched_amp_thread_avoid_processor() guard
+    NULL ecore_set / pcore_set cleanly (including during S2Idle / PSCI sleep).
+  * choose_processor() spreads idle CPU selection across the least-loaded Aff2
+    physical cluster with round-robin tie-breaking, and sheds crowded non-RT
+    last_processor hints whenever hint_active >= 1 && other_active + 1 <= hint_active
+    (bounding post-dispatch cluster skew strictly to <= 1 while keeping single-
+    thread and balanced workloads 100% cache-sticky).
+  * ml_cpu_cache_sharing() reports exact Aff2 cluster width (4) for level == 2
+    on homogeneous all-P BCM2837 topologies (fixing hw.perflevel0.cpusperl2 and
+    hw.cacheconfig[2] to 4 while keeping 8P+4E untouched).
+
+No new sysctls are added and no kernel struct ABIs are modified.
+---
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index b65f76c..5931b70 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1489,6 +1489,37 @@ ml_cpu_cache_sharing(unsigned int level, cluster_type_t cluster_type, bool inclu
+ 	 * Traverse clusters until we find the one(s) of the desired type(s).
+ 	 */
+ 	const ml_topology_info_t * topo = ml_get_topology_info();
++#if defined(BCM2837) && __AMP__ && !HAS_CLUSTER
++	/*
++	 * Under BCM2837 (!HAS_CLUSTER), homogeneous all-P topologies (e.g.
++	 * X1E80100 12P / 3x4P) collapse all 'P' CPUs into a single logical
++	 * cluster, which would report 12 CPUs sharing L2 instead of the
++	 * hardware 4-core Aff2 cluster width. Restrict strictly to homogeneous
++	 * all-P (cluster_types == BIT(CLUSTER_TYPE_P)) so default 8P+4E
++	 * remains unchanged.
++	 */
++	if (level == 2 && cluster_type == CLUSTER_TYPE_P &&
++	    topo->cluster_types == BIT(CLUSTER_TYPE_P) && topo->num_cpus > 0) {
++		uint32_t first_aff2 = 0;
++		bool have_first = false;
++		for (unsigned int j = 0; j < topo->num_cpus; j++) {
++			if (topo->cpus[j].cluster_type != CLUSTER_TYPE_P) {
++				continue;
++			}
++			uint32_t aff2 = (topo->cpus[j].phys_id >> 16) & 0xFFu;
++			if (!have_first) {
++				first_aff2 = aff2;
++				have_first = true;
++			}
++			if (aff2 == first_aff2) {
++				cpu_number++;
++			}
++		}
++		if (cpu_number > 0) {
++			return cpu_number;
++		}
++	}
++#endif /* defined(BCM2837) && __AMP__ && !HAS_CLUSTER */
+ 	for (int i = 0; i < topo->num_clusters; i++) {
+ 		ml_topology_cluster_t *cluster = &topo->clusters[i];
+ 		uint64_t found = BIT(cluster->cluster_type);
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 4427f00..fdf39fa 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -108,6 +108,11 @@
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++#if __AMP__ && !CONFIG_SCHED_EDGE
++#include <kern/sched_prim.h>
++#include <kern/sched_amp_common.h>
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
++
+ /*
+  * For AMP platforms, all psets of the same type are part of
+  * the same pset_node. This allows for easier CPU selection logic.
+@@ -1949,6 +1954,10 @@ recommended_pset_type(thread_t thread)
+ {
+ 	/* Only used by the AMP scheduler policy */
+ #if CONFIG_THREAD_GROUPS && __AMP__ && !CONFIG_SCHED_EDGE
++	if (sched_amp_allp_active()) {
++		return PSET_AMP_P;
++	}
++
+ 	if (thread == THREAD_NULL) {
+ 		return PSET_AMP_E;
+ 	}
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index e016231..fa8ddee 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -245,7 +245,8 @@ sched_amp_choose_thread(
+ 	bool spill_pending = false;
+ 	int spill_pri = -1;
+ 
+-	if (pset == ecore_set && bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
++	if (ecore_set != NULL && pcore_set != NULL && pset == ecore_set &&
++	    bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
+ 		spill_pending = true;
+ 		spill_pri = pcore_set->pset_runq.highq;
+ 	}
+@@ -335,7 +336,8 @@ sched_amp_processor_csw_check(processor_t processor)
+ 	int spill_pri = -1;
+ 	int spill_urgency = 0;
+ 
+-	if (pset == ecore_set && bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
++	if (ecore_set != NULL && pcore_set != NULL && pset == ecore_set &&
++	    bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
+ 		spill_pending = true;
+ 		spill_pri = pcore_set->pset_runq.highq;
+ 		spill_urgency = pcore_set->pset_runq.urgency;
+@@ -380,7 +382,8 @@ sched_amp_processor_queue_has_priority(processor_t    processor,
+ 	int spill_pri = -1;
+ 	processor_set_t pset = processor->processor_set;
+ 
+-	if (pset == ecore_set && bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
++	if (ecore_set != NULL && pcore_set != NULL && pset == ecore_set &&
++	    bit_test(pset->pending_spill_cpu_mask, processor->cpu_id)) {
+ 		spill_pending = true;
+ 		spill_pri = pcore_set->pset_runq.highq;
+ 	}
+@@ -631,7 +634,7 @@ sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unuse
+ 			return true;
+ 		}
+ 	} else if (processor->processor_set->pset_type == PSET_AMP_P) {
+-		if (!pcores_recommended(thread)) {
++		if (ecore_set != NULL && !pcores_recommended(thread)) {
+ 			return true;
+ 		}
+ 	}
+@@ -651,11 +654,23 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
+ 	choose_pcores = pcores_recommended(thread);
+ 
+ 	if (choose_pcores && (pset->pset_type != PSET_AMP_P)) {
++		if (pcore_set == NULL) {
++			pset_unlock(pset);
++			return PROCESSOR_NULL;
++		}
+ 		nset = pcore_set;
+-		assert(nset != NULL);
+ 	} else if (!choose_pcores && (pset->pset_type != PSET_AMP_E)) {
++		if (ecore_set == NULL) {
++			/*
++			 * Homogeneous all-P topology with no E-cluster: never
++			 * dereference NULL ecore_set if P-cores are transiently
++			 * offline or derecommended; return NULL so thread_setrun()
++			 * retries or falls back safely.
++			 */
++			pset_unlock(pset);
++			return PROCESSOR_NULL;
++		}
+ 		nset = ecore_set;
+-		assert(nset != NULL);
+ 	}
+ 
+ 	if (nset != pset) {
+@@ -691,6 +706,10 @@ sched_amp_thread_group_recommendation_change(struct thread_group *tg, cluster_ty
+ static bool
+ sched_amp_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+ {
++	if (sched_amp_allp_active()) {
++		return pset->pset_type == PSET_AMP_P;
++	}
++
+ 	if (recommended_pset_type(thread) == PSET_AMP_P) {
+ 		/* P-recommended threads are eligible to execute on either E or P clusters */
+ 		return true;
+@@ -714,16 +733,21 @@ sched_amp_cpu_init_completed(void)
+ 	}
+ 
+ 	assert(pset_array[0] != NULL);
+-	assert(pset_array[1] != NULL);
++	assert(ecore_set != NULL || pcore_set != NULL);
+ 
+-	assert(ecore_set != NULL);
+-	assert(pcore_set != NULL);
++	if (ecore_set != NULL && pcore_set != NULL) {
++		assert(pset_array[1] != NULL);
+ 
+-	if (pset_array[0] == ecore_set) {
+-		assert(pset_array[1] == pcore_set);
++		if (pset_array[0] == ecore_set) {
++			assert(pset_array[1] == pcore_set);
++		} else {
++			assert(pset_array[0] == pcore_set);
++			assert(pset_array[1] == ecore_set);
++		}
+ 	} else {
+-		assert(pset_array[0] == pcore_set);
+-		assert(pset_array[1] == ecore_set);
++		/* Homogeneous all-P (e.g. 12P) or all-E topology: single pset. */
++		assert(pset_array[1] == NULL);
++		assert(pset_array[0] == (pcore_set != NULL ? pcore_set : ecore_set));
+ 	}
+ 
+ 	for (processor_t p = processor_list; p != NULL; p = p->processor_list) {
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..5c3acd5 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -65,6 +65,179 @@ int sched_amp_pcores_preempt_immediate_ipi = 1;
+ processor_set_t ecore_set = NULL;
+ processor_set_t pcore_set = NULL;
+ 
++/*
++ * Homogeneous all-P topology support (e.g. Snapdragon X Elite 12P / 3x4P
++ * under BCM2837 where !HAS_CLUSTER collapses all 'P' CPUs into one pcore_set
++ * and leaves ecore_set == NULL). When ecore_set != NULL (default 8P+4E),
++ * every all-P helper below is a strict no-op.
++ */
++#define SCHED_AMP_ALLP_MAX_PHYS_CLUSTERS 4u
++
++static uint64_t sched_amp_allp_cluster_masks[SCHED_AMP_ALLP_MAX_PHYS_CLUSTERS];
++static _Atomic uint32_t sched_amp_allp_cluster_count = 0;
++static _Atomic uint32_t sched_amp_allp_cluster_rotor = 0;
++static _Atomic bool sched_amp_allp_clusters_inited = false;
++
++bool
++sched_amp_allp_active(void)
++{
++	return (ecore_set == NULL) && (pcore_set != NULL);
++}
++
++void
++sched_amp_allp_init_phys_clusters(void)
++{
++	/*
++	 * Called once during single-threaded early boot in sched_init() after
++	 * all psets are created (before secondary CPUs start). One-shot atomic
++	 * guard prevents any concurrent runtime re-initialization race.
++	 */
++	if (os_atomic_xchg(&sched_amp_allp_clusters_inited, true, acq_rel)) {
++		return;
++	}
++
++	os_atomic_store(&sched_amp_allp_cluster_count, 0u, release);
++	os_atomic_store(&sched_amp_allp_cluster_rotor, 0u, relaxed);
++	for (uint32_t i = 0; i < SCHED_AMP_ALLP_MAX_PHYS_CLUSTERS; i++) {
++		sched_amp_allp_cluster_masks[i] = 0;
++	}
++
++	if (!sched_amp_allp_active()) {
++		return;
++	}
++
++#if defined(__arm64__)
++	const ml_topology_info_t *topo = ml_get_topology_info();
++	if (topo == NULL || topo->cpus == NULL || topo->num_cpus == 0) {
++		return;
++	}
++
++	uint32_t aff2_ids[SCHED_AMP_ALLP_MAX_PHYS_CLUSTERS];
++	uint32_t nclusters = 0;
++	for (unsigned int i = 0; i < topo->num_cpus; i++) {
++		unsigned int cpu_id = topo->cpus[i].cpu_id;
++		if (cpu_id >= MAX_CPUS || cpu_id >= 64) {
++			continue;
++		}
++		uint32_t aff2 = (topo->cpus[i].phys_id >> 16) & 0xFFu;
++		uint32_t slot = nclusters;
++		for (uint32_t c = 0; c < nclusters; c++) {
++			if (aff2_ids[c] == aff2) {
++				slot = c;
++				break;
++			}
++		}
++		if (slot == nclusters) {
++			if (slot >= SCHED_AMP_ALLP_MAX_PHYS_CLUSTERS) {
++				continue;
++			}
++			aff2_ids[slot] = aff2;
++			nclusters++;
++		}
++		sched_amp_allp_cluster_masks[slot] |= (1ULL << cpu_id);
++	}
++	os_atomic_store(&sched_amp_allp_cluster_count, nclusters, release);
++#endif /* defined(__arm64__) */
++}
++
++bool
++sched_amp_allp_cluster_overloaded(processor_set_t pset, int hint_cpu, uint64_t idle_map)
++{
++	if (!sched_amp_allp_active() || pset != pcore_set || hint_cpu < 0 || hint_cpu >= 64) {
++		return false;
++	}
++
++	uint32_t nclusters = os_atomic_load(&sched_amp_allp_cluster_count, acquire);
++	if (nclusters <= 1) {
++		return false;
++	}
++
++	uint64_t hint_bit = (1ULL << hint_cpu);
++	int hint_cluster = -1;
++	for (uint32_t c = 0; c < nclusters; c++) {
++		if (sched_amp_allp_cluster_masks[c] & hint_bit) {
++			hint_cluster = (int)c;
++			break;
++		}
++	}
++	if (hint_cluster < 0) {
++		return false;
++	}
++
++	/*
++	 * Shed a crowded last_processor hint whenever dispatching onto hint_cluster
++	 * would raise post-dispatch skew above 1 active core relative to another
++	 * cluster with an idle core: (hint_active + 1) - other_active >= 2, i.e.
++	 * hint_active >= 1 && other_active + 1 <= hint_active. Single-thread
++	 * wakeups (hint_active == 0) and balanced clusters stay 100% cache-sticky.
++	 */
++	uint64_t active_map = pset->cpu_state_map[PROCESSOR_RUNNING] |
++	    pset->cpu_state_map[PROCESSOR_DISPATCHING];
++	int hint_active = bit_count(active_map & sched_amp_allp_cluster_masks[hint_cluster]);
++	if (hint_active < 1) {
++		return false;
++	}
++
++	for (uint32_t c = 0; c < nclusters; c++) {
++		if ((int)c == hint_cluster) {
++			continue;
++		}
++		uint64_t cmask = sched_amp_allp_cluster_masks[c];
++		if ((idle_map & cmask) == 0) {
++			continue;
++		}
++		int other_active = bit_count(active_map & cmask);
++		if (other_active + 1 <= hint_active) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++int
++sched_amp_allp_choose_idle_cpu(processor_set_t pset, uint64_t idle_map)
++{
++	if (!sched_amp_allp_active() || pset != pcore_set || idle_map == 0) {
++		return lsb_first(idle_map);
++	}
++
++	uint32_t nclusters = os_atomic_load(&sched_amp_allp_cluster_count, acquire);
++	if (nclusters <= 1) {
++		return lsb_first(idle_map);
++	}
++
++	uint64_t active_map = pset->cpu_state_map[PROCESSOR_RUNNING] |
++	    pset->cpu_state_map[PROCESSOR_DISPATCHING];
++	uint32_t start = (os_atomic_load(&sched_amp_allp_cluster_rotor, relaxed) + 1u) % nclusters;
++
++	int best_cluster = -1;
++	int best_active = MAX_CPUS + 1;
++	uint64_t best_idle = 0;
++
++	for (uint32_t off = 0; off < nclusters; off++) {
++		uint32_t c = (start + off) % nclusters;
++		uint64_t cmask = sched_amp_allp_cluster_masks[c];
++		uint64_t cidle = idle_map & cmask;
++		if (cidle == 0) {
++			continue;
++		}
++		int cactive = bit_count(active_map & cmask);
++		if (cactive < best_active) {
++			best_active = cactive;
++			best_cluster = (int)c;
++			best_idle = cidle;
++		}
++	}
++
++	if (best_cluster < 0) {
++		return lsb_first(idle_map);
++	}
++
++	os_atomic_store(&sched_amp_allp_cluster_rotor, (uint32_t)best_cluster, relaxed);
++	return lsb_first(best_idle);
++}
++
+ /*
+  * sched_amp_init()
+  *
+@@ -251,7 +424,7 @@ should_spill_to_ecores(processor_set_t nset, thread_t thread)
+ 		return false;
+ 	}
+ 
+-	if (!pset_is_recommended(ecore_set)) {
++	if (!pset_is_recommended(ecore_set) || !pcore_set) {
+ 		/* E cores must be recommended */
+ 		return false;
+ 	}
+@@ -471,17 +644,24 @@ sched_amp_qos_max_parallelism(int qos, uint64_t options)
+ 
+ 	/*
+ 	 * The AMP scheduler does not support more than 1 of each type of cluster
+-	 * but the P-cluster is optional (e.g. watchOS)
++	 * but the P-cluster is optional (e.g. watchOS). Likewise, on homogeneous
++	 * all-P platforms (e.g. X1E80100 12P / 3x4P), the E-cluster is absent
++	 * (ecount == 0) and UTILITY/BACKGROUND/MAINTENANCE QoS classes must fall
++	 * back to the P-cluster so libdispatch/workqueues remain schedulable.
+ 	 */
+ 	uint32_t ecluster_count = ecount ? 1 : 0;
+ 	uint32_t pcluster_count = pcount ? 1 : 0;
++	uint32_t eff_ecount = ecount ? ecount : pcount;
++	uint32_t eff_ecluster_count = ecluster_count ? ecluster_count : pcluster_count;
+ 
+ 	if (options & QOS_PARALLELISM_REALTIME) {
+ 		/* For realtime threads on AMP, we would want them
+ 		 * to limit the width to just the P-cores since we
+ 		 * do not spill/rebalance for RT threads.
+ 		 */
+-		return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? pcluster_count : pcount;
++		uint32_t rt_count = pcount ? pcount : ecount;
++		uint32_t rt_cluster_count = pcluster_count ? pcluster_count : ecluster_count;
++		return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? rt_cluster_count : rt_count;
+ 	}
+ 
+ 	/*
+@@ -493,14 +673,14 @@ sched_amp_qos_max_parallelism(int qos, uint64_t options)
+ 	switch (qos) {
+ 	case THREAD_QOS_UTILITY:
+ 		if (os_atomic_load(&sched_perfctl_policy_util, relaxed) == SCHED_PERFCTL_POLICY_DEFAULT) {
+-			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? ecluster_count : ecount;
++			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? eff_ecluster_count : eff_ecount;
+ 		} else {
+ 			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? (ecluster_count + pcluster_count) : (ecount + pcount);
+ 		}
+ 	case THREAD_QOS_BACKGROUND:
+ 	case THREAD_QOS_MAINTENANCE:
+ 		if (os_atomic_load(&sched_perfctl_policy_bg, relaxed) == SCHED_PERFCTL_POLICY_DEFAULT) {
+-			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? ecluster_count : ecount;
++			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? eff_ecluster_count : eff_ecount;
+ 		} else {
+ 			return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? (ecluster_count + pcluster_count) : (ecount + pcount);
+ 		}
+diff --git a/osfmk/kern/sched_amp_common.h b/osfmk/kern/sched_amp_common.h
+index d8b5f6b..30dcc92 100644
+--- a/osfmk/kern/sched_amp_common.h
++++ b/osfmk/kern/sched_amp_common.h
+@@ -74,6 +74,13 @@ void sched_amp_bounce_thread_group_from_ecores(processor_set_t pset, struct thre
+ 
+ pset_node_t sched_amp_choose_node(thread_t thread);
+ 
++#if !CONFIG_SCHED_EDGE
++bool sched_amp_allp_active(void);
++void sched_amp_allp_init_phys_clusters(void);
++bool sched_amp_allp_cluster_overloaded(processor_set_t pset, int hint_cpu, uint64_t idle_map);
++int sched_amp_allp_choose_idle_cpu(processor_set_t pset, uint64_t idle_map);
++#endif /* !CONFIG_SCHED_EDGE */
++
+ #endif /* __AMP__ */
+ 
+ #endif /* _KERN_SCHED_AMP_COMMON_H_ */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..9216707 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -444,6 +444,10 @@ pset_type_to_name_char(pset_type_t pset_type);
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++#if __AMP__ && !CONFIG_SCHED_EDGE
++#include <kern/sched_amp_common.h>
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
++
+ #define KTRC KDBG_RELEASE
+ 
+ __startup_func
+@@ -498,6 +502,9 @@ sched_init(void)
+ 		tail->node_list = next;
+ 		tail = next;
+ 	}
++#if !CONFIG_SCHED_EDGE
++	sched_amp_allp_init_phys_clusters();
++#endif /* !CONFIG_SCHED_EDGE */
+ #endif /* __AMP__ */
+ 
+ #if !SCHED_TEST_HARNESS
+@@ -5144,6 +5151,13 @@ choose_processor(
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++#if __AMP__ && !CONFIG_SCHED_EDGE
++						if (thread->sched_pri < BASEPRI_RTQUEUES &&
++						    sched_amp_allp_cluster_overloaded(pset, processor->cpu_id, idle_map)) {
++							processor = PROCESSOR_NULL;
++							break;
++						}
++#endif /* __AMP__ && !CONFIG_SCHED_EDGE */
+ 						return processor;
+ 					}
+ 				}
+@@ -5248,7 +5262,11 @@ choose_processor(
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if __AMP__ && !CONFIG_SCHED_EDGE
++		cpuid = sched_amp_allp_choose_idle_cpu(pset, idle_map);
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
