@@ -59,7 +59,7 @@ static constexpr uint32_t kGpioWcn3p3   = 214u;
 
 static constexpr size_t kLogRingBytes   = 64 * 1024;
 static constexpr size_t kHciRingBytes   = 64 * 1024;
-static constexpr size_t kHostPendingMax = 8192;
+static constexpr size_t kHostPendingMax = 7680u;
 
 struct MmioRegion {
     IOMemoryMap *map = nullptr;

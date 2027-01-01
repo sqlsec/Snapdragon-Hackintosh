@@ -16,6 +16,7 @@
 //      for DWC3's write-64-hi-lo-quirk).
 
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDInterface.h>
 #include <kern/clock.h>
@@ -813,6 +814,12 @@ void X1EUsbXhciNub::pollLoop()
                         fn(tgt, ref, this, s);
                         ml_set_interrupts_enabled(prev);
                         if (pendingIo) deliveredPendingIo = true;
+                        // The isochronous filter only collects finished frames when it runs in interrupt
+                        // context. Called from this thread it returns early, so raise its event source.
+                        if (s == 2) {
+                            if (auto *src = OSDynamicCast(IOFilterInterruptEventSource, tgt))
+                                src->signalInterrupt();
+                        }
                     }
                 }
             }
