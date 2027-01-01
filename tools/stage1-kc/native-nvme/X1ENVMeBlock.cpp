@@ -25,6 +25,10 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <sys/sysctl.h>
+#include "X1ELinkPower.h"
 
 #include "X1EPlatformShared.h"
 
@@ -239,6 +243,20 @@ private:
     bool klog_ready_ = false;
     X1EPlatformShared *shared_ = nullptr;
     static X1ENVMeBlock *s_instance_;
+    Mapping rp_, cfg_, parf_;
+    linkpower::Link link_;
+    uint64_t apst_[32] = {};
+    int apst_states_ = 0;
+    bool apst_on_ = false;
+    static IOReturn powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
+public:
+    static X1ENVMeBlock *instance() { return s_instance_; }
+    int setApst(bool on);
+    int setLink(int level);
+    int linkLevel() const { return link_.level; }
+    bool apstOn() const { return apst_on_; }
+    int describe(char *buf, size_t n);
+private:
     friend void x1e_klog_flush_now(void);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
         if (!write_enabled_ || nblks == 0) {
@@ -463,6 +481,93 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
     return -1;
 }
 
+IOReturn
+X1ENVMeBlock::powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+    if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart || type == kIOMessageSystemWillSleep) {
+        auto *self = static_cast<X1ENVMeBlock *>(target);
+        self->flush_klog(false);
+        if (type != kIOMessageSystemWillSleep) self->setLink(0);        // the firmware gets the link as it left it
+        if (type != kIOMessageSystemWillSleep) self->setApst(false);
+    }
+    return kIOReturnSuccess;
+}
+
+int
+X1ENVMeBlock::setApst(bool on)
+{
+    if (on == apst_on_) return 0;
+    if (on && apst_states_ == 0) return -1;
+    DMA page;
+    if (!page.alloc(kPageSize)) return -2;
+    if (on) memcpy(page.va, apst_, sizeof(apst_));
+    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)page.va, kPageSize);
+    __builtin_arm_dsb(0xf);
+    SQE c = {};
+    c.cdw0 = 0x09;                  // Set Features: Autonomous Power State Transition, until the next reset (not saved)
+    c.prp1 = page.pa;
+    c.cdw10 = 0x0c;
+    c.cdw11 = on ? 1u : 0u;
+    IOLockLock(io_lock_);
+    const int st = submit(admin_, c, nullptr);
+    IOLockUnlock(io_lock_);
+    if (st >= 0) page.release();    // after a timeout the SSD might still read it
+    if (st == 0) apst_on_ = on;
+    IOLog("[x1e-nvme] sleep states %s: status %d\n", on ? "on" : "off", st);
+    return st;
+}
+
+int
+X1ENVMeBlock::setLink(int level)
+{
+    if (level == link_.level) return level;
+    if (!rp_.base && (!rp_.map_io(kEcamRootPort, 0x1000) || !cfg_.map_io(kEcamSSD, 0x1000) || !parf_.map_io(0x01bf8000ULL, 0x2000))) return -9;
+    IOLog("[x1e-nvme] link sleep %d -> %d\n", link_.level, level);
+    flush_klog(false);
+    IOLockLock(io_lock_);           // no command is running while the link changes
+    const int r = link_.set(rp_, cfg_, parf_, level);
+    const uint32_t ready = bar_.r32(kCSTS);
+    IOLockUnlock(io_lock_);
+    IOLog("[x1e-nvme] link sleep result %d, CSTS=%#x, before: ctl %#x/%#x sub %#x/%#x parf %#x cap %#x/%#x\n", r, ready, link_.rpCtl0,
+          link_.epCtl0, link_.rpSub0, link_.epSub0, link_.parf0, link_.rpLink, link_.epLink);
+    return r;
+}
+
+int
+X1ENVMeBlock::describe(char *buf, size_t n)
+{
+    int k = snprintf(buf, n, "states=%d/%s link=%d reads=%llu writes=%llu", apst_states_, apst_on_ ? "on" : "off", link_.level,
+                     read_ops_, write_ops_);
+    if (rp_.base && link_.known && k > 0 && (size_t)k < n) {
+        k += snprintf(buf + k, n - (size_t)k, " ctl=%#x/%#x sub0=%#x/%#x L1=%u L1.1=%u L1.2=%u", rp_.r32(link_.rpCap + 0x10u), cfg_.r32(link_.epCap + 0x10u),
+                      link_.rpSub0, link_.epSub0, parf_.r32(linkpower::kParfCntL1), parf_.r32(linkpower::kParfCntL11), parf_.r32(linkpower::kParfCntL12));
+    }
+    return k;
+}
+
+static int ssdSleepSysctl(struct sysctl_oid *oidp, void *, int what, struct sysctl_req *req)
+{
+    X1ENVMeBlock *b = X1ENVMeBlock::instance();
+    if (!b) return ENXIO;
+    int v = what ? b->linkLevel() : (b->apstOn() ? 1 : 0);
+    const int error = sysctl_handle_int(oidp, &v, 0, req);
+    if (error || !req->newptr) return error;
+    if (v < 0 || v > (what ? 2 : 1)) return EINVAL;
+    return (what ? b->setLink(v) : b->setApst(v != 0)) < 0 ? EIO : 0;
+}
+static int ssdPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    X1ENVMeBlock *b = X1ENVMeBlock::instance();
+    if (!b) return ENXIO;
+    char text[320];
+    b->describe(text, sizeof(text));
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_debug);
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_apst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, ssdSleepSysctl, "I", "SSD sleep states: 0 off, 1 on");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1, ssdSleepSysctl, "I", "SSD link sleep: 0 off, 1 L1, 2 L1 substates");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, ssdPowerSysctl, "A", "SSD power facts");
+
 bool
 X1ENVMeBlock::adopt_controller()
 {
@@ -544,6 +649,10 @@ X1ENVMeBlock::adopt_controller()
         copy_trimmed(product_, sizeof(product_), id + 24, 40);
         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
     }
+
+    apst_states_ = linkpower::apstTable(static_cast<const uint8_t *>(ident.va), apst_, 100000u);
+    IOLog("[x1e-nvme] power states=%u apsta=%u usable sleep states=%d\n", static_cast<const uint8_t *>(ident.va)[263] + 1u,
+          static_cast<const uint8_t *>(ident.va)[265], apst_states_);
 
     // Identify Namespace 1
     {
@@ -894,7 +1003,12 @@ X1ENVMeBlock::start(IOService *provider)
     if (!io_lock_ || !adopt_controller()) {
         return false;
     }
+    if (!s_instance_) s_instance_ = this;
     setup_klog_ring();
+    registerPrioritySleepWakeInterest(&X1ENVMeBlock::powerInterest, this, nullptr);
+    sysctl_register_oid(&sysctl__debug_x1e_nvme_apst);
+    sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm);
+    sysctl_register_oid(&sysctl__debug_x1e_nvme_power);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
