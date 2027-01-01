@@ -1,0 +1,32 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: trim heavy unused BSD_DEV debug features (pgo/vnguard/ucoredump)
+
+Trim three heavy DEVELOPMENT-only BSD features from BCM2837's BSD_DEV profile
+that Apple's own BSD_RELEASE already disables (zero exported kext KPI drift;
+internal struct fileglob aligns with BSD_RELEASE so clean $OBJDIR or
+bsd/${KCONF}/Makefile regeneration is required when toggling):
+- pgo (bsd/pgo/profile_runtime.c optional pgo)
+- config_vnguard (CONFIG_VNGUARD VFS vnode guard hooks)
+- config_ucoredump (via expanding BSD_EXTRAS_DEV while keeping config_coredump
+  so bsd/kern/kern_core.c still supplies process_cpu_type/process_cpu_subtype
+  for DEVELOPMENT osfmk/kdp/processor_core.c)
+
+Preserves:
+- DEVELOPMENT (all debug.* sysctls, pmap_ppl_disable, full printf/kprintf strings)
+- !secure_kernel (all X1E and stock boot-arg tunables remain writable)
+- config_coredump (required by DEVELOPMENT MACH_KDP processor_core.c link)
+- mockfs (FILESYS_DEV), config_volfs (0042), rosetta, config_netboot, config_imgsrc_access
+- 0-fuzz stacking whether 0043-x1e-dev-no-assertions.patch is applied or
+  omitted: KERNEL_DEV (line 27) is intentionally untouched so toggling 0043
+  never causes a patch conflict on config_xnupost.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,5 +33,5 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+-#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access rosetta config_coredump ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
