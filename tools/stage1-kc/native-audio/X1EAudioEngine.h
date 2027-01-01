@@ -26,12 +26,16 @@
 #include <stdint.h>
 #include <string.h>
 #include "X1EAudioPeriods.h"
+#include "X1EBootChimeWav.h"
 #include "X1ESoundWireDout.h"
 #include "X1ESpeakerRecovery.h"
 #include "X1EWsaSupply.h"
 #include "../native-display/X1EPlatformShared.h"
 
 extern "C" {
+int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
+int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+void x1e_adsp_fw_close(void *handle);
 #include "X1EGpr.h"
 #include "X1EAudioReach.h"
 #include "X1EAudioAbi.h"
@@ -399,6 +403,11 @@ struct EngineState {
     uint32_t periodErrors = 0;
     bool toneMode = false;
     uint32_t tonePhase = 0;
+    const uint8_t *chimePcm = nullptr;
+    uint32_t chimeFrames = 0u;
+    uint32_t chimeCursor = 0u;
+    uint16_t chimeChannels = 0u;
+    bool     chimeBuiltin = false;
 };
 
 static EngineState gEng;
@@ -1533,7 +1542,12 @@ static bool submitPlayPeriod(uint64_t n)
     const uint32_t head = (kRingFrames - at < kPeriodFrames) ? (kRingFrames - at) : kPeriodFrames;
     int16_t *dst = reinterpret_cast<int16_t *>(gEng.dmaVa + slot * kDspOutPeriodBytes);
     const uint32_t mask = __atomic_load_n(&gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu;
-    if (gEng.toneMode) {
+    if (gEng.chimePcm) {
+        (void)x1e_boot_chime::renderChimePeriod(gEng.chimePcm, gEng.chimeFrames, gEng.chimeChannels,
+                                                gEng.chimeCursor, dst, kPeriodFrames, mask);
+    } else if (gEng.chimeBuiltin) {
+        (void)x1e_boot_chime::renderBuiltinChimePeriod(gEng.chimeCursor, dst, kPeriodFrames, mask);
+    } else if (gEng.toneMode) {
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const int16_t s = kSafeSine64[(gEng.tonePhase++) & 63u];
             dst[4u * i + 0u] = (mask & 1u) ? s : 0; // WSA0 Ch1: Left Woofer
@@ -1920,6 +1934,120 @@ static bool runStepGraphsAndServe()
         }
         gEng.toneMode = false;
         stopOutputPath();
+    } else if (gEng.spkGraphOk && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
+        static constexpr const char *kChimePath    = "/private/var/firmware/x1e/chime.wav";
+        static constexpr const char *kChimeOffPath = "/private/var/firmware/x1e/chime.off";
+        /* Upstream opt-in policy:
+         * - x1e-chime=0 or chime.off present -> always silent
+         * - x1e-chime=1 -> play custom chime.wav if valid, else built-in fixed-point chord fallback
+         * - boot-arg omitted (default) -> play only if /private/var/firmware/x1e/chime.wav is installed */
+        uint32_t chimeArg = 0u;
+        const bool hasChimeArg = PE_parse_boot_argn("x1e-chime", &chimeArg, sizeof(chimeArg));
+        const bool allowBuiltin = hasChimeArg && chimeArg != 0u;
+        bool muted = hasChimeArg && chimeArg == 0u;
+        if (muted) {
+            IOLog("X1EAudio: boot chime disabled (x1e-chime=0)\n");
+        } else {
+            void *offVh = nullptr;
+            uint64_t offSz = 0u;
+            const int offRc = x1e_adsp_fw_open(kChimeOffPath, &offVh, &offSz);
+            if (offVh) x1e_adsp_fw_close(offVh);
+            /* x1e_adsp_fw_open returns EFTYPE for 0-byte regular files (e.g. `touch chime.off`). */
+            if (offRc == 0 || offRc == EFTYPE) {
+                muted = true;
+                IOLog("X1EAudio: boot chime disabled (%s present)\n", kChimeOffPath);
+            }
+        }
+        if (!muted) {
+            uint8_t *raw = nullptr;
+            uint32_t allocSz = 0u;
+            x1e_boot_chime::ChimeWavInfo wav{};
+            bool useWav = false;
+            void *vh = nullptr;
+            uint64_t fsz = 0u;
+            if (x1e_adsp_fw_open(kChimePath, &vh, &fsz) == 0 && vh) {
+                if (fsz < 44u || fsz > x1e_boot_chime::kChimeMaxFileBytes) {
+                    IOLog("X1EAudio: boot chime %s ignored (size=%llu out of range 44..%u)%s\n",
+                          kChimePath, (unsigned long long)fsz, x1e_boot_chime::kChimeMaxFileBytes,
+                          allowBuiltin ? ", using built-in fallback" : "");
+                } else {
+                    allocSz = static_cast<uint32_t>(fsz);
+                    raw = reinterpret_cast<uint8_t *>(IOMallocData(allocSz));
+                    if (raw) {
+                        if (x1e_adsp_fw_read(vh, 0u, raw, allocSz) == 0 &&
+                            x1e_boot_chime::parseChimeWav(raw, allocSz, wav)) {
+                            useWav = true;
+                        } else {
+                            IOLog("X1EAudio: boot chime %s ignored (invalid/unsupported WAV, need 48kHz 16-bit PCM)%s\n",
+                                  kChimePath, allowBuiltin ? ", using built-in fallback" : "");
+                            IOFreeData(raw, allocSz);
+                            raw = nullptr;
+                            allocSz = 0u;
+                        }
+                    } else {
+                        IOLog("X1EAudio: boot chime %s ignored (IOMallocData %u failed)%s\n",
+                              kChimePath, allocSz, allowBuiltin ? ", using built-in fallback" : "");
+                    }
+                }
+                x1e_adsp_fw_close(vh);
+                vh = nullptr;
+            }
+            if (useWav || allowBuiltin) {
+                const uint32_t totalFrames = useWav ? wav.totalFrames : x1e_boot_chime::kBuiltinChimeFrames;
+                const uint16_t channels    = useWav ? wav.channels : 2u;
+                /* Prime DSP and enable WSA8845 PAs on digital silence FIRST (chimePcm == nullptr && !chimeBuiltin),
+                 * so frame 0 + full anti-pop fade-in enter already-enabled PAs cleanly. */
+                startOutputPath();
+                if (gEng.spkRunning) {
+                    gEng.chimePcm      = useWav ? (raw + wav.dataOffset) : nullptr;
+                    gEng.chimeBuiltin  = !useWav;
+                    gEng.chimeFrames   = totalFrames;
+                    gEng.chimeChannels = channels;
+                    gEng.chimeCursor   = 0u;
+                    const uint64_t durMs = (uint64_t(totalFrames) * 1000ULL) / x1e_boot_chime::kChimeSampleRate;
+                    const uint64_t deadlineMs = nowMs() + durMs + 1000ULL;
+                    bool draining = false;
+                    uint32_t drainTargetDone = 0u;
+                    bool completed = false;
+                    while (nowMs() < deadlineMs && gEng.spkRunning && x1eAudioGlinkIsUp() &&
+                           !gEng.badPlaybackPeriod && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
+                        X1EArAnswer answer;
+                        if (popAnswer(answer, 20u))
+                            handlePeriodAnswer(answer);
+                        fillPeriods();
+                        if (!draining && gEng.chimeCursor >= gEng.chimeFrames) {
+                            draining = true;
+                            drainTargetDone = gEng.writeSent + 1u; /* wait for last chime period + 1 silent tail */
+                        }
+                        if (draining && static_cast<int32_t>(gEng.writeDone - drainTargetDone) >= 0) {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    const uint32_t playedFrames = gEng.chimeCursor;
+                    gEng.chimePcm = nullptr;
+                    gEng.chimeBuiltin = false;
+                    gEng.chimeFrames = 0u;
+                    gEng.chimeCursor = 0u;
+                    gEng.chimeChannels = 0u;
+                    stopOutputPath();
+                    IOLog("X1EAudio: boot chime %s (%s, %u/%u frames, %u ch, %llu ms)\n",
+                          completed ? "played" : "interrupted", useWav ? "wav" : "builtin",
+                          playedFrames, totalFrames, channels, (unsigned long long)durMs);
+                } else {
+                    IOLog("X1EAudio: boot chime skipped (%s, startOutputPath failed, err=%d)\n",
+                          useWav ? "wav" : "builtin", gEng.lastErr);
+                }
+                /* Never let a boot-chime start/stop hiccup leave CoreAudio HAL fenced or rejected. */
+                gEng.outputRejected = false;
+                if (gEng.outputFenced)
+                    (void)resetSpeakerAmps();
+            }
+            if (raw) {
+                IOFreeData(raw, allocSz);
+                raw = nullptr;
+            }
+        }
     }
     if (gEng.micGraphOk && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
         startInputPath();
