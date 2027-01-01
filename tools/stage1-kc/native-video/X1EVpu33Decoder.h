@@ -882,6 +882,7 @@ static void decCloseLocked(uint32_t slot)
         s.freeBuffers();
         s.stage = DecStage::Closed;
         IOLog("[x1e-vpu33] DEC closed slot=%u sid=%#x ebd=%u fbd=%u\n", slot, s.sid, s.ebdCount, s.fbdCount);
+        scheduleIdleCollapseLocked();
     } else {
         s.quarantined = true;
         s.stage = DecStage::Faulted;
@@ -898,6 +899,7 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
         cfg.activeW > cfg.codedW || cfg.activeH > cfg.codedH || !validDepth) {
         return -22;
     }
+    cancelIdleCollapseLocked();
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
     if (gVpu.sysErrCode != 0u) {

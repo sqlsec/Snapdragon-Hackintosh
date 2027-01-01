@@ -23,6 +23,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -31,6 +33,7 @@
 #include "../native-display/QcomScm.h"
 #include "../native-display/X1EPlatformShared.h"
 #include "X1EVpu33Hfi.h"
+#include "X1EVpuIdlePolicy.h"
 
 extern "C" {
 int  x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
@@ -235,6 +238,15 @@ struct EngineState {
     volatile uint32_t sysErrCode = 0u;
     uint32_t          resetCount = 0u;
     uint32_t          consecResetFail = 0u;
+    thread_call_t     idleCall = nullptr;
+    uint32_t          idleTimeoutMs = 0u;
+    bool              idleBootParsed = false;
+    bool              idleTripped = false;
+    bool              wasIdleCollapsed = false;
+    uint64_t          idleSinceMs = 0ULL;
+    uint32_t          idleCollapseCount = 0u;
+    uint32_t          idleCollapseFails = 0u;
+    uint32_t          idleRewakeFails = 0u;
     uint8_t           sampleHdr[24] = {};
     char              fwVersion[96] = {};
     char              detail[192]   = {};
@@ -1845,20 +1857,31 @@ static int enableSwOnAndSysInitLocked()
 static int ensureReadyLocked()
 {
     if (gVpu.sysReady) return 0;
+    const bool coldRewake = gVpu.wasIdleCollapsed;
+    int rc = 0;
     if (!bringUpClocksWithFallback()) {
         setFail(5, -5, "clocks/GDSCs bring-up failed");
-        return -5;
-    }
-    if (!setupAppsSmmu()) {
+        rc = -5;
+    } else if (!setupAppsSmmu()) {
         setFail(8, -12, "APPS SMMU setup failed");
-        return -12;
+        rc = -12;
+    } else {
+        /* Map HFI UC region before PAS_AUTH_AND_RESET(9) to match Linux qcom_iris_core_init */
+        rc = allocAndInitUcRegionLocked();
+        if (rc == 0) rc = loadAndAuthFirmwareLocked();
+        if (rc == 0) rc = enableSwOnAndSysInitLocked();
     }
-    /* Map HFI UC region before PAS_AUTH_AND_RESET(9) to match Linux qcom_iris_core_init */
-    int rc = allocAndInitUcRegionLocked();
-    if (rc != 0) return rc;
-    rc = loadAndAuthFirmwareLocked();
-    if (rc != 0) return rc;
-    return enableSwOnAndSysInitLocked();
+    if (rc == 0) {
+        gVpu.wasIdleCollapsed = false;
+    } else if (coldRewake) {
+        gVpu.idleRewakeFails++;
+        if (x1e_vpu_should_trip(gVpu.idleCollapseFails, gVpu.idleRewakeFails)) {
+            gVpu.idleTripped = true;
+            gVpu.idleTimeoutMs = X1E_VPU_IDLE_OFF_DISABLED;
+            IOLog("[x1e-vpu33] idle-off circuit breaker tripped after cold re-wake fail rc=%d\n", rc);
+        }
+    }
+    return rc;
 }
 
 /* =========================================================================
@@ -1966,6 +1989,8 @@ static void dumpHfiDiagLocked(const char *tag)
 }
 
 static int resetVpuHardwareLocked(bool force);
+static void cancelIdleCollapseLocked();
+static void scheduleIdleCollapseLocked();
 
 static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
                              uint32_t bitrate, uint32_t qpInit, uint32_t qpMin,
@@ -1974,6 +1999,7 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
 {
     if (width < 128u || width > 4096u || height < 128u || height > 2176u ||
         ((width | height) & 1u)) return -22;
+    cancelIdleCollapseLocked();
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
     if (gVpu.sysErrCode != 0u) {
@@ -2250,6 +2276,7 @@ static void closeSessionLocked(uint32_t slot)
     retireSessionLocked(s);
     if (s.quarantined) return;
     IOLog("[x1e-vpu33] Session closed slot=%u sid=%#x frames=%u\n", slot, s.sessionId, s.framesOut);
+    scheduleIdleCollapseLocked();
 }
 
 /* Encode one NV12 frame already copied (or copied here) into slot's RAW buffer.
@@ -2649,6 +2676,160 @@ static int resetVpuHardwareLocked(bool force)
     return rc;
 }
 
+static void countVpuSessionsLocked(uint32_t &activeEnc, uint32_t &activeDec, uint32_t &quarantined)
+{
+    activeEnc = 0u;
+    activeDec = 0u;
+    quarantined = 0u;
+    for (uint32_t i = 0; i < kMaxSessions; ++i) {
+        if (gVpu.sess[i].active) ++activeEnc;
+        if (gVpu.sess[i].quarantined) ++quarantined;
+    }
+    for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+        if (!gDecSess[i]) continue;
+        if (gDecSess[i]->active) ++activeDec;
+        if (gDecSess[i]->quarantined) ++quarantined;
+    }
+}
+
+static void cancelIdleCollapseLocked()
+{
+    gVpu.idleSinceMs = 0ULL;
+    if (gVpu.idleCall)
+        (void)thread_call_cancel(gVpu.idleCall);
+}
+
+static int collapseVpuToIdleLocked(bool manual)
+{
+    uint32_t activeEnc = 0u, activeDec = 0u, quarantined = 0u;
+    countVpuSessionsLocked(activeEnc, activeDec, quarantined);
+    if (!gVpu.sysReady)
+        return 0;
+    if (!x1e_vpu_can_collapse_now(gVpu.sysReady, activeEnc, activeDec, quarantined))
+        return -16; /* EBUSY */
+
+    for (uint32_t i = 0; i < EngineState::kMaxMailboxes; ++i) {
+        gVpu.mboxes[i].inUse = false;
+        gVpu.mboxes[i].sid   = 0u;
+        gVpu.mboxes[i].head  = 0u;
+        gVpu.mboxes[i].tail  = 0u;
+        gVpu.mboxes[i].count = 0u;
+    }
+
+    uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
+    const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
+    IODelay(2000);
+
+    /*
+     * powerOffVpuLocked() has already disabled clocks/GDSCs; mark hardware
+     * state dirty unconditionally so any subsequent access MUST go through
+     * ensureReadyLocked() instead of touching unclocked VPU MMIO.
+     */
+    gVpu.clocksUp    = false;
+    gVpu.ctrlInited  = false;
+    gVpu.fwBooted    = false;
+    gVpu.sysReady    = false;
+    gVpu.ctrlStatus  = 0u;
+    gVpu.mvs0Mhz     = 0u;
+    gVpu.idleSinceMs = 0ULL;
+
+    if (gVpu.fwAuthed) {
+        if (!collapsedOk) {
+            gVpu.stage = -5;
+            gVpu.lastErr = -5;
+            gVpu.idleCollapseFails++;
+            if (x1e_vpu_should_trip(gVpu.idleCollapseFails, gVpu.idleRewakeFails)) {
+                gVpu.idleTripped = true;
+                gVpu.idleTimeoutMs = X1E_VPU_IDLE_OFF_DISABLED;
+            }
+            strlcpy(gVpu.detail, "IDLE-OFF-ABORT", sizeof(gVpu.detail));
+            IOLog("[x1e-vpu33] idle-off ABORT PAS_SHUTDOWN: GDSCs not collapsed mvs0c=%#x mvs0=%#x trip=%d\n",
+                  mvs0cGdsc, mvs0Gdsc, gVpu.idleTripped ? 1 : 0);
+            return -5;
+        }
+        ScmResult rShut = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN,
+                                   qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+                                   X1E_VPU33_PAS_ID, 0, 0, 0);
+        IODelay(5000);
+        if (rShut.x0 != 0) {
+            gVpu.stage = -5;
+            gVpu.lastErr = -5;
+            gVpu.idleCollapseFails++;
+            if (x1e_vpu_should_trip(gVpu.idleCollapseFails, gVpu.idleRewakeFails)) {
+                gVpu.idleTripped = true;
+                gVpu.idleTimeoutMs = X1E_VPU_IDLE_OFF_DISABLED;
+            }
+            strlcpy(gVpu.detail, "IDLE-OFF-PAS-FAIL", sizeof(gVpu.detail));
+            IOLog("[x1e-vpu33] idle-off PAS_SHUTDOWN failed x0=%lld trip=%d\n",
+                  (long long)rShut.x0, gVpu.idleTripped ? 1 : 0);
+            return -5;
+        }
+    }
+
+    gVpu.fwAuthed   = false;
+    gVpu.sysErrCode = 0u;
+    gVpu.stage      = 0;
+    gVpu.wasIdleCollapsed = true;
+
+    if (gVpu.ucMapped) {
+        x1e_hfi_queues_init(&gVpu.qctx);
+        cacheCleanRange(gVpu.queueBuf.va, X1E_HFI_UC_REGION_BYTES);
+    }
+
+    gVpu.idleCollapseCount++;
+    strlcpy(gVpu.detail, "IDLE-OFF", sizeof(gVpu.detail));
+    IOLog("[x1e-vpu33] idle GDSC power-off complete (manual=%d count=%u mvs0c=%#x mvs0=%#x)\n",
+          manual ? 1 : 0, gVpu.idleCollapseCount, mvs0cGdsc, mvs0Gdsc);
+    return 0;
+}
+
+static void vpuIdleTimerCb(thread_call_param_t, thread_call_param_t)
+{
+    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p || !p->lock) return;
+    IOLockLock(p->lock);
+    uint32_t activeEnc = 0u, activeDec = 0u, quarantined = 0u;
+    countVpuSessionsLocked(activeEnc, activeDec, quarantined);
+    x1e_vpu_idle_input_t in{};
+    in.idle_timeout_ms      = gVpu.idleTimeoutMs;
+    in.sys_ready            = gVpu.sysReady;
+    in.circuit_tripped      = gVpu.idleTripped;
+    in.active_enc_sessions  = activeEnc;
+    in.active_dec_sessions  = activeDec;
+    in.quarantined_sessions = quarantined;
+    in.now_ms               = nowUs() / 1000ULL;
+    in.idle_since_ms        = gVpu.idleSinceMs;
+    if (x1e_vpu_should_collapse(&in)) {
+        (void)collapseVpuToIdleLocked(false);
+    }
+    IOLockUnlock(p->lock);
+}
+
+static void scheduleIdleCollapseLocked()
+{
+    if (!gVpu.idleBootParsed) {
+        gVpu.idleBootParsed = true;
+        uint32_t argMs = 0u;
+        if (PE_parse_boot_argn("x1e-vpu-idle-ms", &argMs, sizeof(argMs)))
+            gVpu.idleTimeoutMs = x1e_vpu_sanitize_idle_ms(argMs);
+    }
+    if (gVpu.idleTimeoutMs == 0u || !gVpu.sysReady || gVpu.idleTripped)
+        return;
+    uint32_t activeEnc = 0u, activeDec = 0u, quarantined = 0u;
+    countVpuSessionsLocked(activeEnc, activeDec, quarantined);
+    if (activeEnc != 0u || activeDec != 0u || quarantined != 0u)
+        return;
+    gVpu.idleSinceMs = nowUs() / 1000ULL;
+    if (gVpu.idleSinceMs == 0ULL) gVpu.idleSinceMs = 1ULL;
+    if (!gVpu.idleCall)
+        gVpu.idleCall = thread_call_allocate(vpuIdleTimerCb, nullptr);
+    if (gVpu.idleCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(gVpu.idleTimeoutMs, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gVpu.idleCall, dl);
+    }
+}
+
 /* =========================================================================
  * Public APIs (called from X1EGopDisplay sysctls & X1EVideoParavirt host UC)
  * ========================================================================= */
@@ -2710,7 +2891,22 @@ static inline int handleSysctlCtrl(int32_t cmd)
         if (rc == 0) rc = runDecSelfTestLocked(false);
         if (rc == 0) rc = runDecSelfTestLocked(true);
     } else if (cmd == 99) {
+        cancelIdleCollapseLocked();
         rc = resetVpuHardwareLocked(true);
+    } else if (cmd == 100) {
+        gVpu.idleBootParsed = true;
+        gVpu.idleTimeoutMs = X1E_VPU_IDLE_OFF_DISABLED;
+        cancelIdleCollapseLocked();
+    } else if (cmd == 101) {
+        gVpu.idleBootParsed = true;
+        gVpu.idleTripped = false;
+        gVpu.idleCollapseFails = 0u;
+        gVpu.idleRewakeFails = 0u;
+        gVpu.idleTimeoutMs = X1E_VPU_IDLE_DEFAULT_ON_MS;
+        scheduleIdleCollapseLocked();
+    } else if (cmd == 102) {
+        cancelIdleCollapseLocked();
+        rc = collapseVpuToIdleLocked(true);
     } else if (cmd == 0) {
         for (uint32_t i = 0; i < kMaxSessions; ++i)
             closeSessionLocked(i);
@@ -2734,12 +2930,14 @@ static inline void formatStatus(char *buf, size_t cap)
     const uint64_t f = p->encFrames;
     const uint32_t avgUs = f ? static_cast<uint32_t>(p->encTotalUs / f) : 0u;
     snprintf(buf, cap,
-             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u [%s]",
+             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u idleMs=%u idleOff=%u idleFail=%u idleTrip=%u [%s]",
              p->stage, p->lastErr, p->smmuBank, p->mvs0Mhz, p->ctrlStatus, p->sysErrCode,
              __atomic_load_n(&p->resetCount, __ATOMIC_RELAXED),
              p->fwVersion[0] ? p->fwVersion : "-",
              (unsigned long long)f, avgUs, p->lastEncUs, p->lastEncSz,
              p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk,
+             p->idleTimeoutMs, p->idleCollapseCount, p->idleCollapseFails,
+             p->idleTripped ? 1u : 0u,
              p->detail);
 }
 
