@@ -57,6 +57,7 @@
 #include "X1EAmbientLight.h"
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
+#include "X1EAdspAutoload.h"
 #include "X1EPlatformShared.h"
 #include "X1ECursorInteraction.h"
 #include "X1EIomfbSwapCompat.h"
@@ -4007,6 +4008,76 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas_status, CTLTYPE_STRING | CTLFLA
             nullptr, 0, x1eAdspPasStatusSysctl, "A",
             "X1E 5.12: ADSP PAS/SCM status, PAS_IS_SUPPORTED results, and SCM call trace");
 
+// Native kernel IOBSD-triggered ADSP firmware autoload (retires com.x1e.audio-enable.plist).
+// Never performs vnode_open or IOSleep inside start() or the IOService matching callback:
+// the matching callback only schedules an async kernel thread once via atomic CAS.
+static volatile uint32_t gX1EAdspAutoloadStarted = 0u;
+static IONotifier *gX1EAdspAutoloadNotifier = nullptr;
+static bool gX1EAdspAutoloadEnabled = true;
+
+static void x1eAdspAutoloadThread(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "x1e-adsp-autoload");
+    x1e_adsp_autoload::Config cfg{};
+    cfg.enabled = gX1EAdspAutoloadEnabled;
+    x1e_adsp_autoload::State st{};
+    const auto outcome = x1e_adsp_autoload::runAutoloadLoop(
+        cfg, EBUSY,
+        []() -> int32_t { return __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE); },
+        []() -> int32_t { return __atomic_load_n(&x1e_adsp_pas::gPas.running, __ATOMIC_ACQUIRE); },
+        []() -> int32_t { return x1e_adsp_pas::probeFirmwareReadable(); },
+        []() -> int32_t {
+            x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
+            return x1e_adsp_pas::triggerMode(2);
+        },
+        [](uint32_t ms) { IOSleep(ms); },
+        &st);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "outcome=%s attempts=%u probeRc=%d triggerRc=%d",
+             x1e_adsp_autoload::outcomeName(outcome), st.attempts, st.lastProbeRc, st.lastTriggerRc);
+    if (gX1EDisplay)
+        gX1EDisplay->setProperty("X1EAdspAutoload", msg);
+    IOLog("[x1e-adsp-autoload] %s\n", msg);
+}
+
+static bool x1eAdspAutoloadOnIobsd(void *, void *, IOService *, IONotifier *)
+{
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gX1EAdspAutoloadStarted, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return true;
+    thread_t thr = THREAD_NULL;
+    kern_return_t kr = kernel_thread_start(x1eAdspAutoloadThread, nullptr, &thr);
+    if (kr == KERN_SUCCESS) {
+        thread_deallocate(thr);
+    } else {
+        __atomic_store_n(&gX1EAdspAutoloadStarted, 0u, __ATOMIC_RELEASE);
+        IOLog("[x1e-adsp-autoload] kernel_thread_start failed: %#x\n", kr);
+    }
+    return true;
+}
+
+static void x1eArmAdspIobsdAutoload()
+{
+    uint32_t autoloadArg = 1u;
+    const bool hasArg = PE_parse_boot_argn("x1e-adsp-autoload", &autoloadArg, sizeof(autoloadArg));
+    gX1EAdspAutoloadEnabled = x1e_adsp_autoload::resolveEnabled(hasArg, autoloadArg);
+    if (!gX1EAdspAutoloadEnabled) {
+        if (gX1EDisplay)
+            gX1EDisplay->setProperty("X1EAdspAutoload", "outcome=disabled");
+        IOLog("[x1e-adsp-autoload] disabled by boot-arg x1e-adsp-autoload=0\n");
+        return;
+    }
+    if (gX1EAdspAutoloadNotifier)
+        return;
+    OSDictionary *matching = IOService::resourceMatching("IOBSD");
+    if (!matching)
+        return;
+    gX1EAdspAutoloadNotifier = IOService::addMatchingNotification(
+        gIOPublishNotification, matching, x1eAdspAutoloadOnIobsd, nullptr, nullptr, 0);
+    matching->release();
+}
+
 static int x1eSnsProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -5089,6 +5160,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         if (adspPas == 1u || adspPas == 2u) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
             IOLog("[x1e-adsp-pas] boot-init mode=%u rc=%d\n", adspPas, prc);
+        } else {
+            x1eArmAdspIobsdAutoload();
         }
     }
     {
@@ -5520,6 +5593,10 @@ void XnuDisplay::stop(IOService *provider)
             IOLockUnlock(gX1EEcLock);
             IOLockFree(gX1EEcLock);
             gX1EEcLock = nullptr;
+        }
+        if (gX1EAdspAutoloadNotifier) {
+            gX1EAdspAutoloadNotifier->remove();
+            gX1EAdspAutoloadNotifier = nullptr;
         }
         gX1EDisplay = nullptr;
     }
