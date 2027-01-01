@@ -20,6 +20,7 @@ enabled = true
 # Optional OV02C10 build only: append x1e-camera=3 to the chosen desktop entry to allow streaming.
 # x1e-camera-auto and x1e-camera-opts are bring-up diagnostics (default 0).
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
+# x1e-gl=1 lets OpenGL windows register their surfaces (accelerator connection types 0 and 0x20). Default 0.
 # x1e-gpu-raw (default 1): a submission waits for the other GPU ring to finish the shared pages it reads.
 # The wait is bounded and never rejects a submission. x1e-gpu-raw=0 turns it off for comparison.
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.

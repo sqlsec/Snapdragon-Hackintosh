@@ -43,6 +43,8 @@ private:
 	uint64_t fLastAllocBytes = 0xFFFFFFFFFFFFFFFFULL;
 };
 
+#include "X1EGlSurface.h"
+
 class X1EAcceleratorChild : public IOService {
 	OSDeclareDefaultStructors(X1EAcceleratorChild)
 };
@@ -123,6 +125,7 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	// The GPU bridge's user client (kexts/XnuDrm) hangs off this service: the sandbox's system-graphics rules let
 	// processes that draw open user clients of an IOAccelerator ((iokit-connection "IOAccelerator")), whatever their class.
 	setProperty("IOUserClientClass", "AGXDeviceUserClient");
+	glPrepare();
 	setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 	setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
 	setProperty("NativeSandboxGrantProcess", "*");
@@ -192,6 +195,8 @@ IOReturn XnuCpuMetalAccelerator::newUserClient(task_t owningTask, void *security
 		                                        reinterpret_cast<void *>(static_cast<uintptr_t>(type)),
 		                                        handler);
 	}
+	if ((type == 0u || type == 0x20u) && gGlTab && owningTask != kernel_task)
+		return glOpen(this, owningTask, securityID, type, properties, handler);
 	return IOService::newUserClient(owningTask, securityID, type, properties, handler);
 }
 
