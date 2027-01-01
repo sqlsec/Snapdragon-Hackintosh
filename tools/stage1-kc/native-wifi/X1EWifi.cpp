@@ -46,6 +46,7 @@ extern "C" {
 #include <sys/sysctl.h>
 #include <libkern/c++/OSString.h>
 #include "X1EWifiEthernet.h"
+#include "X1EWifiOffloadPolicy.h"
 #include "X1EWifiAwdl.h"
 
 // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
@@ -64,6 +65,9 @@ void x1e_a80211_driver_available(void);
 // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
+extern IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+extern IOReturn armcpu_spi_set_affinity(uint32_t intid, uint32_t logicalCpu) __attribute__((weak));
+extern uint64_t armcpu_spi_get_router(uint32_t intid) __attribute__((weak));
 extern void thread_yield_to_preemption(void);
 extern uint64_t thread_get_runtime_self(void);
 extern void thread_set_thread_name(thread_t th, const char *name);
@@ -114,9 +118,18 @@ struct Map {
 };
 
 Map gCfg, gDbi, gAtu, gBar;
+static_assert(x1e_wifi_offload::kNwCsumRxValid == NW_CSUM_RX_VALID, "NW_CSUM_RX_VALID mismatch");
+static_assert(x1e_wifi_offload::kNwCsumTxTcp4 == NW_CSUM_TX_TCP4, "NW_CSUM_TX_TCP4 mismatch");
+static_assert(x1e_wifi_offload::kNwCsumTxUdp4 == NW_CSUM_TX_UDP4, "NW_CSUM_TX_UDP4 mismatch");
+static_assert(x1e_wifi_offload::kNwCsumTxTcp6 == NW_CSUM_TX_TCP6, "NW_CSUM_TX_TCP6 mismatch");
+static_assert(x1e_wifi_offload::kNwCsumTxUdp6 == NW_CSUM_TX_UDP6, "NW_CSUM_TX_UDP6 mismatch");
 // W7: quiet defaults (x1e-wifi-debug=1 / x1e-wifi-trace=1 / x1e-wifi-linkwatch=1 re-enable W4 diagnostics).
 // W9: x1e-wifi-irq=1 (default) enables real GIC SPI 141 interrupt delivery after nw_wifi_start(); 0 forces 1 ms polling.
 uint32_t gDebug = 0, gDmaFlush = 0, gTrace = 0, gLinkWatch = 0, gWantIrq = 1, gBufPoolMib = 16;
+uint16_t gWifiPciMrrs = static_cast<uint16_t>(x1e_wifi_offload::kDefaultPciMrrs);
+uint32_t gWifiIrqCpu = x1e_wifi_offload::kDefaultWifiIrqCpu;
+uint32_t gWifiIrqCpuApplied = 0u;
+volatile uint32_t gWifiDriverReady = 0u;
 uint32_t gTxQueueMax = 1024, gTxQueueKb = 2048;
 IOSimpleLock *gCfgLock = nullptr;
 
@@ -619,10 +632,28 @@ void msiAttach()
     }
     const IOReturn rc = armcpu_spi_attach(32u + kWifiMsiSpi, false, msiIrq, nullptr, &gMsiReadback, &gMsiRouter);
     if (rc == kIOReturnSuccess) {
+        gWifiIrqCpuApplied = 0u;
+        if (gWifiIrqCpu != 0u && armcpu_spi_set_affinity != nullptr) {
+            (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, false);
+            const IOReturn affRc = armcpu_spi_set_affinity(32u + kWifiMsiSpi, gWifiIrqCpu);
+            if (affRc == kIOReturnSuccess) {
+                gWifiIrqCpuApplied = gWifiIrqCpu;
+                if (armcpu_spi_get_router != nullptr)
+                    gMsiRouter = armcpu_spi_get_router(32u + kWifiMsiSpi);
+                xlog("MSI IRQ affinity routed: SPI %u (INTID %u) -> CPU %u router=%#llx\n",
+                     kWifiMsiSpi, 32u + kWifiMsiSpi, gWifiIrqCpu,
+                     static_cast<unsigned long long>(gMsiRouter));
+            } else {
+                xlog("MSI IRQ affinity CPU %u unavailable (rc=%#x), staying on CPU 0\n",
+                     gWifiIrqCpu, affRc);
+            }
+            (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, true);
+        }
         __atomic_store_n(&gMsiAttached, true, __ATOMIC_RELEASE);
         nw_wifi_irq_mode(1);
-        xlog("MSI IRQ attached: SPI %u (INTID %u) rb=%#x router=%#llx\n",
-             kWifiMsiSpi, 32u + kWifiMsiSpi, gMsiReadback, static_cast<unsigned long long>(gMsiRouter));
+        xlog("MSI IRQ attached: SPI %u (INTID %u) cpu=%u rb=%#x router=%#llx\n",
+             kWifiMsiSpi, 32u + kWifiMsiSpi, gWifiIrqCpuApplied, gMsiReadback,
+             static_cast<unsigned long long>(gMsiRouter));
     } else {
         __atomic_store_n(&gMsiAttached, false, __ATOMIC_RELEASE);
         nw_wifi_irq_mode(0);
@@ -741,16 +772,40 @@ void evScanDone()
 }
 // W5: en0 attachment (filled by ethAttach further down).
 extern X1EWifiEthernetOps gEth;
+extern x1e_wifi_offload::X1EWifiOffloadOps gEthOffload;
 extern volatile bool gEthAttached;
+extern volatile bool gEthOffloadAttached;
+volatile uint64_t gLastReportedLinkBps = 0ULL;
+void notifyLinkSpeed(const nw_wifi_status &st)
+{
+    const uint64_t bps = x1e_wifi_offload::computeLinkSpeedBps(st.state == NW_STA_UP, st.tx_rate_100kbps);
+    const uint64_t prev = __atomic_load_n(&gLastReportedLinkBps, __ATOMIC_RELAXED);
+    if (bps != prev && gEthOffloadAttached && gEthOffload.linkSpeed) {
+        __atomic_store_n(&gLastReportedLinkBps, bps, __ATOMIC_RELEASE);
+        gEthOffload.linkSpeed(bps);
+    }
+}
 void evConnectDone(int r)
 {
     xlog("connect done: %d (%s)\n", r, r == NW_RES_OK ? "port authorized, en0 link up" : "failed");
     x1e_a80211_connect_done(r); // en0's link and airportd's events (X1EApple80211.cpp)
+    nw_wifi_status st = {};
+    nw_wifi_status_get(&st);
+    notifyLinkSpeed(st);
 }
 void evLinkLost(int r)
 {
     xlog("link lost: reason %d\n", r);
     x1e_a80211_link_lost(r);
+    nw_wifi_status downSt = {};
+    downSt.state = NW_STA_IDLE;
+    notifyLinkSpeed(downSt);
+}
+void evLinkUpdate(const nw_wifi_status *st)
+{
+    x1e_a80211_link_update(st);
+    if (st)
+        notifyLinkSpeed(*st);
 }
 uint32_t gRxCount = 0;
 void evRx(const uint8_t *eth, size_t len)
@@ -764,6 +819,15 @@ void evRxPacket(void *context, size_t len, nw_packet_reader reader)
     gRxCount++;
     if (gEthAttached && gEth.inputPacket)
         gEth.inputPacket(context, len, reader);
+}
+void evRxPacketEx(void *context, size_t len, nw_packet_reader reader, uint32_t csumFlags)
+{
+    gRxCount++;
+    if (gEthOffloadAttached && gEthOffload.inputPacketEx) {
+        gEthOffload.inputPacketEx(context, len, reader, csumFlags);
+    } else if (gEthAttached && gEth.inputPacket) {
+        gEth.inputPacket(context, len, reader);
+    }
 }
 void evRxFlush()
 {
@@ -844,7 +908,7 @@ namespace {
 // Pattern from UniXNU sheng WifiProbe.cpp msiWait / sheng_wifi_wake (BSD-2-Clause-Patent, Copyright (c) 2026, UniXNU
 // contributors).
 volatile uint32_t gWake = 0;
-volatile uint64_t gWakeCalls = 0, gWakeSkipped = 0, gEthTxRefused = 0;
+volatile uint64_t gWakeCalls = 0, gWakeSkipped = 0, gTxWakeCoalesced = 0, gEthTxRefused = 0;
 void wifiWake()
 {
     if (!__atomic_exchange_n(&gWake, 1u, __ATOMIC_ACQ_REL)) {
@@ -1117,7 +1181,9 @@ nw_control_transport gCtl;
 // Received frames go to en0 from the worker thread (nw_wifi_step -> evRx); en0's output queues frames for the worker
 // with nw_wifi_tx_packet (the mbuf is read once, straight into the skb, then freed on the worker).
 X1EWifiEthernetOps gEth = {};
+x1e_wifi_offload::X1EWifiOffloadOps gEthOffload = {};
 volatile bool gEthAttached = false;
+volatile bool gEthOffloadAttached = false;
 bool gEthAddressSet = false;
 int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
 {
@@ -1130,15 +1196,24 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
     return mbuf_copydata(m, offset, length, destination) ? -5 : 0;
 }
 void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
-int ethOutput(mbuf_t packet)
+int ethOutputEx(mbuf_t packet, uint32_t csumFlags)
 {
     const size_t length = mbuf_pkthdr_len(packet);
-    const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
-    if (!r)
-        wifiWake();
-    else
+    int wakeNeeded = 0;
+    const int r = nw_wifi_tx_packet_ex(packet, length, ethMbufRead, ethMbufRelease, csumFlags, &wakeNeeded);
+    if (!r) {
+        if (x1e_wifi_offload::shouldWakeWorkerOnTx(r, wakeNeeded))
+            wifiWake();
+        else
+            __atomic_add_fetch(&gTxWakeCoalesced, 1ULL, __ATOMIC_RELAXED);
+    } else {
         __atomic_add_fetch(&gEthTxRefused, 1ULL, __ATOMIC_RELAXED);
+    }
     return r;
+}
+int ethOutput(mbuf_t packet)
+{
+    return ethOutputEx(packet, 0u);
 }
 // 4.32b: X1EEthernet never registers itself (only its IOEthernetInterface is registered), so 4.32a's
 // waitForMatchingService(serviceMatching("X1EEthernet")) found nothing: en0 kept its placeholder MAC and its always-up
@@ -1182,12 +1257,18 @@ void ethAttach()
     gEth.output = ethOutput;
     gEth.request = x1e_a80211_ioctl;
     gEth.kernelRequest = x1e_a80211_kernel;
+    gEthOffload = {};
+    gEthOffload.magic = x1e_wifi_offload::kOpsMagic;
+    gEthOffload.version = x1e_wifi_offload::kOpsVersion;
+    gEthOffload.outputEx = ethOutputEx;
     const OSSymbol *fn = OSSymbol::withCString(kX1EWifiAttachFunction);
-    IOReturn r = svc->callPlatformFunction(fn, false, &gEth, nullptr, nullptr, nullptr);
+    IOReturn r = svc->callPlatformFunction(fn, false, &gEth, &gEthOffload, nullptr, nullptr);
     OSSafeReleaseNULL(fn);
     svc->release();
     gEthAttached = r == kIOReturnSuccess && (gEth.input || gEth.inputPacket) && gEth.inputFlush && gEth.link && gEth.address;
-    xlog("en0: attach -> %#x (%s)\n", r, gEthAttached ? "Wi-Fi frames on en0" : "not attached");
+    gEthOffloadAttached = gEthAttached && gEthOffload.inputPacketEx && gEthOffload.linkSpeed;
+    xlog("en0: attach -> %#x (%s, offload=%u)\n", r,
+         gEthAttached ? "Wi-Fi frames on en0" : "not attached", gEthOffloadAttached ? 1u : 0u);
 }
 
 // ---------------------------------------------------------------- W5: unattended join
@@ -1252,10 +1333,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_supplicant, CTLTYPE_OPAQUE | CTLFLA
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
 
-// W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
+// W9/W10: non-root readable lazy telemetry snapshot (refreshed on-demand on worker thread when read).
 char gStatsText[2048] = "initializing\n";
 size_t gStatsLen = 13;
 IOSimpleLock *gStatsLock = nullptr;
+volatile uint32_t gStatsReqGen = 0u;
+volatile uint32_t gStatsDoneGen = 0u;
+volatile uint64_t gStatsLastRefreshMs = 0ULL;
+volatile bool gStatsHasSnapshot = false;
 
 int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -1263,6 +1348,19 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         return EPERM;
     if (!gStatsLock)
         return ENOENT;
+    const bool ready = __atomic_load_n(&gWifiDriverReady, __ATOMIC_ACQUIRE) != 0u;
+    const bool hasSnap = __atomic_load_n(&gStatsHasSnapshot, __ATOMIC_ACQUIRE);
+    const uint64_t lastMs = __atomic_load_n(&gStatsLastRefreshMs, __ATOMIC_ACQUIRE);
+    if (x1e_wifi_offload::shouldRefreshLazyStats(ready, false, hasSnap, pNowMs(), lastMs)) {
+        const uint32_t wantGen = __atomic_add_fetch(&gStatsReqGen, 1u, __ATOMIC_ACQ_REL);
+        wifiWake();
+        for (uint32_t waited = 0u; waited < 50u; waited += 2u) {
+            const uint32_t doneGen = __atomic_load_n(&gStatsDoneGen, __ATOMIC_ACQUIRE);
+            if (static_cast<int32_t>(doneGen - wantGen) >= 0)
+                break;
+            IOSleep(2);
+        }
+    }
     char copy[sizeof(gStatsText)];
     IOSimpleLockLock(gStatsLock);
     const size_t n = gStatsLen < sizeof(copy) ? gStatsLen : sizeof(copy);
@@ -1314,29 +1412,31 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
     const uint64_t txRefused = __atomic_load_n(&gEthTxRefused, __ATOMIC_RELAXED);
     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
+    const uint64_t txWakeCoalesced = __atomic_load_n(&gTxWakeCoalesced, __ATOMIC_RELAXED);
     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
     char buf[sizeof(gStatsText)];
     const int n = snprintf(
         buf, sizeof(buf),
-        "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu\n"
+        "irq: want=%u attached=%u cpu=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu mrrs=%u\n"
         "worker: active_permille=%llu cpu_ms=%llu step_ms=%llu max_step_us=%llu rounds=%llu yields=%llu frames_delta=%u irqs_delta=%llu\n"
-        "station: stage=%u state=%u freq=%u sig=%d rate_100kbps=%u scans=%u frames=%u bss=%u err=%d\n"
+        "station: stage=%u state=%u freq=%u sig=%d rate_100kbps=%u link_bps=%llu scans=%u frames=%u bss=%u err=%d\n"
         "reg: cc=%s hw=%u active=%u (2g=%u 5g=%u dfs=%u 6g=%u)\n"
         "link: %s\n"
         "dma: used_kb=%llu peak_kb=%llu total_kb=%llu fails=%llu\n"
         "buffers: skb=%llu/%llu dma=%llu/%llu live_dma=%llu peak_dma=%llu clones=%llu cow=%llu copied=%llu pool_hit=%llu pool_miss=%llu alloc_fails=%llu cached=%lluK/%llu\n"
-        "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
+        "tx: refused=%llu wakes=%llu skipped=%llu coalesced=%llu %s\n"
         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
         "rx: %s\n"
         "rings: %s\n",
-        gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
+        gWantIrq, attached ? 1u : 0u, gWifiIrqCpuApplied, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
-        static_cast<unsigned long long>(gMsiSeen),
+        static_cast<unsigned long long>(gMsiSeen), static_cast<unsigned>(gWifiPciMrrs),
         static_cast<unsigned long long>(activePermille), static_cast<unsigned long long>(cpuMs),
         static_cast<unsigned long long>(stepMs), static_cast<unsigned long long>(maxStepUs),
         static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(yields),
         framesDelta, static_cast<unsigned long long>(irqsDelta),
         nw_wifi_stats.stage, st.state, st.freq_mhz, st.signal_dbm, st.tx_rate_100kbps,
+        static_cast<unsigned long long>(__atomic_load_n(&gLastReportedLinkBps, __ATOMIC_RELAXED)),
         nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
         regCc[0] ? regCc : "00", regHw, regActive, reg2g, reg5g, regDfs, reg6g,
         link[0] ? link : "(none)",
@@ -1351,7 +1451,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(bs.pool_cached_bytes >> 10),
         static_cast<unsigned long long>(bs.pool_cached_blocks),
         static_cast<unsigned long long>(txRefused), static_cast<unsigned long long>(wakeCalls),
-        static_cast<unsigned long long>(wakeSkipped), txr[0] ? txr : "(none)",
+        static_cast<unsigned long long>(wakeSkipped), static_cast<unsigned long long>(txWakeCoalesced),
+        txr[0] ? txr : "(none)",
         txq.queued_packets, txq.max_packets, txq.peak_packets, txq.peak_bytes >> 10,
         static_cast<unsigned long long>(txq.enqueued), static_cast<unsigned long long>(txq.dequeued),
         static_cast<unsigned long long>(txq.refused_full), static_cast<unsigned long long>(txq.refused_down),
@@ -1413,6 +1514,7 @@ void worker(void *, wait_result_t)
           nw_wifi_stats.stage, nw_wifi_stats.last_err);
     if (r)
         return;
+    __atomic_store_n(&gWifiDriverReady, 1u, __ATOMIC_RELEASE);
     if (gBufPoolMib) {
         const uint64_t cap = gPoolLen > (80ULL << 20) ? (uint64_t(gBufPoolMib) << 20) : (1ULL << 20);
         nw_wifi_buffer_pool_configure(static_cast<size_t>(cap));
@@ -1450,8 +1552,47 @@ void worker(void *, wait_result_t)
         rounds++;
         if (stepNs > longestStepNs)
             longestStepNs = stepNs;
+        auto maybeRefreshLazyStats = [&](const nw_wifi_status &curSt) {
+            const uint32_t reqGen = __atomic_load_n(&gStatsReqGen, __ATOMIC_ACQUIRE);
+            if (reqGen == __atomic_load_n(&gStatsDoneGen, __ATOMIC_RELAXED))
+                return;
+            const uint64_t endNs = nowNs();
+            const uint64_t elapsedNs = endNs - windowStarted;
+            const uint64_t cpuNow = thread_get_runtime_self();
+            uint64_t cpuNs = 0;
+            absolutetime_to_nanoseconds(cpuNow - reportedCpu, &cpuNs);
+            const uint32_t curFrames = nw_wifi_stats.frames;
+            const uint64_t curIrqs = __atomic_load_n(&gMsiIrqCount, __ATOMIC_RELAXED);
+            lastPermille = elapsedNs ? (activeNs * 1000ULL) / elapsedNs : 0;
+            lastCpuMs = cpuNs / 1000000ULL;
+            lastStepMs = activeNs / 1000000ULL;
+            lastMaxStepUs = longestStepNs / 1000ULL;
+            lastRounds = rounds;
+            lastYields = yields;
+            lastFramesDelta = curFrames - reportedFrames;
+            lastIrqsDelta = curIrqs - reportedIrqs;
+            updateStatsSnapshot(curSt, lastPermille, lastCpuMs, lastStepMs, lastMaxStepUs, lastRounds, lastYields,
+                                lastFramesDelta, lastIrqsDelta);
+            __atomic_store_n(&gStatsLastRefreshMs, pNowMs(), __ATOMIC_RELEASE);
+            __atomic_store_n(&gStatsHasSnapshot, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gStatsDoneGen, reqGen, __ATOMIC_RELEASE);
+            reportedCpu = cpuNow;
+            reportedFrames = curFrames;
+            reportedIrqs = curIrqs;
+            activeNs = 0;
+            longestStepNs = 0;
+            rounds = 0;
+            yields = 0;
+            windowStarted = endNs;
+        };
         if (busy) {
             if (nowNs() - sliceStarted >= 2000000ULL) {
+                if (__atomic_load_n(&gStatsReqGen, __ATOMIC_ACQUIRE) !=
+                    __atomic_load_n(&gStatsDoneGen, __ATOMIC_RELAXED)) {
+                    nw_wifi_status busySt = {};
+                    nw_wifi_status_get(&busySt);
+                    maybeRefreshLazyStats(busySt);
+                }
                 thread_yield_to_preemption();
                 yields++;
                 sliceStarted = nowNs();
@@ -1465,10 +1606,12 @@ void worker(void *, wait_result_t)
         }
         nw_wifi_status st;
         nw_wifi_status_get(&st);
-        // Recheck on the existing stats tick so enabling en0 again or a
-        // delayed ifnet attachment cannot leave the last OFF value stuck.
-        if ((st.state != lastState || now >= nextStats) && gEthAttached && gEth.quality)
+        // Recheck on state transitions and on low-frequency 10 s safety tick.
+        if ((st.state != lastState || now >= nextStats) && gEthAttached && gEth.quality) {
             gEth.quality(st.state == NW_STA_UP, st.signal_dbm);
+            nextStats = now + 10000;
+        }
+        notifyLinkSpeed(st);
         if (st.state != lastState) {
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
@@ -1546,34 +1689,7 @@ void worker(void *, wait_result_t)
                 }
             }
         }
-        if (now >= nextStats) {
-            const uint64_t endNs = nowNs();
-            const uint64_t elapsedNs = endNs - windowStarted;
-            const uint64_t cpuNow = thread_get_runtime_self();
-            uint64_t cpuNs = 0;
-            absolutetime_to_nanoseconds(cpuNow - reportedCpu, &cpuNs);
-            const uint32_t curFrames = nw_wifi_stats.frames;
-            const uint64_t curIrqs = __atomic_load_n(&gMsiIrqCount, __ATOMIC_RELAXED);
-            lastPermille = elapsedNs ? (activeNs * 1000ULL) / elapsedNs : 0;
-            lastCpuMs = cpuNs / 1000000ULL;
-            lastStepMs = activeNs / 1000000ULL;
-            lastMaxStepUs = longestStepNs / 1000ULL;
-            lastRounds = rounds;
-            lastYields = yields;
-            lastFramesDelta = curFrames - reportedFrames;
-            lastIrqsDelta = curIrqs - reportedIrqs;
-            updateStatsSnapshot(st, lastPermille, lastCpuMs, lastStepMs, lastMaxStepUs, lastRounds, lastYields,
-                                lastFramesDelta, lastIrqsDelta);
-            reportedCpu = cpuNow;
-            reportedFrames = curFrames;
-            reportedIrqs = curIrqs;
-            activeNs = 0;
-            longestStepNs = 0;
-            rounds = 0;
-            yields = 0;
-            windowStarted = endNs;
-            nextStats = now + 2000;
-        }
+        maybeRefreshLazyStats(st);
         if (now >= nextReport) {
             xlog("status: stage=%u sta=%u scans=%u frames=%u bss=%u err=%d chans=%u mac=%02x:%02x:%02x:%02x:%02x:%02x "
                   "freq=%u sig=%d rate=%u irq=%u/%llu msi=%llu dma=%lluK/peak %lluK fails=%llu dropped=%llu\n",
@@ -1585,7 +1701,8 @@ void worker(void *, wait_result_t)
                   gMsiSeen, gPoolUsed >> 10, gPoolPeak >> 10, gPoolFails, gLogDropped);
             nextReport = now + 10000;
         }
-        const unsigned maxWait = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 1000u : 20u;
+        const unsigned maxWait = x1e_wifi_offload::computeWorkerMaxWaitMs(
+            false, __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE), radioOn, 10u);
         const unsigned w = nw_wifi_wait_ms(maxWait);
         if (w)
             waitWake(w);
@@ -1630,9 +1747,16 @@ bool X1EWifi::start(IOService *provider)
     PE_parse_boot_argn("x1e-wifi-selfscan", &gSelfScan, sizeof(gSelfScan));
     PE_parse_boot_argn("x1e-wifi-linkwatch", &gLinkWatch, sizeof(gLinkWatch));
     PE_parse_boot_argn("x1e-wifi-irq", &gWantIrq, sizeof(gWantIrq));
+    uint32_t mrrsArg = x1e_wifi_offload::kDefaultPciMrrs;
+    if (PE_parse_boot_argn("x1e-wifi-mrrs", &mrrsArg, sizeof(mrrsArg)))
+        gWifiPciMrrs = x1e_wifi_offload::sanitizePciMrrs(mrrsArg);
+    uint32_t irqCpuArg = x1e_wifi_offload::kDefaultWifiIrqCpu;
+    if (PE_parse_boot_argn("x1e-wifi-irq-cpu", &irqCpuArg, sizeof(irqCpuArg)))
+        gWifiIrqCpu = x1e_wifi_offload::sanitizeIrqCpu(irqCpuArg);
     gTraceLock = IOLockAlloc();
-    xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u irq=%u\n",
-         enable, mib, gBufPoolMib, gTxQueueMax, gTxQueueKb, gDmaFlush, gDebug, gTrace, gLinkWatch, gBhieQuietMs, gWantIrq);
+    xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK mrrs=%u irq=%u irq_cpu=%u flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u\n",
+         enable, mib, gBufPoolMib, gTxQueueMax, gTxQueueKb, static_cast<unsigned>(gWifiPciMrrs),
+         gWantIrq, gWifiIrqCpu, gDmaFlush, gDebug, gTrace, gLinkWatch, gBhieQuietMs);
     registerService();
     if (!enable)
         return true;
@@ -1666,13 +1790,15 @@ bool X1EWifi::start(IOService *provider)
     gBoard.cfg_write = bCfgWrite;
     gBoard.msi_target = bMsiTarget;
     gBoard.map_phys = bMapPhys;
+    gBoard.pci_mrrs = gWifiPciMrrs;
     gEvents.scan_done = evScanDoneFlag;
     gEvents.connect_done = evConnectDone;
     gEvents.link_lost = evLinkLost;
     gEvents.rx = evRx;
     gEvents.rx_flush = evRxFlush;
     gEvents.rx_packet = evRxPacket;
-    gEvents.link_update = x1e_a80211_link_update;
+    gEvents.rx_packet_ex = evRxPacketEx;
+    gEvents.link_update = evLinkUpdate;
     thread_t th = nullptr;
     if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
