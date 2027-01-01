@@ -1,4 +1,7 @@
 # UniXNU boot menu for the Yoga Slim 7x. Copied to <ESP>/EFI/UniXNU/unixnu.toml by tools/deploy-esp.sh.
+# Dell Latitude 7455 only: x1e-wifi-7455-bme=1 enables PCIe4 root-port bus mastering before Wi-Fi firmware load (default off).
+# 仅 Dell Latitude 7455：x1e-wifi-7455-bme=1 在加载 Wi-Fi 固件前启用 PCIe4 根端口总线主控（默认关闭）。
+# 僅 Dell Latitude 7455：x1e-wifi-7455-bme=1 在載入 Wi-Fi 韌體前啟用 PCIe4 根連接埠匯流排主控（預設關閉）。
 version = 1
 
 [boot]

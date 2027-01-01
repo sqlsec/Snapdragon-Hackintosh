@@ -47,6 +47,7 @@ extern "C" {
 #include <libkern/c++/OSString.h>
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
+#include "X1EWifiRootPort.h"
 
 // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
 extern "C" {
@@ -111,6 +112,7 @@ struct Map {
     }
     uint32_t r32(uint32_t o) const { uint32_t v = *reinterpret_cast<volatile uint32_t *>(va + o); __builtin_arm_dsb(0xf); return v; }
     void w32(uint32_t o, uint32_t v) const { *reinterpret_cast<volatile uint32_t *>(va + o) = v; __builtin_arm_dsb(0xf); }
+    void w16(uint32_t o, uint16_t v) const { *reinterpret_cast<volatile uint16_t *>(va + o) = v; __builtin_arm_dsb(0xf); }
 };
 
 Map gCfg, gDbi, gAtu, gBar;
@@ -709,6 +711,12 @@ bool hwSetup()
     gDbi.w32(0x828, 0xffffffffu); // enable group 0
     gDbi.w32(0x830, 0xffffffffu); // clear stale status
     xlog("iMSI @ %#x EN0=%#x\n", gMsiAddr, gDbi.r32(0x828));
+    uint32_t latitudeBme = 0;
+    PE_parse_boot_argn("x1e-wifi-7455-bme", &latitudeBme, sizeof(latitudeBme));
+    if (latitudeBme == 1 && !wifiEnableRootBme(gDbi)) {
+        xlog("PCIe4 root port mismatch or Bus Master enable failed; stopping Wi-Fi setup\n");
+        return false;
+    }
     // Memory space + bus master
     uint32_t cmd = gCfg.r32(0x4) & 0xffffu;
     gCfg.w32(0x4, cmd | 0x6u);
