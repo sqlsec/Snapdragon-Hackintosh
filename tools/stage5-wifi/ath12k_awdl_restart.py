@@ -16,14 +16,24 @@ def patch(s):
             raise ValueError("unexpected ath12k mac.c layout at " + old.splitlines()[0])
         s = s.replace(old, new)
 
-    rep("int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,\n",
+    rep("void ath12k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)\n",
         "/* W15 (X1E board build): true only when the firmware is up and mac80211 has finished reconfiguring */\n"
         "static bool ath12k_awdl_hw_usable(struct ath12k_hw *ah)\n{\n"
         "\tstruct ath12k *ar = ah ? ath12k_ah_to_ar(ah, 0) : NULL;\n\n"
         "\treturn ar && ar->ab && READ_ONCE(ah->state) == ATH12K_HW_STATE_ON &&\n"
         "\t       !test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) &&\n"
         "\t       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags);\n}\n\n"
-        "int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,\n")
+        "/* W16 (X1E board build): release out-of-band AWDL vdevs before ath12k_mac_stop()\n"
+        " * so a subsequent ath12k_mac_start() cannot wipe ar->allocated_vdev_map under them. */\n"
+        "static void ath12k_awdl_stop_oob_vdevs_locked(struct ath12k *ar);\n\n"
+        "void ath12k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)\n")
+    i = s.index("void ath12k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)\n")
+    stop_mark = "\tlockdep_assert_wiphy(hw->wiphy);\n"
+    j = s.index(stop_mark, i)
+    if j - i >= 300:
+        raise ValueError("unexpected ath12k_mac_op_stop entry")
+    j += len(stop_mark)
+    s = s[:j] + "\n\tfor_each_ar(ah, ar, i)\n\t\tath12k_awdl_stop_oob_vdevs_locked(ar);\n" + s[j:]
     i = s.index("int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,\n")
     mark = "\tlockdep_assert_wiphy(hw->wiphy);\n"
     j = s.index(mark, i)
@@ -54,4 +64,13 @@ def patch(s):
              "\t\tar->allocated_vdev_map &= ~(1LL << vdev_id);\n\t\tab->free_vdev_map |= 1LL << vdev_id;\n"
              "\t\tab->free_vdev_stats_id_map &= ~(1LL << arvif->vdev_stats_id);\n\t\tar->num_created_vdevs--;\n\t}\n\n"
              + old.split("\n\n", 1)[1])
+    rep("int ath12k_mac_register(struct ath12k_hw_group *ag)\n",
+        "static void ath12k_awdl_stop_oob_vdevs_locked(struct ath12k *ar)\n{\n"
+        "\tif (!ar || !ath12k_awdl_hw_usable(ar->ah))\n\t\treturn;\n"
+        "\tif (g_awdl_dp.vdev_id >= 0 && g_awdl_dp.ar == ar)\n"
+        "\t\tath12k_awdl_dp_teardown_locked(ar);\n"
+        "\tif (ath12k_awdl_mon_vdev >= 0 &&\n"
+        "\t    (ar->allocated_vdev_map & (1LL << ath12k_awdl_mon_vdev)))\n"
+        "\t\tath12k_awdl_mon_vdev_delete(ar);\n}\n\n"
+        "int ath12k_mac_register(struct ath12k_hw_group *ag)\n")
     return s

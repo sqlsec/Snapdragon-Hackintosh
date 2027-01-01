@@ -31,6 +31,7 @@ AWDL_MAC_UNIT = "ath12k:mac.c"
 WMI_UNIT = "ath12k:wmi.c"
 AWDL_RESTART = Path(__file__).with_name("ath12k_awdl_restart.py")
 WMI_SCAN_PRIORITY = Path(__file__).with_name("ath12k_wmi_scan_priority.py")
+AWDL_HWDP_QUIESCE = Path(__file__).with_name("ath12k_awdl_hwdp_quiesce.py")
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
@@ -90,7 +91,10 @@ def job(line):
 
 
 def patched_bridge(source):
-    return source.read_text()
+    spec = importlib.util.spec_from_file_location("ath12k_awdl_hwdp_quiesce", AWDL_HWDP_QUIESCE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.patch(source.read_text())
 
 
 def compile_one(j):
@@ -197,7 +201,7 @@ def awdl_signature(source, extra):
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
     if source == SRC / AWDL_UNIT:
-        patches = (AWDL_FIX, AWDL_SESSION)
+        patches = (AWDL_FIX, AWDL_SESSION, AWDL_HWDP_QUIESCE)
     elif source == SRC / "out/ath12k-src/mac.c":
         patches = (AWDL_RESTART,)
     else:
