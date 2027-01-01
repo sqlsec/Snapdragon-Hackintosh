@@ -30,6 +30,10 @@
 #include "X1ESpeakerRecovery.h"
 #include "X1EWsaSupply.h"
 #include "../native-display/X1EPlatformShared.h"
+#if X1E_WCD9385
+#include "X1EHeadset.h"
+#include "X1EJackDelay.h"
+#endif
 
 extern "C" {
 #include "X1EGpr.h"
@@ -546,6 +550,13 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
     IOLockUnlock(gEng.lock);
 }
 
+#if X1E_WCD9385
+static bool jackBusy();
+static bool jackFast(uint32_t &us);
+static void jackFill();
+static bool jackAnswer(const X1EArAnswer &a);
+static void jackShare();
+#endif
 static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot = UINT32_MAX)
 {
     const uint64_t deadline = nowMs() + timeoutMs;
@@ -577,6 +588,10 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
         const uint32_t step = ((deadline - now) > 3ULL) ? 3u : (uint32_t)(deadline - now);
         uint64_t absDl = 0;
         clock_interval_to_deadline(step, kMillisecondScale, &absDl);
+#if X1E_WCD9385
+        uint32_t us = 0; // the jack plays shorter blocks and has to look more often
+        if (jackFast(us)) clock_interval_to_deadline(us, kMicrosecondScale, &absDl);
+#endif
         IOLockSleepDeadline(gEng.lock, &gEng.rxHead, absDl, THREAD_ABORTSAFE);
         IOLockUnlock(gEng.lock);
     }
@@ -1599,6 +1614,9 @@ static void fillPeriods()
         ++gEng.playNext;
     while (gEng.micRunning && gEng.capture.count < kInFlight && submitCapPeriod(gEng.capAsked))
         ++gEng.capAsked;
+#if X1E_WCD9385
+    jackFill();
+#endif
 }
 
 static void haltOutput()
@@ -1797,6 +1815,12 @@ static void handleCaptureAnswer(const X1EArAnswer &a)
 
 static bool handlePeriodAnswer(const X1EArAnswer &answer)
 {
+#if X1E_WCD9385
+    if (jackAnswer(answer)) {
+        fillPeriods();
+        return true;
+    }
+#endif
     if (answer.opcode == X1E_AR_OP_WRITE_DONE) {
         if (!gEng.spkRunning || !gEng.playback.finish(answer.token))
             return true;
@@ -1860,6 +1884,9 @@ static bool allocSharedRings()
     if (gEng.spkGraphOk) st |= X1EAudioOutputReady;
     if (gEng.micGraphOk) st |= X1EAudioInputReady;
     gEng.ctl->state = st;
+#if X1E_WCD9385
+    jackShare();
+#endif
     return true;
 }
 
@@ -1942,6 +1969,10 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+#if X1E_WCD9385
+#include "X1EJackEngine.h"
+#endif
+
 static void workerThread(void *, wait_result_t)
 {
     IOLog("X1EAudio: thread started (x1e-audio=%d, zero-MMIO until full ADSP PAS ready)\n", gEng.bootMode);
@@ -1968,7 +1999,13 @@ static void workerThread(void *, wait_result_t)
     }
 
     for (;;) {
-        const uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
+        uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
+#if X1E_WCD9385
+        if (sreq >= 70u && sreq < 78u + x1e_jack::kDelays) {
+            jackRequest(sreq);
+            sreq = 0u;
+        }
+#endif
         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
         if (creq & 4u) {
             gEng.outputRejected = false;
@@ -1979,6 +2016,9 @@ static void workerThread(void *, wait_result_t)
             cancelDout();
             stopOutputPath();
             stopInputPath();
+#if X1E_WCD9385
+            jackStopAll();
+#endif
             continue;
         }
         if (sreq == 61u) {
@@ -2033,8 +2073,15 @@ static void workerThread(void *, wait_result_t)
         if ((want & 2u) && !gEng.micRunning) startInputPath();
         else if (!(want & 2u) && gEng.micRunning) stopInputPath();
 
+#if X1E_WCD9385
+        jackService();
+#endif
         X1EArAnswer answer;
+#if X1E_WCD9385
+        if (popAnswer(answer, (gEng.spkRunning || gEng.micRunning || jackBusy()) ? 10u : 100u, hal))
+#else
         if (popAnswer(answer, (gEng.spkRunning || gEng.micRunning) ? 10u : 100u, hal))
+#endif
             handlePeriodAnswer(answer);
         else
             fillPeriods();
@@ -2174,6 +2221,9 @@ static inline void startIfEnabled()
 class X1EAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(X1EAudioUserClient)
     volatile uint32_t fClosed = 0u;
+#if X1E_WCD9385
+    volatile uint32_t fJackWant = 0u; // what this client started on the jack, taken back when it goes away
+#endif
 public:
     bool initWithTask(task_t, void *, UInt32, OSDictionary *) override { return IOUserClient::init(); }
     bool start(IOService *provider) override {
@@ -2183,6 +2233,10 @@ public:
         return true;
     }
     IOReturn clientClose() override {
+#if X1E_WCD9385
+        const uint32_t jack = __atomic_exchange_n(&fJackWant, 0u, __ATOMIC_ACQ_REL);
+        if (jack) __atomic_and_fetch(&x1e_audio::gEng.halWant, ~jack, __ATOMIC_ACQ_REL);
+#endif
         if (x1e_audio::AudioClientRefcount::releaseClient(
                 fClosed, x1e_audio::gEng.halClients, x1e_audio::gEng.halWant) &&
             x1e_audio::gEng.lock) {
@@ -2198,12 +2252,27 @@ public:
         if (type == X1EAudioMemoryControl) d = x1e_audio::gEng.ctlDesc;
         else if (type == X1EAudioMemoryOutput) d = x1e_audio::gEng.outDesc;
         else if (type == X1EAudioMemoryInput) d = x1e_audio::gEng.inDesc;
+#if X1E_WCD9385
+        else if (type == X1EAudioMemoryJackOutput && x1e_audio::gJack) d = x1e_audio::gJackOutDesc;
+        else if (type == X1EAudioMemoryJackInput && x1e_audio::gJack) d = x1e_audio::gJackInDesc;
+#endif
         if (!d) return kIOReturnNoMemory;
         d->retain();
         *memory = d;
         *options = 0;
         return kIOReturnSuccess;
     }
+#if X1E_WCD9385
+    void jackWant(uint32_t bit, bool on) {
+        if (on) {
+            __atomic_or_fetch(&fJackWant, bit, __ATOMIC_ACQ_REL);
+            __atomic_or_fetch(&x1e_audio::gEng.halWant, bit, __ATOMIC_ACQ_REL);
+        } else {
+            __atomic_and_fetch(&fJackWant, ~bit, __ATOMIC_ACQ_REL);
+            __atomic_and_fetch(&x1e_audio::gEng.halWant, ~bit, __ATOMIC_ACQ_REL);
+        }
+    }
+#endif
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
         switch (selector) {
@@ -2211,6 +2280,12 @@ public:
         case X1EAudioStopOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~1u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStartInput:  __atomic_or_fetch(&x1e_audio::gEng.halWant, 2u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStopInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~2u, __ATOMIC_ACQ_REL); break;
+#if X1E_WCD9385
+        case X1EAudioStartJackOutput: jackWant(4u, true); break;
+        case X1EAudioStopJackOutput:  jackWant(4u, false); break;
+        case X1EAudioStartJackInput:  jackWant(8u, true); break;
+        case X1EAudioStopJackInput:   jackWant(8u, false); break;
+#endif
         default: return kIOReturnBadArgument;
         }
         if (x1e_audio::gEng.lock) {

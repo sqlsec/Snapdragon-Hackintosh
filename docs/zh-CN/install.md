@@ -476,6 +476,19 @@ system_profiler SPDisplaysDataType
 
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
 
+<a id="wcd9385"></a>
+
+### 耳机孔（WCD9385，社区维护）
+
+适用于 3.5 mm 耳机孔接在 WCD9385 编解码器上的笔记本，仅在 MEDION 14 S1 Elite 上测试过。Yoga Slim 7x 没有这个接口，默认构建（`X1E_WCD9385=0`）不含这部分代码。编解码器复位 GPIO 191、麦克风输入和插头识别阈值均取自 MEDION，用于其他机型前请先对照该机型的 Linux 设备树。
+
+```bash
+X1E_WCD9385=1 tools/stage1-kc/build-kc-x1e.sh
+X1E_WCD9385=1 tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh
+```
+
+把 `X1EJack.driver` 安装到 `/Library/Audio/Plug-Ins/HAL`，与 `X1EAudio.driver` 并存，然后重启 `coreaudiod`。插入耳机后，系统会出现独立的 “Headphones” 和 “Headset Microphone” 设备。耳机初始音量为 25%。`sysctl debug.x1e_jack` 查看状态，`sudo sysctl debug.x1e_audio_ctrl=72` 关闭编解码器。
+
 ## 9. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。

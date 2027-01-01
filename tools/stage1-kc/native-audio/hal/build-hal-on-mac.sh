@@ -30,3 +30,25 @@ codesign -dvvv X1EAudio.driver 2>&1 | head -n 6
 rm -rf "$OUT_DIR/X1EAudio.driver"
 scp -rq "$MAC_HOST:$REMOTE_DIR/X1EAudio.driver" "$OUT_DIR/X1EAudio.driver"
 echo "Built: $OUT_DIR/X1EAudio.driver"
+
+# Community opt-in (MEDION 14 S1 Elite): plug-in for the headphone jack of a kernel built with X1E_WCD9385=1.
+if [ "${X1E_WCD9385:-0}" = "1" ]; then
+  scp -q "$ROOT/tools/stage1-kc/native-audio/hal/X1EJackPlugIn.c" \
+         "$ROOT/tools/stage1-kc/native-audio/hal/Jack-Info.plist" \
+         "$MAC_HOST:$REMOTE_DIR/hal/"
+  ssh -o BatchMode=yes "$MAC_HOST" "bash -euo pipefail -c '
+cd $REMOTE_DIR
+rm -rf X1EJack.driver
+mkdir -p X1EJack.driver/Contents/MacOS
+cp hal/Jack-Info.plist X1EJack.driver/Contents/Info.plist
+clang -O2 -Wall -Wextra -Werror -bundle -arch arm64e -arch arm64 \
+  -mmacosx-version-min=14.0 \
+  -framework CoreAudio -framework CoreFoundation -framework IOKit \
+  hal/X1EJackPlugIn.c -o X1EJack.driver/Contents/MacOS/X1EJack
+codesign --force --sign - --timestamp=none X1EJack.driver
+file X1EJack.driver/Contents/MacOS/X1EJack
+'"
+  rm -rf "$OUT_DIR/X1EJack.driver"
+  scp -rq "$MAC_HOST:$REMOTE_DIR/X1EJack.driver" "$OUT_DIR/X1EJack.driver"
+  echo "Built: $OUT_DIR/X1EJack.driver"
+fi

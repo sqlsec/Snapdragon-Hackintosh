@@ -63,4 +63,21 @@ typedef struct {
     volatile int32_t  host_clock_result;
 } X1EAudioDiag;
 
+/* Headphone jack (opt-in kernel build X1E_WCD9385=1): only there if magic is set. plug_seq grows with every change of plug. */
+enum { X1EAudioMemoryJackOutput = 3, X1EAudioMemoryJackInput = 4 }; /* stereo and mono, RING_FRAMES each */
+enum { X1EAudioStartJackOutput = 4, X1EAudioStopJackOutput = 5, X1EAudioStartJackInput = 6, X1EAudioStopJackInput = 7 };
+enum { X1EAudioPlugNothing = 0, X1EAudioPlugHeadphones = 1, X1EAudioPlugHeadset = 2 };
+#define X1E_AUDIO_JACK_OFFSET   3072u
+#define X1E_AUDIO_JACK_MAGIC    0x584A434Bu
+#define X1E_AUDIO_JACK_VERSION  1u
+typedef struct {
+    volatile uint32_t magic;
+    uint32_t version;
+    volatile uint32_t plug, plug_seq;
+    volatile uint32_t state;            /* bit 0 sound on, bit 1 microphone on */
+    volatile uint32_t loads, volume_milli, shown_seq; /* written by the plug-in */
+    volatile uint64_t out_written, in_written;
+    volatile uint32_t out_offset, in_offset; /* distance from "now" in frames, 0 = as the speakers */
+} X1EAudioJack;
+
 #endif

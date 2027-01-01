@@ -116,6 +116,25 @@ uint32_t x1e_ar_prm_clock(uint8_t *out, uint32_t cap, uint32_t port, uint32_t to
 uint32_t x1e_ar_prm_vote(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                          uint32_t block, int enable);
 
+#if X1E_WCD9385
+/* Headphone jack (same as the functions for speakers and built-in microphones, own IDs) */
+#define X1E_AR_SG_PHONES_STREAM     0x4003u
+#define X1E_AR_SG_PHONES            0x4006u
+#define X1E_AR_SG_HSMIC_STREAM      0x4007u
+#define X1E_AR_SG_HSMIC             0x4010u
+uint32_t x1e_ar_open_phones_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_phones_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f, uint32_t channel_mask);
+uint32_t x1e_ar_open_phones_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_phones_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f);
+uint32_t x1e_ar_config_phones_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f);
+uint32_t x1e_ar_write_phones(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+uint32_t x1e_ar_open_hsmic_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_hsmic_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f, uint32_t channel_mask);
+uint32_t x1e_ar_open_hsmic_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_hsmic_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f);
+uint32_t x1e_ar_read_hsmic(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+#endif
+
 typedef struct {
     uint32_t opcode, token, src_port;
     uint32_t result_opcode, status;

@@ -499,6 +499,19 @@ With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thun
 
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
 
+<a id="wcd9385"></a>
+
+### Headphone jack (WCD9385, community-maintained)
+
+For laptops with a 3.5 mm socket behind a WCD9385 codec. Tested on the MEDION 14 S1 Elite only. The Yoga Slim 7x has no such socket, and the default build (`X1E_WCD9385=0`) does not contain this code. Codec reset GPIO 191, the microphone input and the plug thresholds are those of the MEDION. Check them against the Linux device tree of another board before trying it there.
+
+```bash
+X1E_WCD9385=1 tools/stage1-kc/build-kc-x1e.sh
+X1E_WCD9385=1 tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh
+```
+
+Install `X1EJack.driver` into `/Library/Audio/Plug-Ins/HAL` next to `X1EAudio.driver` and restart `coreaudiod`. "Headphones" and "Headset Microphone" appear as separate devices while something is plugged in. Headphones start at 25% volume. `sysctl debug.x1e_jack` shows the state, and `sudo sysctl debug.x1e_audio_ctrl=72` switches the codec off.
+
 ## 9. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.

@@ -4136,6 +4136,15 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     }
     return 0;
 }
+#if X1E_WCD9385
+static int x1eJackSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const char *t = x1e_audio::gJack && x1e_audio::gJack->text[0] ? x1e_audio::gJack->text : "WAITING";
+    return SYSCTL_OUT(req, t, strlen(t) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_jack, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eJackSysctl, "A", "Headphone jack state");
+#endif
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioCtrlSysctl, "I",
             "X1E AudioReach (1=tone, 2=mic, 4=stop, 8=sample amps, 60=30s DOUT trial, 61=restore)");
@@ -5008,6 +5017,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+#if X1E_WCD9385
+    sysctl_register_oid(&sysctl__debug_x1e_jack);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
     sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
     x1e_audio::startIfEnabled();

@@ -511,3 +511,188 @@ int x1e_ar_parse(const uint8_t *in, uint32_t length, X1EArAnswer *a)
         return X1EArUnknown;
     }
 }
+
+#if X1E_WCD9385
+/* Headphones: RX_CODEC_DMA_RX_0, own subgraphs 0x4003 (stream) and 0x4006 (device) */
+uint32_t x1e_ar_open_phones_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { 0x4006u, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK };
+    const Container c = { 0x4006u, POS_STREAM };
+    /* Compact 1-module device subgraph (CODEC_DMA_SINK directly fed by playback PCM_CNV) */
+    const Module m[1] = { { X1E_AR_MOD_CODEC_DMA_SINK, 0x6062u, 1, 0 } };
+    return graph_open(out, cap, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t x1e_ar_config_phones_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                                      const X1EArFormat *f, uint32_t channel_mask)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, 0x6062u, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1u); /* DATA_FORMAT_FIXED_POINT */
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6062u, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1u);
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6062u, PARAM_CODEC_DMA_INTF);
+    put32(&w, 1u /* RXTX */);
+    put32(&w, CODEC_DMA_IDX_0);
+    put32(&w, channel_mask);
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6062u, PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0u);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_open_phones_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { 0x4003u, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
+    const Container c = { 0x4003u, POS_STREAM };
+    const Module m[3] = {
+        { X1E_AR_MOD_WR_SHMEM, 0x6020u, 0, 1 },
+        { X1E_AR_MOD_PCM_DEC,  0x6021u,   1, 1 },
+        { X1E_AR_MOD_PCM_CNV,  0x6022u,   1, 1 },
+    };
+    const Link l[3] = {
+        { 0x6020u, 0x6021u },
+        { 0x6021u,   0x6022u },
+        { 0x6022u,   0x6062u  },
+    };
+    return graph_open(out, cap, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t x1e_ar_config_phones_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                                       const X1EArFormat *f)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, 0x6021u, f, INTERLEAVED);
+    pcm_output(&w, 0x6022u, f, DEINTERLEAVED_UNPACKED);
+    mfc_output(&w, 0x6024u, f);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_config_phones_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                                      const X1EArFormat *f)
+{
+    W w;
+    begin(&w, out, cap, port, 0x6020u, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, 0x6020u, PARAM_MEDIA_FORMAT);
+    put32(&w, 1u); put32(&w, MEDIA_PCM); put32(&w, 16u + (uint32_t)f->channels); /* as x1e_ar_config_playback_shmem */
+    put32(&w, f->rate);
+    put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
+    put16(&w, f->channels);
+    channel_map(&w, f->channels);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_write_phones(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                      uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, cap, port, 0x6020u, token, X1E_AR_OP_WRITE);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle); put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+
+
+/* Headset microphone: TX_CODEC_DMA_TX_3, own subgraphs 0x4007 (stream) and 0x4010 (device) */
+uint32_t x1e_ar_open_hsmic_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { 0x4010u, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    const Container c = { 0x4010u, POS_GLOBAL_DEV };
+    const Module m[1] = { { X1E_AR_MOD_CODEC_DMA_SOURCE, 0x6090u, 0, 1 } };
+    return graph_open(out, cap, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t x1e_ar_config_hsmic_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                                  const X1EArFormat *f, uint32_t channel_mask)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, 0x6090u, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1u); /* DATA_FORMAT_FIXED_POINT */
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6090u, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1u);
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6090u, PARAM_CODEC_DMA_INTF);
+    put32(&w, 1u /* RXTX */);
+    put32(&w, 4u /* TX3 */);
+    put32(&w, channel_mask);
+    param_end(&w, at);
+
+    at = param_begin(&w, 0x6090u, PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0u);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_open_hsmic_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { 0x4007u, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    const Container c = { 0x4007u, POS_GLOBAL_DEV };
+    const Module m[3] = {
+        { X1E_AR_MOD_PCM_CNV,  0x6042u,   1, 1 },
+        { X1E_AR_MOD_PCM_ENC,  0x6043u,   1, 1 },
+        { X1E_AR_MOD_RD_SHMEM, 0x6044u, 1, 0 },
+    };
+    const Link l[3] = {
+        { 0x6090u, 0x6042u   },
+        { 0x6042u, 0x6043u   },
+        { 0x6043u, 0x6044u },
+    };
+    return graph_open(out, cap, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t x1e_ar_config_hsmic_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                                      const X1EArFormat *f)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, 0x6042u, f, INTERLEAVED);
+    pcm_output(&w, 0x6043u, f, INTERLEAVED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_read_hsmic(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                     uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, cap, port, 0x6044u, token, X1E_AR_OP_READ);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle); put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+#endif
