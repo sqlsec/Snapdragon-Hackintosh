@@ -499,6 +499,18 @@ With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thun
 
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
 
+<a id="usb-single-ir"></a>
+
+### USB controller with one interrupter (community-maintained)
+
+On the MEDION 14 S1 Elite the webcam is behind `usb_2` (`0x0A200000`), a controller with a single interrupter, while AppleUSBXHCI expects several. `X1E_USB_SINGLE_IR=1` adds a software layer that sorts its events into the rings macOS expects. Tested on that laptop only. The default build (`X1E_USB_SINGLE_IR=0`) does not contain this code.
+
+```bash
+X1E_USB_SINGLE_IR=1 tools/stage1-kc/build-kc-x1e.sh
+```
+
+With the switch, `usb_2` **replaces** the first USB-C controller (`0x0A000000`) in the driver's table, so do not use it on the Yoga Slim 7x. The firmware must leave `usb_2` running.
+
 ## 9. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.

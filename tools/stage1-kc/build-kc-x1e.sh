@@ -662,6 +662,9 @@ usb_abi = usb_abi.replace(device_slot,
 usb_flags = ["-I", str(usb_out), "-Wno-deprecated-declarations"] + handoff_flags
 if os.environ.get("X1E_USB_TOUCH_TEST") == "1":
     usb_flags.append("-DX1E_USB_TOUCH_TEST=1")
+# Community opt-in (MEDION 14 S1 Elite): usb_2 with one hardware interrupter takes the place of usb-host0.
+if os.environ.get("X1E_USB_SINGLE_IR") == "1":
+    usb_flags.append("-DX1E_USB_SINGLE_IR=1")
 compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
 # Remap synthetic opaque<slot>_* and inherited IOService override symbols in X1EUsbXhci.o directly to real AppleUSBXHCI/AppleUSBHostController symbols
 abi_path = usb_src.parents[3] / "refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json"

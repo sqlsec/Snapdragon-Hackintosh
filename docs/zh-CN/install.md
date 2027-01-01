@@ -476,6 +476,18 @@ system_profiler SPDisplaysDataType
 
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
 
+<a id="usb-single-ir"></a>
+
+### 只有一个中断器的 USB 控制器（社区维护）
+
+MEDION 14 S1 Elite 的摄像头接在 `usb_2`（`0x0A200000`）上。该控制器只有一个中断器，而 AppleUSBXHCI 需要多个。`X1E_USB_SINGLE_IR=1` 会加入一层软件，把事件分发到 macOS 需要的各个事件环。仅在这台笔记本上测试过。默认构建（`X1E_USB_SINGLE_IR=0`）不含这部分代码。
+
+```bash
+X1E_USB_SINGLE_IR=1 tools/stage1-kc/build-kc-x1e.sh
+```
+
+启用后，`usb_2` 会在驱动的控制器表中**取代**第一个 USB-C 控制器（`0x0A000000`），因此请勿在 Yoga Slim 7x 上使用。固件必须让 `usb_2` 保持运行。
+
 ## 9. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。

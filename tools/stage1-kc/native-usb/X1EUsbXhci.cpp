@@ -22,6 +22,9 @@
 #include <sys/sysctl.h>
 #include "X1EUsbTouch.h"
 #include "X1EUsbXhciABI.h"
+#if X1E_USB_SINGLE_IR
+#include "X1EUsbSoftIr.h"
+#endif
 #include "../native-display/X1EPlatformShared.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
@@ -34,6 +37,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#if X1E_USB_SINGLE_IR
+#include <IOKit/IOLocks.h>
+#endif
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSArray.h>
@@ -45,6 +51,11 @@
 extern "C" {
 #include <kern/thread.h>
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
+#if X1E_USB_SINGLE_IR
+unsigned int ml_phys_read_word_64(uint64_t paddr);
+unsigned long long ml_phys_read_double_64(uint64_t paddr);
+void ml_phys_write_word_64(uint64_t paddr, unsigned int data);
+#endif
 }
 
 #include "X1EUsbRx.h"
@@ -59,8 +70,19 @@ struct X1EDwc3Desc {
     uint16_t smmuSid;
 };
 
+#if X1E_USB_SINGLE_IR
+// Opt-in for boards that wire usb_2 (one port, USB 2.0 only) and leave usb_1_ss2 unused. Window and stream ID as in the
+// Linux hamoa.dtsi node. It takes the place of usb-host0: an unused block may have no clock, and reading it would hang.
+static constexpr IOPhysicalAddress kSingleIrPhys = 0x0A200000ULL;
+static constexpr uint16_t kSingleIrSid = 0x14E0u;
+#endif
+
 static constexpr X1EDwc3Desc kControllers[] = {
+#if X1E_USB_SINGLE_IR
+    { "usb-host0", kSingleIrPhys, 1, kSingleIrSid },
+#else
     { "usb-host0", 0x0A000000ULL, 1, 0x14A0u },
+#endif
     { "usb-host1", 0x0A600000ULL, 2, 0x1420u },
     { "usb-host2", 0x0A800000ULL, 3, 0x1460u },
 };
@@ -420,6 +442,10 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
 
+#if X1E_USB_SINGLE_IR
+            if (i == 0u)
+                continue; // usb_2 has no second port
+#endif
             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
@@ -606,6 +632,10 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
     return routed > 0;
 }
 
+#if X1E_USB_SINGLE_IR
+#include "X1EUsbSingleIr.h"
+#endif
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -623,6 +653,9 @@ public:
     IOReturn unregisterInterrupt(int source) override;
     IOReturn enableInterrupt(int source) override;
     IOReturn disableInterrupt(int source) override;
+#if X1E_USB_SINGLE_IR
+    uint32_t busNumber() const { return fBusNum; }
+#endif
 
 private:
     static void pollThreadEntry(void *arg, wait_result_t);
@@ -782,10 +815,20 @@ void X1EUsbXhciNub::pollLoop()
                              rtsOff <= kXhciWindowBytes - 0x80u;
     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
         bool deliveredPendingIo = false;
+#if X1E_USB_SINGLE_IR
+        const bool singleIr = gSir.ready && fBusNum == kSirBus;
+        if (singleIr)
+            sirPump();
+#endif
         for (int s = 0; s < 3; s++) {
             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
                 bool fire = true;
                 bool pendingIo = false;
+#if X1E_USB_SINGLE_IR
+                if (singleIr)
+                    fire = sirPending(static_cast<uint32_t>(s));
+                else
+#endif
                 if (base && rtsOff >= 0x20u && rtsOff <= kXhciWindowBytes - 0x80u) {
                     uint32_t irBase = rtsOff + 0x20u + static_cast<uint32_t>(s) * 0x20u;
                     uint32_t iman = mmioRead32(base, irBase + 0x00u);
@@ -1271,19 +1314,60 @@ public:
         return found;
     }
 
+#if X1E_USB_SINGLE_IR
+    bool start(IOService *provider) override
+    {
+        auto *nub = OSDynamicCast(X1EUsbXhciNub, provider);
+        const bool mine = nub && gSir.ready && nub->busNumber() == kSirBus;
+        if (mine) {
+            gSir.va = 0;
+            gSir.owner = this;
+        }
+        const bool ok = AppleUSBXHCI::start(provider);
+        if (mine && !gSir.va)
+            IOLog("[x1e-usb] usb-host0: register window not recognised, software interrupters unused\n");
+        return ok;
+    }
+#endif
+
     // Slot 292: desired power state = 3 (on)
     uint32_t XHCI_DESIRED_POWER() override { return 3; }
 
     // Slot 418: pass-through 32-bit read
     uint32_t regRead32(uint64_t base, uint32_t offset) override
     {
+#if X1E_USB_SINGLE_IR
+        uint32_t n, reg;
+        if (sirRegister(this, base, offset, &n, &reg)) {
+            SirLock hold;
+            return gSir.st.read32(n, reg);
+        }
+#endif
         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
+#if X1E_USB_SINGLE_IR
+        if (this == gSir.owner) {
+            // AppleUSBXHCI reads the capability registers, from offset 0 up, before it uses anything else.
+            const uint32_t value = r[offset / 4u];
+            if (!gSir.va && offset == 0u && value == gSir.capVer)
+                gSir.va = base;
+            if (gSir.va == base && offset == 4u && value == gSir.hcs1)
+                return (value & ~(0x7ffu << 8)) | (softir::kCount << 8); // MaxIntrs
+            return value;
+        }
+#endif
         return r[offset / 4u];
     }
 
     // Slot 419: split 64-bit read (low half first)
     uint64_t XHCI_READ64(void *base, uint32_t offset) override
     {
+#if X1E_USB_SINGLE_IR
+        uint32_t n, reg;
+        if (sirRegister(this, reinterpret_cast<uint64_t>(base), offset, &n, &reg)) {
+            SirLock hold;
+            return gSir.st.read64(n, reg);
+        }
+#endif
         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
         uint32_t lo = r[offset / 4u];
         uint32_t hi = r[(offset + 4u) / 4u];
@@ -1298,9 +1382,32 @@ public:
     // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
     {
+#if X1E_USB_SINGLE_IR
+        uint32_t n, reg;
+        if (sirRegister(this, base, offset, &n, &reg)) {
+            SirLock hold;
+            gSir.st.write32(n, reg, value);
+            return;
+        }
+#endif
         uint32_t orig = value;
         uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
         bool isPortSc = (regOff == 0x420u || regOff == 0x430u);
+#if X1E_USB_SINGLE_IR
+        if (this == gSir.owner && gSir.va) {
+            regOff = static_cast<uint32_t>(base + offset - gSir.va);
+            isPortSc = regOff == 0x420u; // one port
+            if (base == gSir.va + gSir.dboff && offset <= 64u * 4u)
+                sirDoorbell(offset / 4u, value);
+            else if (regOff == 0x20u && (value & 2u))
+                sirReset(); // HCRST: every interrupter starts over
+        }
+#endif
+#if X1E_USB_SINGLE_IR
+        if (this == gSir.owner && regOff == 0x20u) {
+            // EU3S stays as AppleUSBXHCI sets it: the configuration that was tested
+        } else
+#endif
         if (regOff == 0x20u) {
             // USBCMD: clear EU3S (bit 10)
             value &= ~(1u << 10);
@@ -1309,8 +1416,8 @@ public:
             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
                 value &= ~((1u << 16) | (0xfu << 5));
             }
-            uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
-            if (n < 40u) {
+            const uint32_t logged = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
+            if (logged < 40u) {
                 IOLog("[x1e-usb] regWrite32 PORTSC regOff=%#x orig=%#x -> wr=%#x\n", regOff, orig, value);
             }
         }
@@ -1322,6 +1429,17 @@ public:
     // Slot 421: split 64-bit write (high half first: DWC3 write-64-hi-lo-quirk)
     void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
     {
+#if X1E_USB_SINGLE_IR
+        uint32_t n, reg;
+        if (sirRegister(this, reinterpret_cast<uint64_t>(base), offset, &n, &reg)) {
+            SirLock hold;
+            if (gSir.st.write64(n, reg, value))
+                sirArmHardware();
+            return;
+        }
+        if (this == gSir.owner && gSir.va && reinterpret_cast<uint64_t>(base) + offset == gSir.va + 0x50u)
+            gSir.dcbaap = value;
+#endif
         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
         r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
         __asm__ volatile("dsb sy" ::: "memory");
@@ -1789,6 +1907,9 @@ bool X1EUsbManager::start(IOService *provider)
                 }
                 IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
             }
+#if X1E_USB_SINGLE_IR
+            (void)sirPrepare(desc, base, capVer, hcs1);
+#endif
             validMask[idx] = true;
             connectedMask[idx] = hasConnectedPort;
             validSids[validCount++] = desc.smmuSid;
