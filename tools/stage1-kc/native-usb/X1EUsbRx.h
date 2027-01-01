@@ -27,8 +27,10 @@ inline Trace *lookup(unsigned bus, uint64_t phys)
 }
 inline bool idle(uint32_t sc)
 {
-    // powered, RxDetect, neither attached nor enabled, no reset, change or fault
-    return (sc & 0x80fe03ffu) == 0x2a0u;
+    // powered, RxDetect, neither attached nor enabled, no reset, change or fault.
+    // Ignore latched PLC (bit 22, 0x00400000) left by UEFI/early-ADSP handoff on
+    // external USB-C boot ports while the host controller itself is halted & unconfigured.
+    return (sc & 0x80be03ffu) == 0x2a0u;
 }
 // Cold host initialization only. Never stop or reset a controller for this.
 // A cable can be present at hardware reset. Check the absence of an xHC
@@ -51,7 +53,16 @@ inline bool coldPair(uint32_t hs, uint32_t ss)
     // Observed Yoga 7x firmware handoff. Neither root port enabled. The HS
     // side is waiting for initial reset and SS is Inactive (no CCS).
     // Only observe the already latched CSC/PLC. Never clear or ACK them.
-    return hs == 0x020206e1u && ss == 0x024002c0u;
+    if (hs == 0x020206e1u && ss == 0x024002c0u)
+        return true;
+    // External USB-C SuperSpeed boot disk handoff: HS port idle and SS port
+    // attached (CCS=1, PP=1) in a pre-enabled link state (PLS 4..7: Disabled, RxDetect,
+    // Inactive, Polling), unenabled (PED=0, OCA=0, PR=0, WPR=0, no PEC/WRC/OCC/PRC/CEC).
+    // CAS (bit 24) and latched CSC/PLC (bits 17/22) are tolerated; caller already verified
+    // USBCMD=0, USBSTS=0x11, and unconfigured(CONFIG/DNCTRL/CRCR/DCBAAP=0).
+    const uint32_t pls = (ss >> 5) & 0xfu;
+    const bool preEnabledPls = (pls >= 4u && pls <= 7u);
+    return idle(hs) && (ss & 0x80bc021fu) == 0x201u && preEnabledPls;
 }
 template <class Read, class Write>
 unsigned attempt(Trace &o, unsigned bus, uint64_t phys, unsigned sid, uint32_t cap, uint32_t hcs, Read read,

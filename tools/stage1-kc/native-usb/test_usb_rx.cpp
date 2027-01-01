@@ -4,12 +4,12 @@
 #include <cstdio>
 #include "X1EUsbRx.h"
 static void check(unsigned bus = 2, unsigned phys = 0x0a600000u, unsigned sid = 0x1420,
-                  unsigned cap = 0x01100020, unsigned hcs = 0x02000040, unsigned bad = 0, unsigned onRead = 0,
-                  unsigned val = 0, int expected = 8)
+                  unsigned cap = 0x01100020, unsigned hcs = 0x02000040, unsigned bad = ~0u, unsigned onRead = 0,
+                  unsigned val = 0, int expected = 8, unsigned sts = 1)
 {
     unsigned rx = usbRx::oldRx, writes = 0, reads = 0;
     auto rd = [&](unsigned off) -> unsigned {
-        if (off == bad && ++reads == onRead)
+        if (bad != ~0u && off == bad && (onRead == 0 || ++reads == onRead))
             return val;
         switch (off) {
         case 0xc1a0:
@@ -38,7 +38,7 @@ static void check(unsigned bus = 2, unsigned phys = 0x0a600000u, unsigned sid = 
         case 0x20:
             return 0;
         case 0x24:
-            return 1;
+            return sts;
         case 0x420:
         case 0x430:
             return 0x20002a0;
@@ -90,7 +90,7 @@ int main()
             if (sc != 0x2a0)
                 inj(off, 1, sc, 4);
         for (unsigned i = 17; i <= 23; i++)
-            inj(off, 1, (1u << i) | 0x2a0, 4);
+            inj(off, i == 22 ? 0 : 1, (1u << i) | 0x2a0, i == 22 ? 8 : 4);
         inj(off, 2, 0xe001203, 6);
     }
     inj(0xc10c, 1, 0x00f30000, 5);
@@ -165,7 +165,29 @@ int main()
         assert((rc == 8) == expected && writes == unsigned(expected));
         assert(t.cold == 1);
     };
+    // Live external USB-C root SSD handoff: PLC latched on idle SS port with USBSTS=0x11 (HCH|PCD)
+    check(3, 0xa800000, 0x1460, 0x1100020, 0x2000040, 0x430, 0, 0x024002a0, 8, 0x11);
     cold(~0u, 0, 0, true);
+    cold(~0u, 0, 0, true, 0x020002a0, 0x02420281);  // PLS=4 Disabled (lower bound)
+    cold(~0u, 0, 0, true, 0x024002a0, 0x020202a1);  // PLS=5 RxDetect
+    cold(~0u, 0, 0, true, 0x020002a0, 0x024202c1);  // PLS=6 Inactive
+    cold(~0u, 0, 0, true, 0x020002a0, 0x024202e1);  // PLS=7 Polling (upper bound)
+    cold(~0u, 0, 0, false, 0x020002a0, 0x02020201); // PLS=0 (U0) rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x02420261); // PLS=3 (U3) rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x02420301); // PLS=8 (Recovery) rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024202e0); // CCS=0 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024202e3); // PED=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024202e5); // RsvdZ=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024202e9); // OCA=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024202f1); // PR=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024200e1); // PP=0 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024602e1); // PEC=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x024a02e1); // WRC=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x025202e1); // OCC=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x026202e1); // PRC=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x02c202e1); // CEC=1 rejected
+    cold(~0u, 0, 0, false, 0x020002a0, 0x824202e1); // WPR=1 rejected
+    cold(~0u, 0, 0, false, 0x020202a0, 0x024202e1); // HS non-idle (CSC=1) rejected
     cold(~0u, 0, 0, false, 0xe000e03, 0xe001203);
     unsigned ids[] = {0xc1a0, 0xc1a4, 0xc11c, 0xc19c};
     for (auto id : ids)
