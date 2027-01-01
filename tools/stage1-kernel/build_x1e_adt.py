@@ -14,8 +14,10 @@ import argparse
 import os
 import re
 import struct
+import sys
 import zlib
 from pathlib import Path
+from typing import Optional
 
 
 def adt_node(name: str, properties=(), children=()) -> bytes:
@@ -43,6 +45,37 @@ def cstr(text: str) -> bytes:
 
 
 _UUID_RE = re.compile(r"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$")
+_MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
+PRODUCT_ID_LEN = 20
+
+
+def is_laa_mac(mac: bytes) -> bool:
+    """Return True if the 6-byte MAC has the IEEE 802 locally administered (LAA, 0x02) bit set."""
+    return len(mac) == 6 and bool(mac[0] & 0x02)
+
+
+def _parse_bool_env(raw: str, name: str) -> bool:
+    val = raw.strip().lower()
+    if not val or val in ("0", "false", "no", "off"):
+        return False
+    if val in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"{name} must be a boolean (0/1/true/false/yes/no/on/off)")
+
+
+def parse_unicast_mac(text: str, *, allow_laa: bool = True) -> bytes:
+    """Validate and parse a 6-byte colon-separated non-zero unicast MAC (aa:bb:cc:dd:ee:ff)."""
+    cleaned = text.strip()
+    if not _MAC_RE.match(cleaned):
+        raise ValueError(f"Invalid MAC address format (expected aa:bb:cc:dd:ee:ff): {text!r}")
+    mac = bytes(int(b, 16) for b in cleaned.split(":"))
+    if mac[0] & 0x01:
+        raise ValueError(f"MAC address must be unicast (bit 0 of first octet must be 0): {text!r}")
+    if not any(mac):
+        raise ValueError("MAC address must not be all-zero (00:00:00:00:00:00)")
+    if not allow_laa and is_laa_mac(mac):
+        raise ValueError("MAC address must be globally administered (non-LAA, bit 1 of first octet must be 0)")
+    return mac
 
 
 def _load_machine_env() -> dict:
@@ -71,11 +104,24 @@ def machine_identity() -> dict:
     mac = bytes(int(b, 16) for b in env["X1E_MAC_PREFIX"].split(":"))
     if len(mac) != 4 or not (mac[0] & 0x02) or (mac[0] & 0x01):
         raise SystemExit("X1E_MAC_PREFIX must be 4 locally administered unicast bytes, e.g. 02:ab:cd:ef")
+    wifi_hw_mac = None
+    raw_wifi_mac = env.get("X1E_WIFI_HW_MAC", "").strip()
+    if raw_wifi_mac:
+        try:
+            wifi_hw_mac = parse_unicast_mac(raw_wifi_mac)
+        except ValueError as exc:
+            raise SystemExit(f"X1E_WIFI_HW_MAC is invalid: {exc}")
+    try:
+        require_wifi_hw_mac = _parse_bool_env(env.get("X1E_REQUIRE_WIFI_HW_MAC", ""), "X1E_REQUIRE_WIFI_HW_MAC")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     out = {
         "serial": env["X1E_SERIAL"],
         "mlb": env["X1E_MLB"],
         "ecid": int(env["X1E_ECID"], 16),
         "mac_prefix": mac,
+        "wifi_hw_mac": wifi_hw_mac,
+        "require_wifi_hw_mac": require_wifi_hw_mac,
         "root_uuid": env["X1E_ROOT_UUID"].upper(),
         "boot_uuid": env["X1E_BOOT_UUID"].upper(),
     }
@@ -108,12 +154,29 @@ def empty_nvram_proxy():
     ]
 
 
+# Official 26C62 IPSW 20-byte /product/product-id constants (FairPlayIOKit::GetProductID hard-checks len == 20 B):
+#   - Mac16,1  (J604AP):  DeviceTree.j604ap.im4p
+#   - Mac17,11 (K114cAP): DeviceTree.k114cap.im4p
+_PRODUCT_ID_J604AP = bytes.fromhex("dce55e3a09f3162652f76f44f152f91ead498cf1")
+_PRODUCT_ID_K114CAP = bytes.fromhex("d7d8c529da92e037b5c4ef4d7b51765b657f1de5")
+
 # Model identity presets. Mac17,9 = MacBook Pro 14-inch M5 Pro: inferred (2026-12-08) from macOS 27.2.1 (26B131)'s
 # AppleTopCaseDriverV2 actuator revisions, which follow the M4 Pro/Max order (Mac16,5..8 = 16" Max, 14" Max, 16" Pro, 14" Pro,
-# revisions 11/10/11/10) for Mac17,6..9 (11/10/11/10). The model / regulatory numbers of the M5 Pro are not known: kept from Mac16,1.
+# revisions 11/10/11/10) for Mac17,6..9 (11/10/11/10). The model / regulatory / product-id values of the M5 Pro are not known:
+# kept from Mac16,1 (J604AP) so every preset satisfies FairPlayIOKit::GetProductID's 20-byte length check.
 IDENTITIES = {
-    "Mac16,1": dict(desc="MacBook Pro (14-inch, Nov 2024)", soc="Apple M4 Pro", gpu="Apple M4 Pro GPU (Adreno X1-85)"),
-    "Mac17,9": dict(desc="MacBook Pro (14-inch, M5 Pro)", soc="Apple M5 Pro", gpu="Apple M5 Pro GPU (Adreno X1-85)"),
+    "Mac16,1": dict(
+        desc="MacBook Pro (14-inch, Nov 2024)",
+        soc="Apple M4 Pro",
+        gpu="Apple M4 Pro GPU (Adreno X1-85)",
+        product_id=_PRODUCT_ID_J604AP,
+    ),
+    "Mac17,9": dict(
+        desc="MacBook Pro (14-inch, M5 Pro)",
+        soc="Apple M5 Pro",
+        gpu="Apple M5 Pro GPU (Adreno X1-85)",
+        product_id=_PRODUCT_ID_J604AP,
+    ),
     # 4.86/4.94 (2026-12-09): 完整 Mac17,11 / K114cAP (14-inch PROLED XDR Display) 外形与 MobileGestalt 属性，
     # 来自 UniXNU profiles/os/macos-27.3-26C5035r/profile.toml (BSD-2-Clause-Patent) 与 26B8132/26C60 官方 DeviceTree.k114cap.im4p；
     # 随着 26C60 CoreTypes.bundle 已补齐 Mac17,11 静态 UTType 与灵动岛笔记本图标，root_model 直接设为原生 "Mac17,11"。
@@ -128,7 +191,7 @@ IDENTITIES = {
         unique_model="K114cAP",
         fallback="Mac17,7",
         regulatory="A3375",
-        product_id=bytes.fromhex("d7d8c529da92e037b5c4ef4d7b51765b657f1de5"),
+        product_id=_PRODUCT_ID_K114CAP,
         front_cam_offset=bytes.fromhex("00000000e12a0000e20000006400000000000000"),
         gamut="Rec2020",
         proled_k114=True,
@@ -186,6 +249,13 @@ SOC_PROFILES = {
     },
 }
 _DEFAULT_PROFILE = SOC_PROFILES[DEFAULT_SOC]
+# Opt-in ADT /chosen security-fuse profiles (closed-source AppleImage4 / AMFI consume these):
+#   - "dev" (default, boot-verified safe): debug-enabled=1, production/security-mode/mix-n-match=0
+#   - "prod-fuses" (opt-in A/B): certificate/effective production-status & security-mode=1;
+#                                keeps debug-enabled=1 and mix-n-match-prevention-status=0
+#   - "prod-all"   (opt-in A/B): retail Apple Silicon values for all 6 properties (debug=0, others=1)
+ADT_SECURITY_PROFILES = ("dev", "prod-fuses", "prod-all")
+DEFAULT_ADT_SECURITY_PROFILE = "dev"
 # Guardrail: X1EWifi.cpp allocates its 32-bit coherent DMA pool from un-adopted < 4 GiB free runs.
 MIN_HIGH_DRAM_BASE = 0x100000000
 
@@ -202,8 +272,16 @@ def parse_mpidrs(text: str) -> list[int]:
 def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
               display_gamut: str = "", ecore_count: int = _DEFAULT_PROFILE["ecore_count"], identity: str = "Mac17,9", root_model: str = "",
               dram_base: int = _DEFAULT_PROFILE["dram_base"], dram_size: int = _DEFAULT_PROFILE["dram_size"],
-              mpidrs=_DEFAULT_PROFILE["mpidrs"]) -> bytes:
+              mpidrs=_DEFAULT_PROFILE["mpidrs"],
+              wifi_hw_mac: str = "", security_profile: str = DEFAULT_ADT_SECURITY_PROFILE,
+              require_wifi_hw_mac: Optional[bool] = None) -> bytes:
     ident = IDENTITIES[identity]
+    product_id = ident.get("product_id")
+    if not isinstance(product_id, (bytes, bytearray)) or len(product_id) != PRODUCT_ID_LEN or not any(product_id):
+        raise ValueError(f"Identity {identity!r} must define a non-zero {PRODUCT_ID_LEN}-byte /product/product-id")
+    product_id = bytes(product_id)
+    if security_profile not in ADT_SECURITY_PROFILES:
+        raise ValueError(f"Unsupported security_profile={security_profile!r}; expected one of {ADT_SECURITY_PROFILES}")
     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
         raise ValueError("DarwinBoot window must be 1..30 GiB")
     if dram_base < MIN_HIGH_DRAM_BASE:
@@ -239,9 +317,54 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
     mlb_serial = mid["mlb"]
     ecid = mid["ecid"]
     prov_udid = f"00008132-{ecid:016X}"
-    en0_mac = mid["mac_prefix"] + bytes([0x00, 0x01])
-    wifi_mac = mid["mac_prefix"] + bytes([0x00, 0x02])
+    # Unify /chosen/mac-address-en0 and /chosen/mac-address-wifi0 to the exact same 6-byte Wi-Fi MAC
+    # (matching single-Wi-Fi MacBook Pro contract and preventing en0/wifi0/radio MAC split).
+    # Optional X1E_WIFI_HW_MAC / --wifi-hw-mac supplies the WCN7850 permanent hardware MAC; when
+    # omitted, fall back to a single deterministic LAA MAC derived from X1E_MAC_PREFIX (with an
+    # explicit stderr warning, or a hard error when --require-wifi-hw-mac / X1E_REQUIRE_WIFI_HW_MAC=1).
+    effective_require_hw_mac = mid["require_wifi_hw_mac"] if require_wifi_hw_mac is None else bool(require_wifi_hw_mac)
+    if wifi_hw_mac and wifi_hw_mac.strip():
+        primary_mac = parse_unicast_mac(wifi_hw_mac, allow_laa=not effective_require_hw_mac)
+        mac_source = "cli"
+    elif mid.get("wifi_hw_mac") is not None:
+        primary_mac = mid["wifi_hw_mac"]
+        mac_source = "env"
+        if effective_require_hw_mac and is_laa_mac(primary_mac):
+            raise ValueError(
+                "X1E_WIFI_HW_MAC must be a globally administered (non-LAA, bit 1 of first octet == 0) "
+                "6-byte unicast hardware MAC when --require-wifi-hw-mac / X1E_REQUIRE_WIFI_HW_MAC is enabled"
+            )
+    else:
+        if effective_require_hw_mac:
+            raise ValueError(
+                "Missing Wi-Fi hardware MAC: --require-wifi-hw-mac / X1E_REQUIRE_WIFI_HW_MAC=1 requires "
+                "a valid 6-byte non-LAA unicast hardware MAC via --wifi-hw-mac or X1E_WIFI_HW_MAC"
+            )
+        primary_mac = mid["mac_prefix"] + bytes([0x00, 0x01])
+        mac_source = "fallback"
+
+    if is_laa_mac(primary_mac):
+        if mac_source == "fallback":
+            print(
+                "WARNING: build_x1e_adt: X1E_WIFI_HW_MAC / --wifi-hw-mac not set; falling back to a "
+                "locally administered (LAA) MAC for /chosen/mac-address-{en0,wifi0}. Set X1E_WIFI_HW_MAC "
+                "or pass --wifi-hw-mac with a permanent non-LAA hardware MAC (pass --require-wifi-hw-mac to enforce).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "WARNING: build_x1e_adt: configured Wi-Fi MAC has the locally administered (LAA, 0x02) bit set; "
+                "use a permanent non-LAA hardware unicast MAC in X1E_WIFI_HW_MAC / --wifi-hw-mac "
+                "(pass --require-wifi-hw-mac to enforce).",
+                file=sys.stderr,
+            )
+    en0_mac = primary_mac
+    wifi_mac = primary_mac
     bt_mac = mid["mac_prefix"] + bytes([0x00, 0x03])
+
+    debug_enabled = 0 if security_profile == "prod-all" else 1
+    prod_fuses = 1 if security_profile in ("prod-fuses", "prod-all") else 0
+    mix_n_match_status = 1 if security_profile == "prod-all" else 0
 
     chosen_props = [
         ("random-seed", os.urandom(256)),
@@ -252,7 +375,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("darwinboot-memory-size", u64(window_bytes)),
         ("darwinboot-memory-outside", bytes(16 * 16)),
         *empty_nvram_proxy(),
-        ("debug-enabled", u32(1)),
+        ("debug-enabled", u32(debug_enabled)),
         ("chip-id", u32(0xfe00)),
         ("board-id", u32(0x20)),
         ("unique-chip-id", u64(ecid)),
@@ -262,16 +385,16 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("mac-address-en0", en0_mac),
         # Like iBoot on a Mac: MobileGestalt's Wi-Fi address (UDID inputs) reads /chosen mac-address-wifi0 first; without it every
         # process computing the UDID waited 5 s for an IONetworkController match ("giving up waiting for match", then "Could not
-        # get wifi address"), e.g. system_profiler SPHardwareDataType / System Information. Locally administered, stable.
+        # get wifi address"), e.g. system_profiler SPHardwareDataType / System Information. Unified with mac-address-en0.
         ("mac-address-wifi0", wifi_mac),
         ("mac-address-bluetooth0", bt_mac),
         ("osenvironment", cstr("main")),
         ("crypto-hash-method", cstr("sha2-384")),
         ("security-domain", u32(1)),
-        ("certificate-production-status", u32(0)),
-        ("effective-production-status-ap", u32(0)),
-        ("certificate-security-mode", u32(0)),
-        ("effective-security-mode-ap", u32(0)),
+        ("certificate-production-status", u32(prod_fuses)),
+        ("effective-production-status-ap", u32(prod_fuses)),
+        ("certificate-security-mode", u32(prod_fuses)),
+        ("effective-security-mode-ap", u32(prod_fuses)),
         ("gpu-model", cstr(ident["gpu"])),
         ("gpu-core-count", u32(12)),
     ]
@@ -298,7 +421,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("system-firmware-version", cstr("iBoot-13822.61.12")),
             ("booter-version", cstr("iBoot-13822.61.12")),
             ("chip-epoch", u32(0)),
-            ("mix-n-match-prevention-status", u32(0)),
+            ("mix-n-match-prevention-status", u32(mix_n_match_status)),
         ])
         memmap_props = [
             ("TrustCache", bytes(16)),
@@ -464,11 +587,11 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         *([("fdr-product-type", cstr(identity)), ("compatible-device-fallback", cstr(ident["fallback"]))]
           if "fallback" in ident else []),
         ("partition-style", cstr("macOS")),
+        ("product-id", product_id),
     ]
     if ident.get("proled_k114"):
         gamut_val = display_gamut if display_gamut else ident["gamut"]
         product_props.extend([
-            ("product-id", ident["product_id"]),
             ("front-cam-offset-from-center", ident["front_cam_offset"]),
             ("compatible-app-variant", cstr("MacFamily20,1")),
             ("app-macho-architecture", cstr("arm64")),
@@ -565,24 +688,48 @@ def main():
                         help="High DRAM physical span in bytes (2 MiB aligned)")
     parser.add_argument("--mpidrs", type=parse_mpidrs, default=None,
                         help="Comma-separated hex MPIDR reg values for online CPUs")
+    parser.add_argument("--wifi-hw-mac", default="",
+                        help="Optional 6-byte unicast Wi-Fi hardware MAC (aa:bb:cc:dd:ee:ff); overrides X1E_WIFI_HW_MAC for both mac-address-en0 and mac-address-wifi0")
+    parser.add_argument("--require-wifi-hw-mac", action="store_true", default=False,
+                        help="Fail unless a valid 6-byte non-LAA unicast hardware MAC is provided via --wifi-hw-mac or X1E_WIFI_HW_MAC (env: X1E_REQUIRE_WIFI_HW_MAC=1; default: off)")
+    parser.add_argument("--adt-security-profile", choices=ADT_SECURITY_PROFILES, default=None,
+                        help="Opt-in /chosen security-fuse profile: dev (default, boot-safe), prod-fuses (production/security-mode=1, debug=1, mix-n-match=0), or prod-all (all 6 retail values)")
+    parser.add_argument("--adt-prod-fuses", action="store_true",
+                        help="Shorthand alias for --adt-security-profile prod-fuses (opt-in A/B testing only)")
     parser.add_argument(
         "--output",
         type=Path,
         default=Path(__file__).resolve().parents[2] / "build/efi/kernel-x1e.macho.adt",
     )
     args = parser.parse_args()
+    if args.adt_prod_fuses:
+        if args.adt_security_profile is not None and args.adt_security_profile != "prod-fuses":
+            parser.error("--adt-prod-fuses cannot be combined with a different --adt-security-profile")
+        security_profile = "prod-fuses"
+    else:
+        security_profile = args.adt_security_profile or DEFAULT_ADT_SECURITY_PROFILE
+    if args.wifi_hw_mac:
+        try:
+            parse_unicast_mac(args.wifi_hw_mac, allow_laa=not args.require_wifi_hw_mac)
+        except ValueError as exc:
+            parser.error(f"--wifi-hw-mac: {exc}")
     prof = SOC_PROFILES[args.soc]
     ecore_count = prof["ecore_count"] if args.ecore_count is None else args.ecore_count
     dram_base = prof["dram_base"] if args.dram_base is None else args.dram_base
     dram_size = prof["dram_size"] if args.dram_size is None else args.dram_size
     mpidrs = prof["mpidrs"] if args.mpidrs is None else args.mpidrs
     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
-    adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
-                          display_gamut=args.display_gamut, ecore_count=ecore_count, identity=args.identity, root_model=args.root_model,
-                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs)
+    try:
+        adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
+                              display_gamut=args.display_gamut, ecore_count=ecore_count, identity=args.identity, root_model=args.root_model,
+                              dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs,
+                              wifi_hw_mac=args.wifi_hw_mac, security_profile=security_profile,
+                              require_wifi_hw_mac=True if args.require_wifi_hw_mac else None)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(adt_bytes)
-    print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity})")
+    print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, sec={security_profile}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity})")
 
 
 if __name__ == "__main__":

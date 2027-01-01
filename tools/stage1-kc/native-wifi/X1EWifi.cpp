@@ -46,6 +46,7 @@ extern "C" {
 #include <sys/sysctl.h>
 #include <libkern/c++/OSString.h>
 #include "X1EWifiEthernet.h"
+#include "X1EWifiMacPolicy.h"
 #include "X1EWifiAwdl.h"
 
 // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
@@ -1119,6 +1120,8 @@ nw_control_transport gCtl;
 X1EWifiEthernetOps gEth = {};
 volatile bool gEthAttached = false;
 bool gEthAddressSet = false;
+uint8_t gEthInitialMac[x1e_wifi_mac::kMacLen] = {};
+bool gEthHasInitialMac = false;
 int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
 {
     mbuf_t m = static_cast<mbuf_t>(context);
@@ -1185,6 +1188,16 @@ void ethAttach()
     const OSSymbol *fn = OSSymbol::withCString(kX1EWifiAttachFunction);
     IOReturn r = svc->callPlatformFunction(fn, false, &gEth, nullptr, nullptr, nullptr);
     OSSafeReleaseNULL(fn);
+    if (OSObject *macObj = svc->copyProperty("IOMACAddress")) {
+        if (OSData *macData = OSDynamicCast(OSData, macObj)) {
+            const uint8_t *raw = static_cast<const uint8_t *>(macData->getBytesNoCopy());
+            if (x1e_wifi_mac::isValidUnicastMac(raw, macData->getLength())) {
+                memcpy(gEthInitialMac, raw, x1e_wifi_mac::kMacLen);
+                gEthHasInitialMac = true;
+            }
+        }
+        macObj->release();
+    }
     svc->release();
     gEthAttached = r == kIOReturnSuccess && (gEth.input || gEth.inputPacket) && gEth.inputFlush && gEth.link && gEth.address;
     xlog("en0: attach -> %#x (%s)\n", r, gEthAttached ? "Wi-Fi frames on en0" : "not attached");
@@ -1473,8 +1486,13 @@ void worker(void *, wait_result_t)
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
         }
-        if (gEthAttached && !gEthAddressSet && (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])) {
-            gEth.address(st.mac);
+        if (gEthAttached && !gEthAddressSet && x1e_wifi_mac::isValidUnicastMac(st.mac, sizeof(st.mac))) {
+            if (!gEthHasInitialMac || x1e_wifi_mac::shouldUpdateEn0Mac(gEthInitialMac, st.mac)) {
+                gEth.address(st.mac);
+            } else {
+                xlog("en0: hardware MAC already matches boot ADT (%02x:%02x:%02x:%02x:%02x:%02x); skipping redundant address update\n",
+                     st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
+            }
             gEthAddressSet = true;
         }
         if (radioOn && !awdlRadioSynced) {

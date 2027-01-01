@@ -52,6 +52,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../native-wifi/X1EWifiEthernet.h"
 #include "../native-wifi/X1EWifiIoctlPolicy.h"
+#include "../native-wifi/X1EWifiMacPolicy.h"
 #include "../native-wifi/X1EWifiQuality.h"
 #include "../native-wifi/WifiAwdlIoucRing.h"
 
@@ -658,8 +659,41 @@ void deriveAwdlMac(uint8_t out[6])
 
 bool X1EEthernet::start(IOService *provider)
 {
-    if (fIsAwdl)
+    x1e_wifi_mac::MacSource macSrc = x1e_wifi_mac::MacSource::kFallbackLaa;
+    if (fIsAwdl) {
         deriveAwdlMac(fAddress.bytes);
+    } else {
+        // Initialize en0's MAC from IODeviceTree:/chosen/mac-address-wifi0 (fallback mac-address-en0,
+        // then X1E_LAA_PREFIX:00:01) BEFORE IOEthernetController::start() and attachInterface() so
+        // en0, kIOMACAddress, MobileGestalt, IOTimeSync, and WCN7850 share one immutable MAC from
+        // t=0 with zero mid-boot address jump.
+        constexpr uint8_t kFallbackMac[x1e_wifi_mac::kMacLen] = {X1E_LAA_PREFIX, 0x00, 0x01};
+        uint8_t dtWifi0[x1e_wifi_mac::kMacLen] = {};
+        uint8_t dtEn0[x1e_wifi_mac::kMacLen] = {};
+        size_t dtWifi0Len = 0u;
+        size_t dtEn0Len = 0u;
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            if (OSObject *obj = chosen->copyProperty("mac-address-wifi0")) {
+                if (OSData *data = OSDynamicCast(OSData, obj)) {
+                    dtWifi0Len = data->getLength();
+                    if (dtWifi0Len == x1e_wifi_mac::kMacLen && data->getBytesNoCopy())
+                        memcpy(dtWifi0, data->getBytesNoCopy(), x1e_wifi_mac::kMacLen);
+                }
+                obj->release();
+            }
+            if (OSObject *obj = chosen->copyProperty("mac-address-en0")) {
+                if (OSData *data = OSDynamicCast(OSData, obj)) {
+                    dtEn0Len = data->getLength();
+                    if (dtEn0Len == x1e_wifi_mac::kMacLen && data->getBytesNoCopy())
+                        memcpy(dtEn0, data->getBytesNoCopy(), x1e_wifi_mac::kMacLen);
+                }
+                obj->release();
+            }
+            chosen->release();
+        }
+        macSrc = x1e_wifi_mac::selectInitialEn0Mac(
+            dtWifi0, dtWifi0Len, dtEn0, dtEn0Len, kFallbackMac, fAddress.bytes);
+    }
     if (!IOEthernetController::start(provider))
         return false;
 
@@ -699,8 +733,13 @@ bool X1EEthernet::start(IOService *provider)
     fInterface->registerService(kIOServiceSynchronous);
 
     const uint8_t *m = fAddress.bytes;
-    IOLog("[x1e-net] %s (IOBuiltin) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-          fIsAwdl ? "awdl0" : "en0", m[0], m[1], m[2], m[3], m[4], m[5]);
+    if (fIsAwdl) {
+        IOLog("[x1e-net] awdl0 (IOBuiltin) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+              m[0], m[1], m[2], m[3], m[4], m[5]);
+    } else {
+        IOLog("[x1e-net] en0 (IOBuiltin, mac-src=%s) published, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+              x1e_wifi_mac::macSourceName(macSrc), m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
 
     if (!fIsAwdl) {
         gEth = this;
@@ -996,7 +1035,7 @@ IOReturn X1EEthernet::gatedAddress(OSObject *owner, void *mac, void *, void *, v
 {
     X1EEthernet *self = static_cast<X1EEthernet *>(owner);
     const uint8_t *m = static_cast<const uint8_t *>(mac);
-    if (!memcmp(self->fAddress.bytes, m, 6))
+    if (!x1e_wifi_mac::shouldUpdateEn0Mac(self->fAddress.bytes, m))
         return kIOReturnSuccess;
     memcpy(self->fAddress.bytes, m, 6);
     ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
