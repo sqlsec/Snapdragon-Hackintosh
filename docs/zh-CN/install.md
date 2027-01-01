@@ -249,6 +249,8 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 计数在 IORegistry：`X1EGpuRawWaitFromR0` / `FromR1` 是等待次数，`X1EGpuRawWaitUs` 是累计微秒，`X1EGpuRawProceeded` 是没等到就放行的次数。放行次数持续增加，说明有程序长时间占住 GPU。如需对照，加 `x1e-gpu-raw=0` 后重启即可关闭。显式栅栏同步不受影响。
 
+**空闲 GPU 导入页回收（实验）**。在已启用跨队列跟踪的双队列独立测试项中添加 `x1e-gpu-idle-unpin-ms=2000`，空闲门槛为两秒。GPU 进入休眠前可以提前回收。两条队列都必须完成，WindowServer 不参与。下次提交会恢复全部缺失的导入映射，可能增加首次提交延迟。IORegistry 中的 `X1EGpuIdleUnpins` 和 `X1EGpuIdleUnpinMiB` 分别累计解除固定的次数及 MiB，包含重复回收。移除该参数或设为 0 即恢复默认关闭。
+
 ### 6.2 可选：灵动岛按需显示（仅限 26C60）
 
 **历史实测**（Yoga Slim 7x，macOS 27.3，默认机型 `Mac17,11`）：空闲时隐藏小黑胶囊，隔空投送或屏幕共享时仍显示活动卡片。保持默认启动参数即可。`x1e-notch-mode` 只改变面板几何，无法控制空闲状态。复核 4.95 和 4.96 的实机截图，活动胶囊上沿（`y=16` 行居中 145 像素）露出的黑色像素数从 48 降到 0（RGB 各通道均小于 10）。

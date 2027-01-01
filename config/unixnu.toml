@@ -22,6 +22,9 @@ enabled = true
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
 # x1e-gpu-raw (default 1): a submission waits for the other GPU ring to finish the shared pages it reads.
 # The wait is bounded and never rejects a submission. x1e-gpu-raw=0 turns it off for comparison.
+# Experimental idle reclamation (dual-ring RAW only) defaults to off.
+# x1e-gpu-idle-unpin-ms=2000 ages idle imports for 2 s.
+# Pre-slumber may reclaim earlier after both rings drain. Remove the option or set it to 0 to disable.
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.
 [[entry]]
 id = "macos"

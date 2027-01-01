@@ -45,6 +45,11 @@ static uint64_t           gSliceBitmap  = 0ULL;
 static IOLock            *gSliceLock    = nullptr;
 static uint64_t           gNextClientId = 1ULL;
 static uint32_t           gPriorityLogs = 0u;
+// Opt-in dual-ring import residency. Keep the handle and IOVA stable while
+// releasing the physical pages of an idle client. See also Yoga #56.
+static uint32_t           gGpuIdleUnpinMs = 0u;
+static uint64_t           gIdleUnpinTotal = 0ULL;
+static uint64_t           gIdleUnpinBytes = 0ULL;
 
 // Lightweight periodic GPU perf telemetry (logged at most once every 5 seconds)
 static uint64_t gPerfLastLogAbs = 0;
@@ -262,7 +267,9 @@ struct ClientBo {
     bool inUse = false;
     bool imported = false;
     bool readOnly = false;   // imported from memory the caller cannot write (file mappings, PROT_READ): pinned and GPU-mapped read-only
-    bool mapped = false;
+    bool mapped = false;     // userland has a valid iova mapping (may be idle-unpinned)
+    bool prepared = false;   // md->prepare succeeded: the pages are wired until completed
+    bool pinned = false;     // SMMU mapping active and counted in fMappedBytes/fMappedBos
     bool contig2m = false;
     bool pendingFree = false;
     uint32_t pinCount = 0;
@@ -276,6 +283,7 @@ struct ClientBo {
     uint64_t cachedWritePa = 0;
     uint64_t cachedWriteOffset = 0;
     uint64_t userAddr = 0;   // imports: caller's address (VA dump: same address imported more than once)
+    uint64_t lastUseAbs = 0; // last BoMap/submit time; idle sweep ages from here
     uint32_t cpuToken = 0;
     uint32_t metaLen = 0;
     char meta[NativeAdrenoAbiMetadataBytes];
@@ -283,7 +291,7 @@ struct ClientBo {
 
     uint64_t writePage(uint64_t offset)
     {
-        if (!md || offset >= bytes)
+        if (!md || (imported && !prepared) || offset >= bytes)
             return 0;
         if (!cachedWritePa || cachedWriteOffset != offset) {
             cachedWritePa = md->getPhysicalSegment(offset, nullptr, kIOMemoryMapperNone);
@@ -300,6 +308,8 @@ struct DetachedBo {
     uint64_t bytes = 0;
     uint64_t allocBytes = 0;
     bool mapped = false;
+    bool prepared = false;
+    bool pinned = false;
     bool imported = false;
     bool readOnly = false;
     bool contig2m = false;
@@ -324,15 +334,16 @@ static void finalizeDetachedBo(const DetachedBo &d)
                 break;
         }
     }
-    if (d.mapped && d.md) {
+    if (d.pinned && d.md) {
         x1eGpuUnmapClientPagesDeferred(d.iova, d.bytes, d.md, d.readOnly);
         return;
     }
-    if (d.mapped) {
+    if (d.pinned) {
         x1eGpuUnmapClientPages(d.iova, d.bytes);
     }
     if (d.md) {
-        d.md->complete(d.readOnly ? kIODirectionOut : kIODirectionInOut);
+        if (d.prepared)
+            d.md->complete(d.readOnly ? kIODirectionOut : kIODirectionInOut);
         d.md->release();
     }
 }
@@ -382,11 +393,22 @@ public:
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
                                  IOMemoryDescriptor **memory) override;
 
+    static bool initIdleRegistry();
+    static void sweepAllIdleClients(bool forceAll);
 private:
     task_t fTask = nullptr;
     IOLock *fLock = nullptr;
+    IOLock *fMemLock = nullptr;   // serializes BoMap/BoFree/submit re-pin and idle sweep
     ClientBo *fBos = nullptr;
     X1EHandleIndex *fHandleIndex = nullptr;
+    static IOLock *sClientsLock;
+    static NativeAdrenoUserClient *sClientsHead;
+    NativeAdrenoUserClient *fNextClient = nullptr;
+    bool fRegistered = false;
+    uint32_t fSubmitsInFlight = 0;
+    // Protected by fLock. Implicit/partial manifests may use any mapped import.
+    bool fNeedsRepin = false;
+    uint64_t fLastSubmitAbs = 0;
     uint32_t fBoLive = 0, fBoPeak = 0;
     uint64_t fBoRejects = 0;
     uint64_t fNextHandle = 1;
@@ -422,6 +444,13 @@ private:
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
+    void accountPinLocked(ClientBo *bo);
+    void registerIdleClient();
+    void unregisterIdleClient();
+    void sweepIdleImports(bool forceAll);
+    bool beginSubmit();
+    void finishSubmit(bool success);
+    IOReturn ensureImportsPinned();
 
     ClientBo *allocBoSlotLocked();
     ClientBo *findBoLocked(uint64_t handle);
@@ -435,10 +464,24 @@ private:
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
 OSDefineMetaClassAndStructors(NativeAdrenoUserClient, IOUserClient)
 
+IOLock *NativeAdrenoUserClient::sClientsLock = nullptr;
+NativeAdrenoUserClient *NativeAdrenoUserClient::sClientsHead = nullptr;
+
+bool NativeAdrenoUserClient::initIdleRegistry()
+{
+    if (!sClientsLock)
+        sClientsLock = IOLockAlloc();
+    return sClientsLock != nullptr;
+}
+
 bool NativeAdrenoGpuPublished::init(OSDictionary *dict)
 {
     if (!IOService::init(dict))
         return false;
+    uint32_t idleMs = 0;
+    if (PE_parse_boot_argn("x1e-gpu-idle-unpin-ms", &idleMs, sizeof(idleMs)) &&
+        idleMs && NativeAdrenoUserClient::initIdleRegistry())
+        gGpuIdleUnpinMs = idleMs;
     setName("NativeAdrenoGpuPublished");
     setProperty("IOClass", "NativeAdrenoGpuPublished");
     setProperty("chip-id", 0x43050C01ULL, 32);
@@ -481,6 +524,7 @@ void NativeAdrenoGpuPublished::free()
 
 void NativeAdrenoUserClient::free()
 {
+    if (fMemLock) unregisterIdleClient();
     if (fRaw) {
         fRaw->release();
         fRaw = nullptr;
@@ -622,6 +666,10 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
     fLock = IOLockAlloc();
     fGate = IORWLockAlloc();
+    if (gGpuIdleUnpinMs && !fIsWindowServer && x1eGpuTracksRingDeps()) {
+        fMemLock = IOLockAlloc();
+        if (!fMemLock) return false;
+    }
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
     fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
     if (!fLock || !fGate || !fBos || !fHandleIndex)
@@ -670,7 +718,45 @@ bool NativeAdrenoUserClient::start(IOService *provider)
     setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
     setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanFalse);
     setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    // Publish to the idle sweep only after the client has its own locking policy.
+    if (fMemLock) registerIdleClient();
     return true;
+}
+
+void NativeAdrenoUserClient::registerIdleClient()
+{
+    if (!sClientsLock) return;
+    IOLockLock(sClientsLock);
+    if (!fRegistered) {
+        fNextClient = sClientsHead;
+        sClientsHead = this;
+        fRegistered = true;
+    }
+    IOLockUnlock(sClientsLock);
+}
+
+void NativeAdrenoUserClient::unregisterIdleClient()
+{
+    if (!sClientsLock) return;
+    IOLockLock(sClientsLock);
+    if (fRegistered) {
+        NativeAdrenoUserClient **at = &sClientsHead;
+        while (*at) {
+            if (*at == this) { *at = fNextClient; break; }
+            at = &(*at)->fNextClient;
+        }
+        fNextClient = nullptr;
+        fRegistered = false;
+    }
+    IOLockUnlock(sClientsLock);
+}
+
+void NativeAdrenoUserClient::sweepAllIdleClients(bool forceAll)
+{
+    if (!sClientsLock || !IOLockTryLock(sClientsLock)) return;
+    for (NativeAdrenoUserClient *c = sClientsHead; c; c = c->fNextClient)
+        c->sweepIdleImports(forceAll);
+    IOLockUnlock(sClientsLock);
 }
 
 void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
@@ -708,13 +794,16 @@ void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
     out.bytes      = bo->bytes;
     out.allocBytes = bo->allocBytes;
     out.mapped     = bo->mapped;
+    out.prepared   = bo->prepared;
+    out.pinned     = bo->pinned;
     out.imported   = bo->imported;
     out.readOnly   = bo->readOnly;
     out.contig2m   = bo->contig2m;
-    if (bo->mapped) {
-        bo->mapped = false;
+    if (bo->pinned) {
+        bo->pinned = false;
         accountUnmapLocked(bo);
     }
+    bo->mapped = false;
     if (fHandleIndex && bo->handle)
         fHandleIndex->remove(bo->handle);
     if (fBoLive) --fBoLive;
@@ -804,6 +893,204 @@ void NativeAdrenoUserClient::accountUnmapLocked(ClientBo *bo)
     if (bo->imported) fMappedImported -= (fMappedImported > bo->bytes) ? bo->bytes : fMappedImported;
 }
 
+void NativeAdrenoUserClient::accountPinLocked(ClientBo *bo)
+{
+    if (!bo) return;
+    fMappedBytes += bo->bytes;
+    fMappedBos++;
+    if (bo->imported) fMappedImported += bo->bytes;
+    if (fMappedBytes > fMappedPeak) {
+        __atomic_store_n(&fMappedPeak, fMappedBytes, __ATOMIC_RELAXED);
+        fPeakImported = fMappedImported;
+    }
+}
+
+// Build only while the descriptor is prepared. A new prepare can yield
+// different physical runs even if the IOVA and the handle never changed.
+static x1e_raw::Map *buildImportMap(IOMemoryDescriptor *md, uint64_t bytes, x1e_raw::State *state)
+{
+    auto *map = x1e_raw::Map::build(bytes, [md](uint64_t off, uint64_t &pa, uint64_t &len) {
+        IOByteCount n = 0;
+        pa = md->getPhysicalSegment(off, &n, kIOMemoryMapperNone);
+        len = n;
+        return pa && len;
+    }, state->reserve);
+    if (map && map->fallback()) __atomic_add_fetch(&gRawReserve,1ULL,__ATOMIC_RELAXED);
+    if (!map) __atomic_add_fetch(&gRawAllocErrors,1ULL,__ATOMIC_RELAXED);
+    return map;
+}
+
+bool NativeAdrenoUserClient::beginSubmit()
+{
+    IOLockLock(fLock);
+    ++fSubmitsInFlight;
+    const bool cold = fNeedsRepin;
+    IOLockUnlock(fLock);
+    return cold;
+}
+
+void NativeAdrenoUserClient::finishSubmit(bool success)
+{
+    const uint64_t now = mach_absolute_time();
+    IOLockLock(fLock);
+    if (success && now > fLastSubmitAbs) fLastSubmitAbs = now;
+    if (fSubmitsInFlight) --fSubmitsInFlight;
+    IOLockUnlock(fLock);
+}
+
+IOReturn NativeAdrenoUserClient::ensureImportsPinned()
+{
+    if (!fMemLock || !x1eGpuTracksRingDeps()) return kIOReturnNotReady;
+    IOLockLock(fMemLock);
+    auto pinOne = [this](uint64_t handle) -> IOReturn {
+        IOLockLock(fLock);
+        ClientBo *bo = findBoLocked(handle);
+        if (!bo || !bo->imported || !bo->mapped || bo->pendingFree) {
+            IOLockUnlock(fLock);
+            return kIOReturnSuccess;
+        }
+        if (bo->prepared && bo->pinned) {
+            IOLockUnlock(fLock);
+            return kIOReturnSuccess;
+        }
+        const bool needPrep = !bo->prepared;
+        IOMemoryDescriptor *md = bo->md;
+        const uint64_t iova = bo->iova;
+        const uint64_t bytes = bo->bytes;
+        const bool readOnly = bo->readOnly;
+        IOLockUnlock(fLock);
+        if (!md) return kIOReturnNotReady;
+        if (needPrep) {
+            IOReturn pr = md->prepare(readOnly ? kIODirectionOut : kIODirectionInOut);
+            if (pr != kIOReturnSuccess) return pr;
+        }
+        x1e_raw::Map *rebuilt = nullptr;
+        if (x1eGpuTracksRingDeps()) {
+            rebuilt = buildImportMap(md, bytes, fRaw);
+            if (!rebuilt) {
+                if (needPrep) md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+                return kIOReturnNoResources;
+            }
+        }
+        IOReturn mr = x1eGpuMapClientPages(iova, md, bytes, true, 3u, readOnly);
+        if (mr != kIOReturnSuccess) {
+            if (rebuilt) rebuilt->destroy();
+            if (needPrep) md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+            return mr;
+        }
+        IOLockLock(fLock);
+        ClientBo *cur = findBoLocked(handle);
+        if (!cur || cur != bo || !cur->inUse || !cur->imported) {
+            IOLockUnlock(fLock);
+            if (rebuilt) rebuilt->destroy();
+            x1eGpuUnmapClientPages(iova, bytes);
+            if (needPrep) md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+            return kIOReturnNotFound;
+        }
+        if (rebuilt) cur->rawMap = rebuilt;
+        cur->prepared = true;
+        if (!cur->pinned) {
+            cur->pinned = true;
+            accountPinLocked(cur);
+        }
+        IOLockUnlock(fLock);
+        return kIOReturnSuccess;
+    };
+
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(fLock);
+    for (uint32_t i = 0; fNeedsRepin && i < kMaxClientBos && rc == kIOReturnSuccess; i++) {
+        ClientBo &bo = fBos[i];
+        if (bo.inUse && bo.imported && bo.mapped && !bo.pendingFree &&
+            !(bo.prepared && bo.pinned)) {
+            const uint64_t handle = bo.handle;
+            IOLockUnlock(fLock);
+            rc = pinOne(handle);
+            IOLockLock(fLock);
+        }
+    }
+    // Partial failure leaves the client cold. A retry skips successful maps.
+    if (rc == kIOReturnSuccess) fNeedsRepin = false;
+    IOLockUnlock(fLock);
+    IOLockUnlock(fMemLock);
+    return rc;
+}
+
+void NativeAdrenoUserClient::sweepIdleImports(bool forceAll)
+{
+    if (!fMemLock || !fLock || !fBos) return;
+    if (!gGpuIdleUnpinMs || fIsWindowServer || !x1eGpuTracksRingDeps()) return;
+    struct SweepItem {
+        IOMemoryDescriptor *md;
+        uint64_t iova;
+        uint64_t bytes;
+        x1e_raw::Map *rawMap;
+        bool readOnly;
+    };
+    const uint64_t now = mach_absolute_time();
+    const uint64_t idleNs = static_cast<uint64_t>(gGpuIdleUnpinMs) * 1000000ULL;
+    uint32_t total = 0, cursor = 0;
+    if (!IOLockTryLock(fMemLock)) return;
+    for (;;) {
+        SweepItem items[32] = {};
+        uint32_t n = 0;
+        IOLockLock(fLock);
+        // The snapshot, cold flag and submit admission share fLock. If a
+        // submit arrives between batches it waits for fMemLock to re-pin.
+        uint64_t age = 0;
+        if (!forceAll && fLastSubmitAbs && now > fLastSubmitAbs)
+            absolutetime_to_nanoseconds(now - fLastSubmitAbs, &age);
+        if (!fSubmitsInFlight && fMappedImported &&
+            (forceAll || !fLastSubmitAbs || age >= idleNs) &&
+            x1eGpuRawReclaimReady()) {
+            for (; cursor < kMaxClientBos && n < 32u; ++cursor) {
+                ClientBo &bo = fBos[cursor];
+                if (!bo.inUse || !bo.imported || bo.pendingFree || bo.pinCount ||
+                    bo.submitPins || !bo.prepared || !bo.mapped || !bo.pinned || !bo.rawMap)
+                    continue;
+                if (!forceAll) {
+                    if (bo.lastUseAbs == 0) {
+                        bo.lastUseAbs = now;
+                        continue;
+                    }
+                    uint64_t ageNs = 0;
+                    if (now > bo.lastUseAbs)
+                        absolutetime_to_nanoseconds(now - bo.lastUseAbs, &ageNs);
+                    if (ageNs < idleNs) continue;
+                }
+                items[n].rawMap = bo.rawMap;
+                bo.rawMap = nullptr;
+                bo.cachedWritePa = bo.cachedWriteOffset = 0;
+                fNeedsRepin = true;
+                items[n].md = bo.md;
+                items[n].iova = bo.iova;
+                items[n].bytes = bo.bytes;
+                items[n].readOnly = bo.readOnly;
+                bo.prepared = false;
+                bo.pinned = false;
+                accountUnmapLocked(&bo);
+                n++;
+            }
+        }
+        IOLockUnlock(fLock);
+        if (n == 0) break;
+        total += n;
+        for (uint32_t k = 0; k < n; k++) {
+            // Drop only the BO reference. Retired ledger views have their
+            // own references and are reclaimed by the normal CP path.
+            if (items[k].rawMap && items[k].rawMap->drop()) items[k].rawMap->destroy();
+            x1eGpuUnmapClientPages(items[k].iova, items[k].bytes);
+            if (items[k].md)
+                items[k].md->complete(items[k].readOnly ? kIODirectionOut : kIODirectionInOut);
+            __atomic_add_fetch(&gIdleUnpinTotal, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&gIdleUnpinBytes, items[k].bytes, __ATOMIC_RELAXED);
+        }
+        if (n < 32u) break;
+    }
+    IOLockUnlock(fMemLock);
+    if (total) publishVa(false);
+}
+
 // VA dump (2026-12-04): when a client passes 75% of its slice or a map fails, log what is mapped: imported vs owned bytes,
 // a size histogram, and imports whose user address is mapped more than once (the same IOSurface imported repeatedly
 // instead of reusing one import). At most once per 10 s per client. Caller holds fLock.
@@ -820,7 +1107,7 @@ void NativeAdrenoUserClient::dumpVaLocked(const char *why)
     struct Top { uint64_t addr, bytes, n; } top[4] = {};
     for (uint32_t i = 0; i < kMaxClientBos; i++) {
         const ClientBo &b = fBos[i];
-        if (!b.inUse || !b.mapped) continue;
+        if (!b.inUse || !b.pinned) continue;
         int k = 0;
         while (k < 5 && b.bytes >= kEdges[k]) k++;
         if (b.imported) { impN[k]++; impB[k] += b.bytes; } else { ownN[k]++; ownB[k] += b.bytes; }
@@ -828,11 +1115,11 @@ void NativeAdrenoUserClient::dumpVaLocked(const char *why)
         // Count this address once, at its first mapped occurrence.
         bool first = true;
         for (uint32_t j = 0; j < i && first; j++)
-            if (fBos[j].inUse && fBos[j].mapped && fBos[j].imported && fBos[j].userAddr == b.userAddr) first = false;
+            if (fBos[j].inUse && fBos[j].pinned && fBos[j].imported && fBos[j].userAddr == b.userAddr) first = false;
         if (!first) continue;
         uint64_t n = 0, bytes = 0;
         for (uint32_t j = i; j < kMaxClientBos; j++)
-            if (fBos[j].inUse && fBos[j].mapped && fBos[j].imported && fBos[j].userAddr == b.userAddr) { n++; bytes += fBos[j].bytes; }
+            if (fBos[j].inUse && fBos[j].pinned && fBos[j].imported && fBos[j].userAddr == b.userAddr) { n++; bytes += fBos[j].bytes; }
         if (n < 2) continue;
         dupBos += n - 1;
         dupBytes += bytes - bytes / n;
@@ -867,6 +1154,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
         DetachedBo batch[64];
         uint32_t n = 0u;
         bool hasPinned = false;
+        if (fMemLock) IOLockLock(fMemLock);
         IOLockLock(fLock);
         for (uint32_t i = 0; i < kMaxClientBos; i++) {
             if (!fBos[i].inUse) continue;
@@ -884,6 +1172,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
         IOLockUnlock(fLock);
         for (uint32_t k = 0u; k < n; k++)
             finalizeDetachedBo(batch[k]);
+        if (fMemLock) IOLockUnlock(fMemLock);
         if (n == 0u) {
             if (!hasPinned)
                 break;
@@ -896,6 +1185,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
 
 void NativeAdrenoUserClient::stop(IOService *provider)
 {
+    if (fMemLock) unregisterIdleClient();
     cleanupAllBos();
     releaseClientStorage();
     IOUserClient::stop(provider);
@@ -918,6 +1208,10 @@ void NativeAdrenoUserClient::releaseClientStorage()
         IOFree(fHandleIndex, sizeof(X1EHandleIndex));
         fHandleIndex = nullptr;
     }
+    if (fMemLock) {
+        IOLockFree(fMemLock);
+        fMemLock = nullptr;
+    }
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;
@@ -926,6 +1220,9 @@ void NativeAdrenoUserClient::releaseClientStorage()
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
+    // The idle sweeper runs outside fGate. Remove this client and wait for
+    // any sweep already walking it before draining or releasing its BOs.
+    if (fMemLock) unregisterIdleClient();
     if (fGate) {
         IORWLockWrite(fGate);
         fClosing = true;
@@ -1204,6 +1501,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         slot->bytes      = in->bytes;
         slot->allocBytes = allocBytes;
         slot->md         = bmd;
+        slot->prepared   = true;
         out->handle  = slot->handle;
         IOLockUnlock(fLock);
         __atomic_fetch_add(&gLiveAllocBytes, in->bytes, __ATOMIC_RELAXED);
@@ -1243,15 +1541,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         if (!imd) return kIOReturnVMError;
         x1e_raw::Map *rawMap = nullptr;
         if (x1eGpuTracksRingDeps()) {
-            rawMap = x1e_raw::Map::build(in->bytes, [imd](uint64_t off, uint64_t &pa, uint64_t &len) {
-                IOByteCount n = 0;
-                pa = imd->getPhysicalSegment(off, &n, kIOMemoryMapperNone);
-                len = n;
-                return pa && len;
-            }, fRaw->reserve);
-            if (rawMap && rawMap->fallback()) __atomic_add_fetch(&gRawReserve,1ULL,__ATOMIC_RELAXED);
+            rawMap = buildImportMap(imd, in->bytes, fRaw);
             if (!rawMap) {
-                __atomic_add_fetch(&gRawAllocErrors,1ULL,__ATOMIC_RELAXED);
                 imd->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
                 imd->release();
                 return kIOReturnNoResources;
@@ -1275,6 +1566,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         slot->bytes    = in->bytes;
         slot->userAddr = in->address;
         slot->md       = imd;
+        slot->prepared = true;
+        slot->lastUseAbs = mach_absolute_time();
         out->handle    = slot->handle;
         IOLockUnlock(fLock);
         __atomic_fetch_add(&gPerfImports, 1, __ATOMIC_RELAXED);
@@ -1291,14 +1584,17 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         if (in->iova < fVaStart || in->iova >= fVaStart + fVaSize || (in->iova & 4095ULL))
             return kIOReturnBadArgument;
 
+        if (fMemLock) IOLockLock(fMemLock);
         IOLockLock(fLock);
         ClientBo *bo = findBoLocked(in->handle);
         if (!bo || !bo->md) {
             IOLockUnlock(fLock);
+            if (fMemLock) IOLockUnlock(fMemLock);
             return kIOReturnNotFound;
         }
         if (bo->submitPins) {
             IOLockUnlock(fLock);
+            if (fMemLock) IOLockUnlock(fMemLock);
             return kIOReturnBusy;
         }
         const uint32_t slotIdx = static_cast<uint32_t>(bo - fBos);
@@ -1306,18 +1602,52 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         IOMemoryDescriptor *md = bo->md;
         const uint64_t bytes = bo->bytes;
         const bool readOnly = bo->readOnly;
+        const bool needPrepare = !bo->prepared;
         uint64_t oldIova = 0ULL;
         uint64_t oldBytes = 0ULL;
         if (bo->mapped) {
-            oldIova = bo->iova;
-            oldBytes = bo->bytes;
             bo->mapped = false;
-            accountUnmapLocked(bo);
+            if (bo->pinned) {
+                oldIova = bo->iova;
+                oldBytes = bo->bytes;
+                bo->pinned = false;
+                accountUnmapLocked(bo);
+            }
         }
         IOLockUnlock(fLock);
 
-        if (oldBytes)
+        if (oldBytes) {
             x1eGpuUnmapClientPages(oldIova, oldBytes);
+            oldIova = 0ULL;
+            oldBytes = 0ULL;
+        }
+        x1e_raw::Map *rebuilt = nullptr;
+        if (needPrepare) {
+            IOReturn pr = md->prepare(readOnly ? kIODirectionOut : kIODirectionInOut);
+            if (pr == kIOReturnSuccess && bo->imported && x1eGpuTracksRingDeps()) {
+                rebuilt = buildImportMap(md, bytes, fRaw);
+                if (!rebuilt) {
+                    md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+                    pr = kIOReturnNoResources;
+                }
+            }
+            if (pr != kIOReturnSuccess) {
+                IOLockLock(fLock);
+                ClientBo *failedBo = &fBos[slotIdx];
+                if (failedBo->pinCount > 0u) failedBo->pinCount--;
+                bool didDetachFail = false;
+                DetachedBo detachedFail{};
+                if (failedBo->pendingFree && failedBo->pinCount == 0u) {
+                    detachBoSlotLocked(failedBo, detachedFail);
+                    didDetachFail = true;
+                }
+                IOLockUnlock(fLock);
+                if (didDetachFail) finalizeDetachedBo(detachedFail);
+                if (fMemLock) IOLockUnlock(fMemLock);
+                publishVa(true);
+                return pr;
+            }
+        }
 
         uint64_t t0 = mach_absolute_time();
         // X1E80100 Adreno X1-85 passed bidirectional hardware IO-coherency test:
@@ -1341,6 +1671,9 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         ClientBo *pinnedBo = &fBos[slotIdx];
         if (pinnedBo->pinCount > 0u)
             pinnedBo->pinCount--;
+        // prepare() succeeded for this attempt (or the BO was already wired).
+        pinnedBo->prepared = true;
+        if (rebuilt) pinnedBo->rawMap = rebuilt;
         if (pinnedBo->pendingFree) {
             freedMidMap = true;
             if (ret == kIOReturnSuccess)
@@ -1352,24 +1685,23 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         } else if (ret == kIOReturnSuccess) {
             if (pinnedBo->mapped) {
                 // Defensive cleanup if another thread raced BoMap on the same handle
-                oldIova = pinnedBo->iova;
-                oldBytes = pinnedBo->bytes;
                 pinnedBo->mapped = false;
-                accountUnmapLocked(pinnedBo);
+                if (pinnedBo->pinned) {
+                    oldIova = pinnedBo->iova;
+                    oldBytes = pinnedBo->bytes;
+                    pinnedBo->pinned = false;
+                    accountUnmapLocked(pinnedBo);
+                }
             } else {
                 oldBytes = 0ULL;
             }
             pinnedBo->mapped = true;
+            pinnedBo->pinned = true;
             pinnedBo->iova   = in->iova;
+            pinnedBo->lastUseAbs = mach_absolute_time();
             out->iova        = in->iova;
             args->structureOutputSize = sizeof(*out);
-            fMappedBytes += pinnedBo->bytes;
-            fMappedBos++;
-            if (pinnedBo->imported) fMappedImported += pinnedBo->bytes;
-            if (fMappedBytes > fMappedPeak) {
-                __atomic_store_n(&fMappedPeak, fMappedBytes, __ATOMIC_RELAXED);
-                fPeakImported = fMappedImported;
-            }
+            accountPinLocked(pinnedBo);
             if (fMappedBytes >= fVaSize - fVaSize / 4)
                 dumpVaLocked("75%");
         } else {
@@ -1385,6 +1717,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             x1eGpuUnmapClientPages(oldIova, oldBytes);
         if (didDetach)
             finalizeDetachedBo(detached);
+        if (fMemLock) IOLockUnlock(fMemLock);
         if (freedMidMap) {
             publishVa(false);
             return kIOReturnNotFound;
@@ -1401,6 +1734,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         bool found = false;
         bool didDetach = false;
         DetachedBo detached{};
+        if (fMemLock) IOLockLock(fMemLock);
         IOLockLock(fLock);
         ClientBo *bo = findBoLocked(in->handle);
         if (bo) {
@@ -1417,6 +1751,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
         IOLockUnlock(fLock);
         if (didDetach)
             finalizeDetachedBo(detached);
+        if (fMemLock) IOLockUnlock(fMemLock);
         publishVa(false);
         return found ? kIOReturnSuccess : kIOReturnNotFound;
     }
@@ -1569,6 +1904,17 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                 IOLockUnlock(fLock);
             }
         };
+        // Do this before collecting RAW views and display PAs. Even a
+        // successful Flex manifest can omit read-only or implicit imports.
+        // Only the first submit after an eviction walks the BO table.
+        const bool reclaimableImports = fMemLock != nullptr;
+        if (reclaimableImports && beginSubmit()) {
+            IOReturn pinRc = ensureImportsPinned();
+            if (pinRc != kIOReturnSuccess) {
+                finishSubmit(false);
+                return pinRc;
+            }
+        }
         IOReturn valid = kIOReturnSuccess;
         if (accessCount > 0u) {
             IOLockLock(fLock);
@@ -1590,7 +1936,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                         valid = kIOReturnBadArgument;
                         break;
                     }
-                    if (!bo->rawMap || !bo->mapped || bo->pinCount == UINT32_MAX) {
+                    if (!bo->rawMap || !bo->mapped || !bo->prepared || !bo->pinned || bo->pinCount == UINT32_MAX) {
                         valid = kIOReturnNotReady;
                         break;
                     }
@@ -1610,6 +1956,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
             IOLockUnlock(fLock);
             if (valid != kIOReturnSuccess) {
                 releasePins();
+                if (reclaimableImports) finishSubmit(false);
                 __atomic_add_fetch(&gRawInvalid,1ULL,__ATOMIC_RELAXED);
                 return valid;
             }
@@ -1650,6 +1997,7 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
                                      fIsWindowServer ? nullptr : &pace);
         if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
         releasePins();
+        if (reclaimableImports) finishSubmit(ret == kIOReturnSuccess);
         if (ret == kIOReturnSuccess) {
             scanWatchWrites(writePas, writeCount);
             if (ringIdx != 0u || writeCount == 0u)
@@ -2326,6 +2674,8 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuR1PaceChanged", r1stats.changed, 64);
     X1ERawStats raw{};
     x1eGpuGetRawStats(&raw);
+    svc->setProperty("X1EGpuIdleUnpins", __atomic_load_n(&gIdleUnpinTotal, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuIdleUnpinMiB", __atomic_load_n(&gIdleUnpinBytes, __ATOMIC_RELAXED) >> 20, 64);
     svc->setProperty("X1EGpuRawEnabled", x1eGpuTracksRingDeps());
     svc->setProperty("X1EGpuRawBatches", raw.batches, 64);
     svc->setProperty("X1EGpuRawWaitFromR0", raw.fromR0, 64);
@@ -2450,4 +2800,10 @@ void x1eAdrenoServiceRefreshTelemetry()
 void x1eAdrenoServicePeriodicTelemetry()
 {
     maybeLogGpuPerf();
+}
+
+void x1eAdrenoSweepIdleImports(bool beforeSlumber)
+{
+    if (gGpuIdleUnpinMs && x1eGpuTracksRingDeps())
+        NativeAdrenoUserClient::sweepAllIdleClients(beforeSlumber);
 }

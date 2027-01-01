@@ -261,6 +261,8 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 The counters are in IORegistry: `X1EGpuRawWaitFromR0` / `FromR1` count the waits, `X1EGpuRawWaitUs` is the total in microseconds, and `X1EGpuRawProceeded` counts submissions that went ahead without the result. If that last number keeps growing, some program is holding the GPU for a long time. To compare, add `x1e-gpu-raw=0` and reboot; that turns the check off. Explicit fences are not affected.
 
+**Idle GPU imports (experimental)**. On an independent dual-ring test entry with cross-ring tracking enabled, add `x1e-gpu-idle-unpin-ms=2000` for a two-second idle threshold. Before GPU slumber the driver can reclaim earlier. Both rings must drain, and WindowServer is excluded. The first subsequent submission restores all missing import mappings and may take longer. In IORegistry, `X1EGpuIdleUnpins` counts releases and `X1EGpuIdleUnpinMiB` counts cumulative MiB, including repeat releases. Remove the option or set it to 0 to disable this feature (default).
+
 ### 6.2 Optional on-demand Dynamic Island (26C60 only)
 
 **Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).
