@@ -517,7 +517,10 @@ compile_obj(metal_src, metal_obj)
 
 ean_obj = ean_out / "X1EEAN.o"
 compile_obj(ean_src, ean_obj)
-(ean_out / "objects.json").write_text(json.dumps([str(ean_obj)], indent=2) + "\n")
+nvram_src = ean_src.parent / "X1ENVRAM.cpp"
+nvram_obj = ean_out / "X1ENVRAM.o"
+compile_obj(nvram_src, nvram_obj)
+(ean_out / "objects.json").write_text(json.dumps([str(ean_obj), str(nvram_obj)], indent=2) + "\n")
 (ean_out / "X1EEAN.json").write_text(json.dumps({
     "name": "X1EEAN",
     "bundle": "com.x1e.driver.EAN",
@@ -549,6 +552,13 @@ compile_obj(ean_src, ean_obj)
             "IOProviderClass": "IOResources",
             "IOResourceMatch": "IOKit",
             "IOMatchCategory": "X1EEAN"
+        },
+        "X1ENVRAM": {
+            "CFBundleIdentifier": "com.x1e.driver.EAN",
+            "IOClass": "X1ENVRAM",
+            "IOProviderClass": "IOResources",
+            "IOResourceMatch": "IOKit",
+            "IOMatchCategory": "X1ENVRAM"
         }
     }
 }, indent=2) + "\n")

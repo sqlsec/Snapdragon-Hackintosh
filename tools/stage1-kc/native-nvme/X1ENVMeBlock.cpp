@@ -15,9 +15,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
@@ -25,8 +27,11 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 
-#include "X1EPlatformShared.h"
+#include "X1EPrevKlog.h"
+#include "../native-aes/X1EEanStore.h"
+#include "../native-display/X1EPlatformShared.h"
 
 extern "C" {
 extern char x1e_klog_early[16384];
@@ -219,6 +224,11 @@ private:
     };
     WriteRange write_ranges_[2] = {};
     unsigned write_range_count_ = 0;
+    uint64_t isc_first_lba_ = 0;
+    uint64_t isc_last_lba_ = 0;
+    bool has_isc_range_ = false;
+    bool ean_store_ready_ = false;
+    bool nvram_store_ready_ = false;
     bool write_enabled_ = false;
     bool write_warned_ = false;
     char vendor_[16] = "WD";
@@ -229,19 +239,32 @@ private:
     static void publishAfterBSD(void *arg, wait_result_t);
     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void panicFlushLog(void);
+    static IOReturn sleepWakeHandler(void *target, void *refCon, UInt32 messageType,
+                                     IOService *provider, void *messageArgument, vm_size_t argSize);
+    static int eanReadSlotBridge(uint32_t slotIndex, void *buf, uint32_t bytes);
+    static int eanWriteSlotBridge(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
+    static int nvramReadSlotBridge(uint32_t slotIndex, void *buf, uint32_t bytes);
+    static int nvramWriteSlotBridge(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
     void setup_klog_ring();
+    void setup_ean_store();
+    int eanReadSlot(uint32_t slotIndex, void *buf, uint32_t bytes);
+    int eanWriteSlot(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
+    int nvramReadSlot(uint32_t slotIndex, void *buf, uint32_t bytes);
+    int nvramWriteSlot(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
     void flush_klog(bool panic_ctx);
     IOWorkLoop *log_wl_ = nullptr;
     IOTimerEventSource *log_timer_ = nullptr;
+    IONotifier *sleep_notifier_ = nullptr;
+    X1EPlatformShared *shared_ = nullptr;
+    volatile uint32_t suspended_ = 0;
     uint8_t *klog_page_ = nullptr;
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
-    X1EPlatformShared *shared_ = nullptr;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
-        if (!write_enabled_ || nblks == 0) {
+        if (!write_enabled_ || nblks == 0 || nblks - 1ULL > UINT64_MAX - lba) {
             return false;
         }
         const uint64_t end = lba + nblks - 1;
@@ -252,6 +275,7 @@ private:
         }
         return false;
     }
+    bool is_host_write_allowed(uint64_t lba, uint64_t nblks) const;
     bool wait_ready(bool ready);
     uint32_t doorbell(uint16_t qid, bool cq) const { return 0x1000u + (2u * qid + (cq ? 1u : 0u)) * (4u << dstrd_); }
     int submit(Queue &q, SQE cmd, uint32_t *dw0_out);
@@ -271,9 +295,43 @@ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
 
 namespace {
 constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container)
-constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB
-constexpr uint32_t kLogRingHdrBytes = 64;
+constexpr uint32_t kLogRingTotalBytes = x1e_prev_klog::kDefaultRingBytes;   // 896 LBAs = 448 KiB (7x prev_klog 64 KiB tail cap)
+constexpr uint32_t kLogRingTotalBlks = kLogRingTotalBytes / 512u;
+constexpr uint32_t kLogRingHdrBytes = x1e_prev_klog::kHdrBytes;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
+
+// Disjoint partitioning of the 1 MiB iSC tail slack strictly after the 500 MiB APFS iSC container:
+//   [isc_last - 2047 .. isc_last - 1152] = klog ring    (448 KiB, 896 LBAs)
+//   [isc_last - 1151 .. isc_last - 1088] = NVRAM Slot A ( 32 KiB,  64 LBAs)
+//   [isc_last - 1087 .. isc_last - 1024] = NVRAM Slot B ( 32 KiB,  64 LBAs)
+//   [isc_last - 1023 .. isc_last -  512] = EAN Slot A   (256 KiB, 512 LBAs)
+//   [isc_last -  511 .. isc_last       ] = EAN Slot B   (256 KiB, 512 LBAs)
+constexpr uint64_t kNvramStoreFirstLba = kLogRingFirstLba + kLogRingTotalBlks;
+constexpr uint32_t kNvramStoreSlotBytes = 32u * 1024u;
+constexpr uint32_t kNvramStoreSlotBlks = kNvramStoreSlotBytes / 512u;
+constexpr uint32_t kNvramStoreSlotCount = 2u;
+constexpr uint32_t kNvramStoreTotalBlks = kNvramStoreSlotBlks * kNvramStoreSlotCount;
+
+constexpr uint64_t kEanStoreFirstLba = kLogRingFirstLba + 1024ULL;
+constexpr uint32_t kEanStoreSlotBytes = 256u * 1024u;
+constexpr uint32_t kEanStoreSlotBlks = kEanStoreSlotBytes / 512u;
+constexpr uint32_t kEanStoreSlotCount = 2u;
+constexpr uint32_t kEanStoreTotalBlks = kEanStoreSlotBlks * kEanStoreSlotCount;
+constexpr uint32_t kEanChunkBytes = 32u * 1024u; // 64 LBAs = 32 KiB per NVMe transfer (MDTS-safe)
+static_assert(kLogRingTotalBlks == 896u,
+              "klog ring must occupy exactly 896 LBAs (448 KiB)");
+static_assert(kNvramStoreFirstLba == kLogRingFirstLba + 896ULL,
+              "NVRAM store must start immediately after the 448 KiB klog ring");
+static_assert(kNvramStoreFirstLba + kNvramStoreTotalBlks == kEanStoreFirstLba,
+              "NVRAM A/B slots must end immediately before the EAN store");
+static_assert(kEanStoreFirstLba == kLogRingFirstLba + 1024ULL,
+              "EAN store base LBA must remain fixed at kLogRingFirstLba + 1024");
+static_assert(kLogRingTotalBlks + kNvramStoreTotalBlks + kEanStoreTotalBlks == 2048u,
+              "iSC tail regions must sum to exactly 2048 LBAs (1 MiB)");
+static_assert(kNvramStoreSlotBytes <= kEanChunkBytes,
+              "NVRAM slot transfer must fit within MDTS-safe chunk size");
+static_assert(kEanChunkBytes <= kBounceBytes && (kEanChunkBytes % kPageSize) == 0u,
+              "EAN chunk size must fit inside DMA bounce buffer and be page-aligned");
 } // namespace
 
 void
@@ -322,9 +380,419 @@ X1ENVMeBlock::setup_klog_ring()
 }
 
 void
+X1ENVMeBlock::setup_ean_store()
+{
+    constexpr uint64_t kIscMinSectors = 501ULL * 2048ULL;
+    constexpr uint64_t kIscContainerSectors = 500ULL * 2048ULL;
+    const uint64_t eanLastLba = kEanStoreFirstLba + kEanStoreTotalBlks - 1ULL;
+    const uint64_t nvramLastLba = kNvramStoreFirstLba + kNvramStoreTotalBlks - 1ULL;
+    const bool geomOk =
+        has_isc_range_ &&
+        block_size_ == 512 &&
+        bounce_.va != nullptr &&
+        (isc_last_lba_ - isc_first_lba_ + 1ULL) >= kIscMinSectors &&
+        kLogRingFirstLba >= isc_first_lba_ + kIscContainerSectors &&
+        kNvramStoreFirstLba >= kLogRingFirstLba + kLogRingTotalBlks &&
+        nvramLastLba < kEanStoreFirstLba &&
+        eanLastLba <= isc_last_lba_ &&
+        is_write_allowed(kNvramStoreFirstLba, kNvramStoreTotalBlks) &&
+        is_write_allowed(kEanStoreFirstLba, kEanStoreTotalBlks);
+
+    if (!geomOk) {
+        ean_store_ready_ = false;
+        nvram_store_ready_ = false;
+        IOLog("[x1e-nvme] EAN/NVRAM persistent stores disabled (has_isc=%u bs=%llu nvram=%llu..%llu ean=%llu..%llu isc=%llu..%llu)\n",
+              has_isc_range_ ? 1u : 0u, block_size_, kNvramStoreFirstLba, nvramLastLba,
+              kEanStoreFirstLba, eanLastLba, isc_first_lba_, isc_last_lba_);
+        return;
+    }
+
+    // Verify iSC APFS container superblock ('NXSB') at isc_first_lba_ strictly ends
+    // before kLogRingFirstLba so neither klog, NVRAM, nor EAN slots can ever overlap APFS blocks.
+    bool nxsbOk = false;
+    bool sawNxsb = false;
+    uint64_t nxsbEndLba = 0;
+    int nxsbReadSt = -1;
+    IOLockLock(io_lock_);
+    nxsbReadSt = rw_blocks_locked(false, isc_first_lba_, 1);
+    if (nxsbReadSt == 0) {
+        nxsbOk = x1e_ean::validateIscNxsbEndBefore(
+            static_cast<const uint8_t *>(bounce_.va),
+            isc_first_lba_, kLogRingFirstLba, &nxsbEndLba, &sawNxsb);
+    }
+    IOLockUnlock(io_lock_);
+    if (nxsbReadSt != 0 || !nxsbOk) {
+        ean_store_ready_ = false;
+        nvram_store_ready_ = false;
+        IOLog("[x1e-nvme] EAN/NVRAM persistent stores disabled (iSC NXSB check failed: read=%d saw_nxsb=%u end=%llu tail=%llu)\n",
+              nxsbReadSt, sawNxsb ? 1u : 0u, nxsbEndLba, kLogRingFirstLba);
+        return;
+    }
+
+    ean_store_ready_ = true;
+    nvram_store_ready_ = true;
+    X1EPlatformShared *shared = __atomic_load_n(&shared_, __ATOMIC_ACQUIRE);
+    if (!shared) {
+        shared = x1ePlatformSharedInit();
+        if (shared) {
+            __atomic_store_n(&shared_, shared, __ATOMIC_RELEASE);
+        }
+    }
+    if (shared) {
+        __atomic_store_n(&shared->eanReadSlotFn, &X1ENVMeBlock::eanReadSlotBridge, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->eanWriteSlotFn, &X1ENVMeBlock::eanWriteSlotBridge, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->nvramReadSlotFn, &X1ENVMeBlock::nvramReadSlotBridge, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->nvramWriteSlotFn, &X1ENVMeBlock::nvramWriteSlotBridge, __ATOMIC_RELEASE);
+        IOLog("[x1e-nvme] persistent stores ready: NVRAM LBA %llu..%llu (2x32 KiB), EAN LBA %llu..%llu (2x256 KiB) inside iSC %llu..%llu\n",
+              kNvramStoreFirstLba, nvramLastLba, kEanStoreFirstLba, eanLastLba, isc_first_lba_, isc_last_lba_);
+    } else {
+        IOLog("[x1e-nvme] EAN/NVRAM persistent store geometry OK but X1EPlatformShared unavailable\n");
+    }
+}
+
+int
+X1ENVMeBlock::eanReadSlotBridge(uint32_t slotIndex, void *buf, uint32_t bytes)
+{
+    X1ENVMeBlock *self = s_instance_;
+    if (!self) {
+        return ENODEV;
+    }
+    return self->eanReadSlot(slotIndex, buf, bytes);
+}
+
+int
+X1ENVMeBlock::eanWriteSlotBridge(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush)
+{
+    X1ENVMeBlock *self = s_instance_;
+    if (!self) {
+        return ENODEV;
+    }
+    return self->eanWriteSlot(slotIndex, buf, bytes, flush);
+}
+
+int
+X1ENVMeBlock::nvramReadSlotBridge(uint32_t slotIndex, void *buf, uint32_t bytes)
+{
+    X1ENVMeBlock *self = s_instance_;
+    if (!self) {
+        return ENODEV;
+    }
+    return self->nvramReadSlot(slotIndex, buf, bytes);
+}
+
+int
+X1ENVMeBlock::nvramWriteSlotBridge(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush)
+{
+    X1ENVMeBlock *self = s_instance_;
+    if (!self) {
+        return ENODEV;
+    }
+    return self->nvramWriteSlot(slotIndex, buf, bytes, flush);
+}
+
+int
+X1ENVMeBlock::eanReadSlot(uint32_t slotIndex, void *buf, uint32_t bytes)
+{
+    if (!ean_store_ready_ || !io_lock_ || !bounce_.va) {
+        return ENODEV;
+    }
+    if (!buf || slotIndex >= kEanStoreSlotCount || bytes == 0u ||
+        bytes > kEanStoreSlotBytes || (bytes % 512u) != 0u) {
+        return EINVAL;
+    }
+    const uint64_t slotLba = kEanStoreFirstLba + static_cast<uint64_t>(slotIndex) * kEanStoreSlotBlks;
+    const uint32_t totalBlks = bytes / 512u;
+    if (!has_isc_range_ || slotLba < isc_first_lba_ || slotLba + totalBlks - 1ULL > isc_last_lba_) {
+        return EACCES;
+    }
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+
+    IOLockLock(io_lock_);
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockUnlock(io_lock_);
+        return EBUSY;
+    }
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return EIO;
+    }
+
+    const uint32_t chunkBlksMax = kEanChunkBytes / 512u;
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    uint32_t doneBlks = 0;
+    int err = 0;
+    while (doneBlks < totalBlks) {
+        const uint32_t rem = totalBlks - doneBlks;
+        const uint32_t chunk = (rem < chunkBlksMax) ? rem : chunkBlksMax;
+        const uint32_t chunkBytes = chunk * 512u;
+        const int st = rw_blocks_locked(false, slotLba + doneBlks, chunk);
+        if (st != 0) {
+            err = EIO;
+            break;
+        }
+        memcpy(dst + static_cast<size_t>(doneBlks) * 512u, bounce_.va, chunkBytes);
+        doneBlks += chunk;
+    }
+    IOLockUnlock(io_lock_);
+    return err;
+}
+
+int
+X1ENVMeBlock::eanWriteSlot(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush)
+{
+    if (!ean_store_ready_ || !io_lock_ || !bounce_.va) {
+        return ENODEV;
+    }
+    if (!buf || slotIndex >= kEanStoreSlotCount || bytes == 0u ||
+        bytes > kEanStoreSlotBytes || (bytes % 512u) != 0u) {
+        return EINVAL;
+    }
+    const uint64_t slotLba = kEanStoreFirstLba + static_cast<uint64_t>(slotIndex) * kEanStoreSlotBlks;
+    const uint32_t totalBlks = bytes / 512u;
+    if (!has_isc_range_ || slotLba < isc_first_lba_ || slotLba + totalBlks - 1ULL > isc_last_lba_) {
+        return EACCES;
+    }
+    if (!is_write_allowed(slotLba, totalBlks)) {
+        return EROFS;
+    }
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+
+    IOLockLock(io_lock_);
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockUnlock(io_lock_);
+        return EBUSY;
+    }
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return EIO;
+    }
+
+    const uint32_t chunkBlksMax = kEanChunkBytes / 512u;
+    const uint8_t *src = static_cast<const uint8_t *>(buf);
+    uint32_t doneBlks = 0;
+    int err = 0;
+    while (doneBlks < totalBlks) {
+        const uint32_t rem = totalBlks - doneBlks;
+        const uint32_t chunk = (rem < chunkBlksMax) ? rem : chunkBlksMax;
+        const uint32_t chunkBytes = chunk * 512u;
+        memcpy(bounce_.va, src + static_cast<size_t>(doneBlks) * 512u, chunkBytes);
+        const int st = rw_blocks_locked(true, slotLba + doneBlks, chunk);
+        if (st != 0) {
+            err = (st == -2) ? EROFS : EIO;
+            break;
+        }
+        doneBlks += chunk;
+    }
+    if (err == 0 && flush) {
+        SQE fl = {};
+        fl.cdw0 = 0x00; // Explicit NVMe Flush after final EAN slot chunk
+        fl.nsid = 1;
+        if (submit(io_, fl, nullptr) != 0) {
+            err = EIO;
+        }
+    }
+    IOLockUnlock(io_lock_);
+    return err;
+}
+
+int
+X1ENVMeBlock::nvramReadSlot(uint32_t slotIndex, void *buf, uint32_t bytes)
+{
+    if (!nvram_store_ready_ || !io_lock_ || !bounce_.va) {
+        return ENODEV;
+    }
+    if (!buf || slotIndex >= kNvramStoreSlotCount || bytes == 0u ||
+        bytes > kNvramStoreSlotBytes || (bytes % 512u) != 0u) {
+        return EINVAL;
+    }
+    const uint64_t slotLba = kNvramStoreFirstLba + static_cast<uint64_t>(slotIndex) * kNvramStoreSlotBlks;
+    const uint32_t totalBlks = bytes / 512u;
+    if (!has_isc_range_ || slotLba < kNvramStoreFirstLba || slotLba + totalBlks > kEanStoreFirstLba ||
+        slotLba + totalBlks - 1ULL > isc_last_lba_) {
+        return EACCES;
+    }
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+
+    IOLockLock(io_lock_);
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockUnlock(io_lock_);
+        return EBUSY;
+    }
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return EIO;
+    }
+
+    const uint32_t chunkBlksMax = kEanChunkBytes / 512u;
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    uint32_t doneBlks = 0;
+    int err = 0;
+    while (doneBlks < totalBlks) {
+        const uint32_t rem = totalBlks - doneBlks;
+        const uint32_t chunk = (rem < chunkBlksMax) ? rem : chunkBlksMax;
+        const uint32_t chunkBytes = chunk * 512u;
+        const int st = rw_blocks_locked(false, slotLba + doneBlks, chunk);
+        if (st != 0) {
+            err = EIO;
+            break;
+        }
+        memcpy(dst + static_cast<size_t>(doneBlks) * 512u, bounce_.va, chunkBytes);
+        doneBlks += chunk;
+    }
+    IOLockUnlock(io_lock_);
+    return err;
+}
+
+int
+X1ENVMeBlock::nvramWriteSlot(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush)
+{
+    if (!nvram_store_ready_ || !io_lock_ || !bounce_.va) {
+        return ENODEV;
+    }
+    if (!buf || slotIndex >= kNvramStoreSlotCount || bytes == 0u ||
+        bytes > kNvramStoreSlotBytes || (bytes % 512u) != 0u) {
+        return EINVAL;
+    }
+    const uint64_t slotLba = kNvramStoreFirstLba + static_cast<uint64_t>(slotIndex) * kNvramStoreSlotBlks;
+    const uint32_t totalBlks = bytes / 512u;
+    if (!has_isc_range_ || slotLba < kNvramStoreFirstLba || slotLba + totalBlks > kEanStoreFirstLba ||
+        slotLba + totalBlks - 1ULL > isc_last_lba_) {
+        return EACCES;
+    }
+    if (!is_write_allowed(slotLba, totalBlks)) {
+        return EROFS;
+    }
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+
+    IOLockLock(io_lock_);
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockUnlock(io_lock_);
+        return EBUSY;
+    }
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return EIO;
+    }
+
+    const uint32_t chunkBlksMax = kEanChunkBytes / 512u;
+    const uint8_t *src = static_cast<const uint8_t *>(buf);
+    uint32_t doneBlks = 0;
+    int err = 0;
+    while (doneBlks < totalBlks) {
+        const uint32_t rem = totalBlks - doneBlks;
+        const uint32_t chunk = (rem < chunkBlksMax) ? rem : chunkBlksMax;
+        const uint32_t chunkBytes = chunk * 512u;
+        memcpy(bounce_.va, src + static_cast<size_t>(doneBlks) * 512u, chunkBytes);
+        const int st = rw_blocks_locked(true, slotLba + doneBlks, chunk);
+        if (st != 0) {
+            err = (st == -2) ? EROFS : EIO;
+            break;
+        }
+        doneBlks += chunk;
+    }
+    if (err == 0 && flush) {
+        SQE fl = {};
+        fl.cdw0 = 0x00; // Explicit NVMe Flush after final NVRAM slot chunk
+        fl.nsid = 1;
+        if (submit(io_, fl, nullptr) != 0) {
+            err = EIO;
+        }
+    }
+    IOLockUnlock(io_lock_);
+    return err;
+}
+
+IOReturn
+X1ENVMeBlock::sleepWakeHandler(void *target, void *, UInt32 messageType,
+                               IOService *, void *messageArgument, vm_size_t)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(target);
+    if (!self) {
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    }
+
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillSleep: {
+        // Flush pending X1EEAN / X1ENVRAM updates BEFORE taking io_lock_ / latching suspended_.
+        // Lock hierarchy: gPersistLock -> X1ENVMeBlock::io_lock_.
+        if (X1EPlatformShared *shared = __atomic_load_n(&self->shared_, __ATOMIC_ACQUIRE)) {
+            if (auto preSleepFn = __atomic_load_n(&shared->eanPreSleepSyncFn, __ATOMIC_ACQUIRE)) {
+                preSleepFn();
+            }
+            if (auto nvramPreSleepFn = __atomic_load_n(&shared->nvramPreSleepSyncFn, __ATOMIC_ACQUIRE)) {
+                nvramPreSleepFn();
+            }
+        }
+        if (self->klog_ready_) {
+            self->flush_klog(false);
+        }
+        if (self->io_lock_) {
+            IOLockLock(self->io_lock_);
+            __atomic_store_n(&self->suspended_, 1u, __ATOMIC_RELEASE);
+            IOLockUnlock(self->io_lock_);
+        } else {
+            __atomic_store_n(&self->suspended_, 1u, __ATOMIC_RELEASE);
+        }
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    }
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemWillNotSleep: {
+        if (self->io_lock_) {
+            IOLockLock(self->io_lock_);
+            __atomic_store_n(&self->suspended_, 0u, __ATOMIC_RELEASE);
+            IOLockUnlock(self->io_lock_);
+        } else {
+            __atomic_store_n(&self->suspended_, 0u, __ATOMIC_RELEASE);
+        }
+        // Flush any X1EEAN / X1ENVRAM updates deferred with EBUSY while NVMe was suspended.
+        if (X1EPlatformShared *shared = __atomic_load_n(&self->shared_, __ATOMIC_ACQUIRE)) {
+            if (auto postWakeFn = __atomic_load_n(&shared->eanPostWakeSyncFn, __ATOMIC_ACQUIRE)) {
+                postWakeFn();
+            }
+            if (auto nvramPostWakeFn = __atomic_load_n(&shared->nvramPostWakeSyncFn, __ATOMIC_ACQUIRE)) {
+                nvramPostWakeFn();
+            }
+        }
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    }
+    default:
+        return kIOReturnSuccess;
+    }
+}
+
+void
 X1ENVMeBlock::flush_klog(bool panic_ctx)
 {
     if (!klog_ready_ || !klog_page_) {
+        return;
+    }
+    if (!panic_ctx && __atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
     const uint32_t cur_pos = x1e_klog_pos;
@@ -623,6 +1091,9 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
     constexpr uint64_t kSafeGapLast  = X1E_NVME_SAFE_LAST;
     static_assert(kSafeGapFirst < kSafeGapLast, "X1E_NVME_SAFE_FIRST must be below X1E_NVME_SAFE_LAST");
     static_assert(kLogRingFirstLba >= kSafeGapFirst && kLogRingFirstLba + 1024 - 1 <= kSafeGapLast, "log ring must sit inside the safe gap");
+    static_assert(kEanStoreFirstLba >= kSafeGapFirst &&
+                  kEanStoreFirstLba + kEanStoreTotalBlks - 1ULL <= kSafeGapLast,
+                  "EAN store must sit inside the safe gap");
 
     if (block_size_ != 512) {
         return;
@@ -649,6 +1120,9 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
 
     const uint8_t *pe = static_cast<const uint8_t *>(bounce_.va);
     write_range_count_ = 0;
+    has_isc_range_ = false;
+    isc_first_lba_ = 0;
+    isc_last_lba_ = 0;
     for (uint32_t i = 0; i < scan_entries; i++) {
         const uint8_t *e = pe + i * 128;
         const bool is_apfs = (memcmp(e, kAppleApfsGuid, 16) == 0);
@@ -662,6 +1136,11 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
             write_ranges_[write_range_count_].first_lba = first;
             write_ranges_[write_range_count_].last_lba = last;
             write_range_count_++;
+            if (is_isc) {
+                isc_first_lba_ = first;
+                isc_last_lba_ = last;
+                has_isc_range_ = true;
+            }
             IOLog("[x1e-nvme] write whitelist[%u] (%s): LBA %llu..%llu (%llu MiB)\n",
                 write_range_count_ - 1, is_apfs ? "APFS" : "iSC",
                 first, last, ((last - first + 1) * block_size_) >> 20);
@@ -736,6 +1215,22 @@ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
     return (st == 0) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
+bool
+X1ENVMeBlock::is_host_write_allowed(uint64_t lba, uint64_t nblks) const
+{
+    if (!is_write_allowed(lba, nblks)) {
+        return false;
+    }
+    if (has_isc_range_) {
+        // Isolate OS/APFS host writes strictly below the reserved 1 MiB iSC tail
+        // [kLogRingFirstLba .. isc_last_lba_] (448 KiB klog + 64 KiB NVRAM A/B + 512 KiB EAN A/B).
+        if (!x1e_ean::isHostIscWriteAllowed(lba, nblks, isc_first_lba_, isc_last_lba_, kLogRingFirstLba)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 IOReturn
 X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
                                IOStorageAttributes * /*attributes*/, IOStorageCompletion *completion)
@@ -747,7 +1242,7 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
 
     const bool write = (buffer->getDirection() == kIODirectionOut);
     if (write) {
-        if (!is_write_allowed(block, nblks)) {
+        if (!is_host_write_allowed(block, nblks)) {
             if (!write_warned_) {
                 write_warned_ = true;
                 IOLog("[x1e-nvme] BLOCKED out-of-whitelist write: lba=%llu nblks=%llu\n", block, nblks);
@@ -894,7 +1389,17 @@ X1ENVMeBlock::start(IOService *provider)
     if (!io_lock_ || !adopt_controller()) {
         return false;
     }
+    if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+        __atomic_store_n(&shared_, shared, __ATOMIC_RELEASE);
+    }
     setup_klog_ring();
+    if (!s_instance_) {
+        s_instance_ = this;
+    }
+    setup_ean_store();
+    if (IOService::getPMRootDomain()) {
+        sleep_notifier_ = registerPrioritySleepWakeInterest(&X1ENVMeBlock::sleepWakeHandler, this, nullptr);
+    }
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
@@ -931,6 +1436,20 @@ X1ENVMeBlock::start(IOService *provider)
 void
 X1ENVMeBlock::free()
 {
+    if (sleep_notifier_) {
+        sleep_notifier_->remove();
+        sleep_notifier_ = nullptr;
+    }
+    if (s_instance_ == this) {
+        if (X1EPlatformShared *shared = __atomic_load_n(&shared_, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&shared->eanReadSlotFn, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->eanWriteSlotFn, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->nvramReadSlotFn, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->nvramWriteSlotFn, nullptr, __ATOMIC_RELEASE);
+        }
+        x1e_klog_flush_fn = nullptr;
+        s_instance_ = nullptr;
+    }
     bounce_.release();
     prp_list_.release();
     io_.release();

@@ -13,6 +13,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <stdint.h>
 
@@ -55,6 +56,20 @@ struct X1EPlatformShared {
 
     // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
     void (*volatile ecHaltResetFn)(void);
+
+    // Persistent AppleNVMeEAN (X1EEAN): iSC-tail A/B encrypted raw-slot I/O bridge + sleep/wake sync hooks.
+    // Appended strictly at tail to preserve all existing field offsets.
+    int (*volatile eanReadSlotFn)(uint32_t slotIndex, void *buf, uint32_t bytes);
+    int (*volatile eanWriteSlotFn)(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
+    void (*volatile eanPreSleepSyncFn)(void);
+    void (*volatile eanPostWakeSyncFn)(void);
+
+    // Persistent IONVRAMController (X1ENVRAM): iSC-tail A/B encrypted raw-slot I/O bridge + sleep/wake sync hooks.
+    // Appended strictly at tail to preserve all existing field offsets.
+    int (*volatile nvramReadSlotFn)(uint32_t slotIndex, void *buf, uint32_t bytes);
+    int (*volatile nvramWriteSlotFn)(uint32_t slotIndex, const void *buf, uint32_t bytes, bool flush);
+    void (*volatile nvramPreSleepSyncFn)(void);
+    void (*volatile nvramPostWakeSyncFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -85,6 +100,42 @@ static inline X1EPlatformShared *x1ePlatformShared()
     return p;
 }
 
+struct X1EPlatformSharedPublishCtx {
+    OSNumber *candidateNum = nullptr;
+    uint64_t winnerAddr = 0;
+    bool published = false;
+};
+
+static inline IOReturn x1ePlatformSharedPublishAction(OSObject *target, void *arg0,
+                                                      void *, void *, void *)
+{
+    IORegistryEntry *plat = OSDynamicCast(IORegistryEntry, target);
+    auto *ctx = static_cast<X1EPlatformSharedPublishCtx *>(arg0);
+    if (!plat || !ctx || !ctx->candidateNum)
+        return kIOReturnBadArgument;
+
+    // Called under plat's registry property lock by runPropertyAction(): access the
+    // live property table directly without re-entering synchronized setProperty/copyProperty.
+    OSDictionary *dict = plat->getPropertyTable();
+    if (!dict)
+        return kIOReturnNotReady;
+
+    if (OSNumber *existing = OSDynamicCast(OSNumber, dict->getObject("X1EPlatformSharedPtr"))) {
+        const uint64_t addr = existing->unsigned64BitValue();
+        if (addr) {
+            ctx->winnerAddr = addr;
+            ctx->published = false;
+            return kIOReturnSuccess;
+        }
+    }
+
+    if (!dict->setObject("X1EPlatformSharedPtr", ctx->candidateNum))
+        return kIOReturnNoMemory;
+    ctx->winnerAddr = ctx->candidateNum->unsigned64BitValue();
+    ctx->published = true;
+    return kIOReturnSuccess;
+}
+
 static inline X1EPlatformShared *x1ePlatformSharedInit()
 {
     if (X1EPlatformShared *existing = x1ePlatformShared())
@@ -113,12 +164,24 @@ static inline X1EPlatformShared *x1ePlatformSharedInit()
 
     OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)), 64u);
     if (!num) {
+        IOLockFree(p->rpmhLock);
         IOLockFree(p->scmLock);
         IOFree(p, sizeof(X1EPlatformShared));
         return nullptr;
     }
-    plat->setProperty("X1EPlatformSharedPtr", num);
+
+    X1EPlatformSharedPublishCtx ctx{};
+    ctx.candidateNum = num;
+    const IOReturn kr = plat->runPropertyAction(&x1ePlatformSharedPublishAction, plat, &ctx);
     num->release();
+
+    if (kr != kIOReturnSuccess || !ctx.published) {
+        IOLockFree(p->rpmhLock);
+        IOLockFree(p->scmLock);
+        IOFree(p, sizeof(X1EPlatformShared));
+        if (kr != kIOReturnSuccess || ctx.winnerAddr == 0)
+            return nullptr;
+    }
     return x1ePlatformShared();
 }
 

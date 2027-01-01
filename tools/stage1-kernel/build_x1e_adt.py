@@ -94,10 +94,21 @@ def empty_nvram_proxy():
         raw[1] = checksum
         return raw
 
+    # Dual-region CHRP NVRAM bank (8192 B):
+    #   [0..31]     32 B   nvram header (adler32 over image[20:])
+    #   [32..4143]  4112 B common partition (16 B hdr + 4096 B payload)
+    #   [4144..7231]3088 B system partition (16 B hdr + 3072 B payload; required by IODTNVRAM
+    #                      for com.apple.System.fp-state / options-system)
+    #   [7232..8191] 960 B free partition
     image = bytearray(8192)
     image[:16] = header(b"nvram", 32)
-    image[32:48] = header(b"common", 16 + 2048)
-    free_at = 32 + 16 + 2048
+    common_off = 32
+    common_total = 16 + 4096
+    image[common_off : common_off + 16] = header(b"common", common_total)
+    system_off = common_off + common_total
+    system_total = 16 + 3072
+    image[system_off : system_off + 16] = header(b"system", system_total)
+    free_at = system_off + system_total
     image[free_at : free_at + 16] = header(b"free", len(image) - free_at)
     struct.pack_into("<I", image, 16, zlib.adler32(image[20:]))
     return [
