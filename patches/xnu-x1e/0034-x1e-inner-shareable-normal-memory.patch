@@ -1,37 +1,269 @@
---- a/osfmk/arm64/proc_reg.h	2026-11-30 08:26:29.200570750 -0400
-+++ b/osfmk/arm64/proc_reg.h	2026-12-08 07:17:44.780369497 -0400
-@@ -1167,18 +1167,18 @@
- #define T0SZ_HW 17ULL
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: boot-arg gated staged Inner Shareable normal memory (x1e-ish-mem)
+
+Linux on Qualcomm X1E80100 (Hamoa) maps normal cacheable memory Inner Shareable
+(SH=0x3) and walks page tables Inner Shareable (TCR_EL1.SH0/SH1=0x3). XNU's
+BCM2837 default uses Outer Shareable (0x2), previously measured at 12.6 ns vs
+7.8 ns (-38.1% latency) for 8 MiB random access on X1E80100.
+
+Why proc_reg.h static macros (TCR_EL1_BASE / SH_OUTER_MEMORY) are kept intact:
+- osfmk/arm64/proc_reg.h is included directly by ARM64 assembly (start.s,
+  locore.s, cswitch.s) and compile-time _Static_assert expressions
+  (PMAP_L1_MAX_ENTRY). Replacing SH_OUTER_MEMORY or TCR_EL1_BASE with runtime
+  C variables breaks assembly compilation.
+- Instead, keep proc_reg.h compile-time Outer Shareable defaults untouched and
+  gate all runtime switching strictly on boot-arg x1e-ish-mem (default 0) in
+  standalone #if defined(BCM2837) blocks (zero dependency on __ARM_RANGE_TLBI__):
+    * x1e-ish-mem=0 (default): 100% original Outer Shareable behavior (zero
+      DMA/boot regression risk).
+    * x1e-ish-mem=1 (Stage 1): switch TCR_EL1.SH0/SH1 to Inner Shareable on
+      boot CPU (pmap_bootstrap), secondary / resume CPUs (arm_init_cpu),
+      and idle-exit CPUs (arm_init_idle_cpu), and upgrade user-space
+      (PMAP_TYPE_USER) normal cacheable PTEs in pmap_enter_options_internal()
+      to SH_INNER_MEMORY. Kernel/DMA/device/write-combine mappings stay Outer
+      Shareable.
+    * x1e-ish-mem=2 (Stage 2): TCR_EL1.SH0/SH1 Inner Shareable plus all C-layer
+      pmap normal cacheable PTEs (user + kernel managed pages in
+      pmap_enter_options_internal() and outside DRAM aperture in
+      pmap_adopt_outside_page()), while keeping IO / POSTED / WRITECOMB / MMIO
+      untouched.
+- Invalid values (> 2) safely clamp to 0.
+- Per-CPU 64B cache-line aligned atomic PTE counters (x1e_ish_mem_pcpu[MAX_CPUS])
+  eliminate 12-core cross-cluster counter ping-pong on every page fault; totals
+  are aggregated only when reading the read-only telemetry sysctls
+  (CTLFLAG_RD | CTLFLAG_LOCKED): debug.x1e_ish_mem, debug.x1e_ish_mem_user_ptes,
+  debug.x1e_ish_mem_kern_ptes, and debug.x1e_ish_mem_stats.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -529,5 +529,51 @@
+ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_max, "I",
+     "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
++extern uint32_t x1e_ish_mem_mode;
++extern uint64_t x1e_ish_mem_get_user_ptes(void);
++extern uint64_t x1e_ish_mem_get_kern_ptes(void);
++static int
++sysctl_debug_x1e_ish_mem_user_ptes SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	uint64_t val = x1e_ish_mem_get_user_ptes();
++	return SYSCTL_OUT(req, &val, sizeof(val));
++}
++static int
++sysctl_debug_x1e_ish_mem_kern_ptes SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	uint64_t val = x1e_ish_mem_get_kern_ptes();
++	return SYSCTL_OUT(req, &val, sizeof(val));
++}
++static int
++sysctl_debug_x1e_ish_mem_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[128];
++	const uint64_t user_ptes = x1e_ish_mem_get_user_ptes();
++	const uint64_t kern_ptes = x1e_ish_mem_get_kern_ptes();
++	int n = snprintf(buf, sizeof(buf), "mode=%u user_ptes=%llu kern_ptes=%llu",
++	    x1e_ish_mem_mode, (unsigned long long)user_ptes, (unsigned long long)kern_ptes);
++	if (n < 0) {
++		n = 0;
++		buf[0] = '\0';
++	} else if ((size_t)n >= sizeof(buf)) {
++		n = (int)(sizeof(buf) - 1U);
++	}
++	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
++}
++SYSCTL_UINT(_debug, OID_AUTO, x1e_ish_mem,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_ish_mem_mode, 0,
++    "X1E staged Inner Shareable memory mode (0=Outer default, 1=TCR+user, 2=TCR+all pmap normal)");
++SYSCTL_PROC(_debug, OID_AUTO, x1e_ish_mem_user_ptes,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_debug_x1e_ish_mem_user_ptes, "Q",
++    "Count of user normal cacheable PTEs upgraded to Inner Shareable (per-CPU summed)");
++SYSCTL_PROC(_debug, OID_AUTO, x1e_ish_mem_kern_ptes,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_debug_x1e_ish_mem_kern_ptes, "Q",
++    "Count of kernel normal cacheable PTEs upgraded to Inner Shareable (per-CPU summed)");
++SYSCTL_PROC(_debug, OID_AUTO, x1e_ish_mem_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_debug_x1e_ish_mem_stats, "A",
++    "X1E staged Inner Shareable memory telemetry summary (per-CPU summed)");
+ #endif /* defined(__arm64__) && defined(BCM2837) */
+diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
+--- a/osfmk/arm/caches_internal.h
++++ b/osfmk/arm/caches_internal.h
+@@ -85,6 +85,12 @@
+ #if defined(__arm64__)
+ extern int32_t arm64_icache_pipt_state;
+ extern void arm64_icache_check_cpu_ctr(void);
++#if defined(BCM2837)
++extern uint32_t x1e_ish_mem_mode;
++extern void x1e_apply_tcr_ish(void);
++extern uint64_t x1e_ish_mem_get_user_ptes(void);
++extern uint64_t x1e_ish_mem_get_kern_ptes(void);
++#endif /* defined(BCM2837) */
  #endif
- #define TCR_EL1_BASE \
--	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
-+	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
- 	 TCR_IRGN0_WRITEBACK | (T0SZ_HW << TCR_T0SZ_SHIFT) |          \
--	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
-+	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
- 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
- 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
- 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
  
- #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
- #define TCR_EL1_BASE_BOOT \
--	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
-+	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
- 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
--	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
-+	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
- 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
- 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
- 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
-@@ -1858,7 +1858,10 @@
- #define SH_NONE         0x0 /* Non shareable  */
- #define SH_NONE         0x0 /* Device shareable */
- #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
--#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
-+/* X1E (M-1, 2026-12-08): Linux on the same X1E80100 maps normal memory Inner Shareable and walks tables Inner Shareable; XNU's
-+ * Outer Shareable default measured 12.6 ns vs 7.8 ns for 8 MiB random access. Every normal-memory mapping here takes the Inner
-+ * Shareable encoding (the name is kept so the many pmap / arm_vm_init call sites are unchanged). */
-+#define SH_OUTER_MEMORY 0x3 /* X1E: Inner shareable (was 0x2, Outer shareable) */
- #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ extern void cache_sync_page(ppnum_t pp);
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -719,6 +719,9 @@
  
- #if HAS_MTE
+ #if defined(__arm64__)
+ 	arm64_icache_check_cpu_ctr();
++#if defined(BCM2837)
++	x1e_apply_tcr_ish();
++#endif /* defined(BCM2837) */
+ #endif
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
+@@ -857,6 +860,9 @@
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+ 	flush_core_tlb();
++#if defined(BCM2837)
++	x1e_apply_tcr_ish();
++#endif /* defined(BCM2837) */
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1143,5 +1143,96 @@
+ 	int options,
+ 	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
+ 
++#if defined(BCM2837)
++/*
++ * Staged Inner Shareable normal memory mode (boot-arg x1e-ish-mem, default 0):
++ *   0 = Outer Shareable default (zero-risk baseline)
++ *   1 = TCR_EL1 table walks (SH0/SH1) + user normal cacheable PTEs Inner Shareable
++ *   2 = TCR_EL1 table walks + all C-layer pmap normal cacheable PTEs Inner Shareable
++ */
++SECURITY_READ_ONLY_LATE(uint32_t) x1e_ish_mem_mode = 0U;
++
++/*
++ * Per-CPU 64B cache-line aligned counters eliminate 12-core cross-cluster
++ * cache-line ping-pong on every page fault while using relaxed per-slot atomic
++ * fetch-add (single LSE ldadd on the core's exclusive L1D line) so preemptible
++ * callers and OOB slot-0 fallback remain race-free and monotonic. Sysctl
++ * readers aggregate across MAX_CPUS on demand.
++ */
++struct x1e_ish_mem_pcpu_counters {
++	uint64_t user_ptes;
++	uint64_t kern_ptes;
++} __attribute__((aligned(64)));
++
++_Static_assert(sizeof(struct x1e_ish_mem_pcpu_counters) == 64,
++    "x1e_ish_mem_pcpu_counters must occupy a dedicated 64B cache line");
++
++static struct x1e_ish_mem_pcpu_counters x1e_ish_mem_pcpu[MAX_CPUS];
++
++uint64_t
++x1e_ish_mem_get_user_ptes(void)
++{
++	uint64_t total = 0ULL;
++	for (unsigned int cpu = 0U; cpu < (unsigned int)MAX_CPUS; cpu++) {
++		total += __atomic_load_n(&x1e_ish_mem_pcpu[cpu].user_ptes, __ATOMIC_RELAXED);
++	}
++	return total;
++}
++
++uint64_t
++x1e_ish_mem_get_kern_ptes(void)
++{
++	uint64_t total = 0ULL;
++	for (unsigned int cpu = 0U; cpu < (unsigned int)MAX_CPUS; cpu++) {
++		total += __atomic_load_n(&x1e_ish_mem_pcpu[cpu].kern_ptes, __ATOMIC_RELAXED);
++	}
++	return total;
++}
++
++void
++x1e_apply_tcr_ish(void)
++{
++	if (x1e_ish_mem_mode == 0U) {
++		return;
++	}
++	const uint64_t tcr = __builtin_arm_rsr64("TCR_EL1");
++	const uint64_t sh_mask = (3ULL << TCR_SH0_SHIFT) | (3ULL << TCR_SH1_SHIFT);
++	const uint64_t new_tcr = (tcr & ~sh_mask) | TCR_SH0_INNER | TCR_SH1_INNER;
++	if (new_tcr != tcr) {
++		__builtin_arm_wsr64("TCR_EL1", new_tcr);
++		__builtin_arm_isb(ISB_SY);
++		__builtin_arm_dsb(DSB_ISH);
++		__asm__ volatile ("tlbi vmalle1\n\tdsb nsh\n\tisb" ::: "memory");
++	}
++}
++
++static inline pt_entry_t
++x1e_pte_apply_shareability(pt_entry_t pte, bool is_user_pmap)
++{
++	if (__probable(x1e_ish_mem_mode == 0U)) {
++		return pte;
++	}
++	if (x1e_ish_mem_mode == 1U && !is_user_pmap) {
++		return pte;
++	}
++	if ((pte & ARM_PTE_SHMASK) == ARM_PTE_SH(SH_OUTER_MEMORY)) {
++		const pt_entry_t attr = pte & ARM_PTE_ATTRINDXMASK;
++		if (attr == ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) ||
++		    attr == ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) ||
++		    attr == ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITETHRU)) {
++			pte = (pte & ~ARM_PTE_SHMASK) | ARM_PTE_SH(SH_INNER_MEMORY);
++			const int cpu = cpu_number();
++			const unsigned int slot = ((unsigned int)cpu < (unsigned int)MAX_CPUS) ? (unsigned int)cpu : 0U;
++			struct x1e_ish_mem_pcpu_counters *const pcpu = &x1e_ish_mem_pcpu[slot];
++			if (is_user_pmap) {
++				(void)__atomic_fetch_add(&pcpu->user_ptes, 1ULL, __ATOMIC_RELAXED);
++			} else {
++				(void)__atomic_fetch_add(&pcpu->kern_ptes, 1ULL, __ATOMIC_RELAXED);
++			}
++		}
++	}
++	return pte;
++}
++#endif /* defined(BCM2837) */
+ #if __ARM_RANGE_TLBI__
+ #if defined(BCM2837)
+@@ -2266,7 +2357,20 @@
+ #if defined(__arm64__)
+ 	arm64_icache_check_cpu_ctr();
+ #if __ARM_RANGE_TLBI__ && defined(BCM2837)
+ 	x1e_range_tlbi_available = ((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xf) >= 2;
+ #endif /* __ARM_RANGE_TLBI__ && defined(BCM2837) */
++#if defined(BCM2837)
++	{
++		uint32_t ish_mode = 0U;
++		if (PE_parse_boot_argn("x1e-ish-mem", &ish_mode, sizeof(ish_mode))) {
++			x1e_ish_mem_mode = (ish_mode <= 2U) ? ish_mode : 0U;
++		}
++		if (x1e_ish_mem_mode != 0U) {
++			x1e_apply_tcr_ish();
++			kprintf("pmap_bootstrap: x1e-ish-mem=%u TCR_EL1=0x%llx\n",
++			    x1e_ish_mem_mode, (unsigned long long)__builtin_arm_rsr64("TCR_EL1"));
++		}
++	}
++#endif /* defined(BCM2837) */
+ 	{
+ 		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+@@ -6489,5 +6593,8 @@
+ 			pte &= ~(ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK);
+ 			pte |= pmap_get_pt_ops(pmap)->wimg_to_pte(wimg_bits, pa);
++#if defined(BCM2837)
++			pte = x1e_pte_apply_shareability(pte, pmap->type == PMAP_TYPE_USER);
++#endif /* defined(BCM2837) */
+ 
+ #if XNU_MONITOR
+ 			/* The regular old kernel is not allowed to remap PPL pages. */
+@@ -7900,5 +8007,8 @@
+ 	pt_entry_t pte = pa_to_pte(pa) | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
+ 	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | ARM_PTE_AP(AP_RWNA) | ARM_PTE_NX | ARM_PTE_PNX;
++#if defined(BCM2837)
++	pte = x1e_pte_apply_shareability(pte, false);
++#endif /* defined(BCM2837) */
+ #if __ARM_KERNEL_PROTECT__
+ 	pte |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
