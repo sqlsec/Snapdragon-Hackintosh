@@ -26,6 +26,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
+#include "X1ENVMeQueue.h"
 #include "X1EPlatformShared.h"
 
 extern "C" {
@@ -35,6 +36,7 @@ extern volatile uint32_t x1e_klog_cap;
 extern volatile uint32_t x1e_klog_pos;
 extern void (* volatile x1e_klog_flush_fn)(void);
 extern "C" void x1e_klog_flush_now(void);
+unsigned panic_active(void);
 }
 
 namespace {
@@ -51,22 +53,8 @@ constexpr uint32_t kCAP = 0x00, kCC = 0x14, kCSTS = 0x1c;
 constexpr uint32_t kAQA = 0x24, kASQ = 0x28, kACQ = 0x30;
 constexpr uint32_t kCSTS_RDY = 1u, kCSTS_CFS = 2u;
 
-struct SQE {
-    uint32_t cdw0;
-    uint32_t nsid;
-    uint32_t cdw2, cdw3;
-    uint64_t mptr;
-    uint64_t prp1, prp2;
-    uint32_t cdw10, cdw11, cdw12, cdw13, cdw14, cdw15;
-};
-static_assert(sizeof(SQE) == 64, "SQE");
-
-struct CQE {
-    uint32_t dw0, dw1;
-    uint16_t sqhd, sqid;
-    uint16_t cid, status;
-};
-static_assert(sizeof(CQE) == 16, "CQE");
+using nvmeq::SQE;
+using nvmeq::CQE;
 
 struct DMA {
     IOBufferMemoryDescriptor *md = nullptr;
@@ -141,8 +129,14 @@ struct Mapping {
 
 struct Queue {
     DMA sq, cq;
-    unsigned entries = 0, tail = 0, head = 0;
-    uint16_t phase = 1, qid = 0, next_cid = 1;
+    nvmeq::Ring ring;
+
+    void prepare(unsigned entries, uint16_t qid) {
+        ring.sq = static_cast<SQE *>(sq.va);
+        ring.cq = static_cast<volatile CQE *>(cq.va);
+        ring.entries = entries;
+        ring.qid = qid;
+    }
 
     void release() {
         sq.release();
@@ -208,6 +202,18 @@ private:
     uint32_t timeout_ms_ = 5000;
     Queue admin_, io_;
     DMA bounce_, prp_list_;
+    DMA panic_buf_, panic_prp_;     // crash log only: bounce_ may belong to a command another core had under way
+    Mapping cfg_;                   // the SSD's PCI configuration space, to cut it off if it cannot be stopped
+    nvmeq::Guard guard_;
+    struct Port;                    // what X1ENVMeQueue.h may do with the controller
+    bool started_ = false;
+    uint32_t foreign_ = 0;
+    bool calm() const { return !panic_active() && preemption_enabled() && ml_get_interrupts_enabled(); }
+    bool usable();
+    bool halt_controller();
+    bool enable_controller();
+    bool create_io_queues();
+    bool start_again();
     IOLock *io_lock_ = nullptr;
     UInt64 blocks_ = 0;
     UInt64 block_size_ = 512;
@@ -257,7 +263,7 @@ private:
     int submit(Queue &q, SQE cmd, uint32_t *dw0_out);
     bool adopt_controller();
     void discover_apfs_write_whitelist();
-    int rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks);
+    int rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks, DMA *buf = nullptr, DMA *list = nullptr);
 };
 
 OSDefineMetaClassAndStructors(X1ENVMeBlock, IOBlockStorageDevice)
@@ -305,6 +311,9 @@ X1ENVMeBlock::setup_klog_ring()
     x1e_klog_pos = copy_n;
     __builtin_arm_dsb(0xf);
 
+    if (!panic_buf_.alloc(kBounceBytes) || !panic_prp_.alloc(kPageSize)) {
+        panic_buf_.release();       // then a crash leaves no log
+    }
     s_instance_ = this;
     if (X1EPlatformShared *sh = x1ePlatformShared())
         __atomic_store_n(&shared_, sh, __ATOMIC_RELEASE);
@@ -333,7 +342,15 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     }
     if (!panic_ctx) {
         IOLockLock(io_lock_);
+        if (!usable()) {
+            IOLockUnlock(io_lock_);
+            return;
+        }
+    } else if (!panic_buf_.va || guard_.restarting || guard_.health != nvmeq::Health::kGood) {
+        return;                     // the queues are not in order
     }
+    DMA &buf = panic_ctx ? panic_buf_ : bounce_;
+    DMA &list = panic_ctx ? panic_prp_ : prp_list_;
     klog_seq_++;
     memcpy(klog_page_, "X1ELOG01", 8);
     OSWriteLittleInt32(klog_page_, 8, klog_seq_);
@@ -347,8 +364,8 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     while (done_blks < total_blks) {
         const uint32_t chunk = (total_blks - done_blks < max_chunk_blks) ? (total_blks - done_blks) : max_chunk_blks;
         const uint32_t bytes = chunk * (uint32_t)block_size_;
-        memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
-        if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
+        memcpy(buf.va, klog_page_ + done_blks * block_size_, bytes);
+        if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk, &buf, &list) != 0) {
             break;
         }
         done_blks += chunk;
@@ -423,44 +440,113 @@ X1ENVMeBlock::wait_ready(bool ready)
     return false;
 }
 
+struct X1ENVMeBlock::Port {
+    X1ENVMeBlock &d;
+    void doorbell(uint16_t qid, bool cq, unsigned v) { d.bar_.w32(d.doorbell(qid, cq), v); }
+    bool broken() { const uint32_t csts = d.bar_.r32(kCSTS); return csts == 0xffffffffu || (csts & kCSTS_CFS) != 0u; }
+    void sync(void *p, IOByteCount n) { IOFlushProcessorCache(kernel_task, (IOVirtualAddress)p, n); __builtin_arm_dsb(0xf); }
+    void pause(uint32_t us) { IODelay(us); }
+    bool nap() {
+        if (!d.calm()) return false;
+        IOSleep(1);
+        return true;
+    }
+    void foreign(unsigned got, unsigned wanted) {
+        if (++d.foreign_ <= 20u) IOLog("[x1e-nvme] ignored an old or double completion: cid %u, waiting for %u\n", got, wanted);
+    }
+    bool stop() { return d.halt_controller(); }
+    bool start() {
+        if (!d.start_again()) return false;
+        SQE flush = {};             // what the SSD had accepted before must be safe on it
+        flush.nsid = 1;
+        return d.submit(d.io_, flush, nullptr) == 0;
+    }
+    void cutOff() {                 // no bus access for the SSD any more
+        const uint32_t v = d.cfg_.base ? d.cfg_.r32(4) : 0xffffffffu;
+        if (v != 0xffffffffu) d.cfg_.w32(4, v & 0xffffu & ~4u);
+    }
+    void say(const char *text) {
+        IOLog("[x1e-nvme] %s (CSTS=0x%08x, timeouts %u, restarts %u)\n", text, d.bar_.r32(kCSTS), d.guard_.timeouts, d.guard_.restarts);
+    }
+};
+
+// The SSD's status, or negative: no answer, or refused (X1ENVMeQueue.h).
 int
 X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
 {
-    const uint16_t cid = q.next_cid++;
-    cmd.cdw0 |= (uint32_t)cid << 16;
-    SQE *sq = static_cast<SQE *>(q.sq.va);
-    sq[q.tail] = cmd;
-    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)&sq[q.tail], sizeof(SQE));
-    __builtin_arm_dsb(0xf);
-    q.tail = (q.tail + 1) % q.entries;
-    bar_.w32(doorbell(q.qid, false), q.tail);
-
-    volatile CQE *cq = static_cast<volatile CQE *>(q.cq.va);
-    for (uint32_t us = 0; us < 5000000; ) {
-        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)&cq[q.head], sizeof(CQE));
-        __builtin_arm_dsb(0xf);
-        const uint16_t st = cq[q.head].status;
-        if ((st & 1u) == q.phase) {
-            const uint16_t got_cid = cq[q.head].cid;
-            if (dw0_out) {
-                *dw0_out = cq[q.head].dw0;
-            }
-            q.head = (q.head + 1) % q.entries;
-            if (q.head == 0) {
-                q.phase ^= 1;
-            }
-            bar_.w32(doorbell(q.qid, true), q.head);
-            if (got_cid != cid) {
-                IOLog("[x1e-nvme] completion cid %u != submitted %u\n", got_cid, cid);
-            }
-            return (st >> 1) & 0x7fff;
-        }
-        const uint32_t step = (us < 200) ? 1u : 10u;
-        IODelay(step);
-        us += step;
+    Port hw{*this};
+    int st;
+    if (guard_.restarting || !started_) {       // our own commands while the controller starts
+        st = nvmeq::exchange(hw, q.ring, cmd, dw0_out, guard_.restarting ? 30000000u : 5000000u);
+    } else {
+        const bool may = calm();                // not in a panic, not with interrupts off
+        st = nvmeq::command(hw, guard_, q.ring, cmd, dw0_out, may ? 30000000u : 5000000u, may);
     }
-    IOLog("[x1e-nvme] command opc 0x%02x qid %u timed out, CSTS=0x%08x\n", cmd.cdw0 & 0xff, q.qid, bar_.r32(kCSTS));
-    return -1;
+    if (st < 0 && st != nvmeq::kRefused) {
+        IOLog("[x1e-nvme] command opc 0x%02x qid %u: no completion (%d), CSTS=0x%08x\n", cmd.cdw0 & 0xff, q.ring.qid, st, bar_.r32(kCSTS));
+    }
+    return st;
+}
+
+// With io_lock_ held, before the buffers are touched: after a timeout they belong to the SSD until it has been stopped.
+bool
+X1ENVMeBlock::usable()
+{
+    Port hw{*this};
+    return nvmeq::recover(hw, guard_);
+}
+
+// Afterwards (true) the SSD has given up every command and its access to memory.
+bool
+X1ENVMeBlock::halt_controller()
+{
+    bar_.w32(kCC, bar_.r32(kCC) & ~1u);
+    return wait_ready(false);
+}
+
+bool
+X1ENVMeBlock::enable_controller()
+{
+    bar_.w32(kAQA, ((kAdminEntries - 1) << 16) | (kAdminEntries - 1));
+    bar_.w64(kASQ, admin_.sq.pa);
+    bar_.w64(kACQ, admin_.cq.pa);
+    bar_.w32(kCC, (4u << 20) | (6u << 16) | 1u);
+    return wait_ready(true);
+}
+
+bool
+X1ENVMeBlock::create_io_queues()
+{
+    SQE c = {};
+    c.cdw0 = 0x05;
+    c.prp1 = io_.cq.pa;
+    c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
+    c.cdw11 = 1;
+    if (submit(admin_, c, nullptr) != 0) {
+        return false;
+    }
+    c = {};
+    c.cdw0 = 0x01;
+    c.prp1 = io_.sq.pa;
+    c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
+    c.cdw11 = ((uint32_t)kIOQueueID << 16) | 1;
+    return submit(admin_, c, nullptr) == 0;
+}
+
+bool
+X1ENVMeBlock::start_again()
+{
+    if (!halt_controller()) {
+        return false;
+    }
+    Queue *const both[] = { &admin_, &io_ };
+    for (Queue *q : both) {
+        q->ring.restart();
+        bzero(q->cq.va, kPageSize);
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)q->cq.va, kPageSize);
+    }
+    __builtin_arm_dsb(0xf);
+    return enable_controller() && create_io_queues();
 }
 
 bool
@@ -516,16 +602,10 @@ X1ENVMeBlock::adopt_controller()
         goto out;
     }
 
-    bar_.w32(kCC, bar_.r32(kCC) & ~1u);
-    if (!wait_ready(false)) {
-        goto out;
-    }
-    admin_.entries = kAdminEntries;
-    bar_.w32(kAQA, ((kAdminEntries - 1) << 16) | (kAdminEntries - 1));
-    bar_.w64(kASQ, admin_.sq.pa);
-    bar_.w64(kACQ, admin_.cq.pa);
-    bar_.w32(kCC, (4u << 20) | (6u << 16) | 1u);
-    if (!wait_ready(true)) {
+    admin_.prepare(kAdminEntries, 0);
+    io_.prepare(kIOEntries, kIOQueueID);
+    (void)cfg_.map_io(kEcamSSD, 0x1000);
+    if (!halt_controller() || !enable_controller()) {
         goto out;
     }
 
@@ -570,27 +650,10 @@ X1ENVMeBlock::adopt_controller()
         }
     }
 
-    // Create IO CQ & SQ
-    {
-        io_.entries = kIOEntries;
-        io_.qid = kIOQueueID;
-        SQE c = {};
-        c.cdw0 = 0x05;
-        c.prp1 = io_.cq.pa;
-        c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
-        c.cdw11 = 1;
-        if (submit(admin_, c, nullptr) != 0) {
-            goto out;
-        }
-        c = {};
-        c.cdw0 = 0x01;
-        c.prp1 = io_.sq.pa;
-        c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
-        c.cdw11 = ((uint32_t)kIOQueueID << 16) | 1;
-        if (submit(admin_, c, nullptr) != 0) {
-            goto out;
-        }
+    if (!create_io_queues()) {
+        goto out;
     }
+    started_ = true;
 
     discover_apfs_write_whitelist();
     IOLog("[x1e-nvme] X1ENVMeBlock ready (%s): \"%s\" fw \"%s\", %llu x %llu B (%llu MiB)\n",
@@ -675,8 +738,10 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
 }
 
 int
-X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
+X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks, DMA *buf, DMA *list)
 {
+    DMA &data = buf ? *buf : bounce_;
+    DMA &prps = list ? *list : prp_list_;
     const IOByteCount bytes = (IOByteCount)nblks * block_size_;
     const unsigned pages = (unsigned)((bytes + kPageSize - 1) / kPageSize);
 
@@ -685,24 +750,24 @@ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
         if (!is_write_allowed(lba, nblks)) {
             return -2;
         }
-        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)bounce_.va, bytes);
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)data.va, bytes);
         __builtin_arm_dsb(0xf);
     }
 
     SQE c = {};
     c.cdw0 = write ? 0x01u : 0x02u;   // NVMe Write (0x01) or Read (0x02)
     c.nsid = 1;
-    c.prp1 = bounce_.pa;
+    c.prp1 = data.pa;
     if (pages == 2) {
-        c.prp2 = bounce_.pa + kPageSize;
+        c.prp2 = data.pa + kPageSize;
     } else if (pages > 2) {
-        uint64_t *prp = static_cast<uint64_t *>(prp_list_.va);
+        uint64_t *prp = static_cast<uint64_t *>(prps.va);
         for (unsigned i = 1; i < pages; i++) {
-            prp[i - 1] = bounce_.pa + (uint64_t)i * kPageSize;
+            prp[i - 1] = data.pa + (uint64_t)i * kPageSize;
         }
-        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)prp_list_.va, (pages - 1) * sizeof(uint64_t));
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)prps.va, (pages - 1) * sizeof(uint64_t));
         __builtin_arm_dsb(0xf);
-        c.prp2 = prp_list_.pa;
+        c.prp2 = prps.pa;
     }
     c.cdw10 = (uint32_t)lba;
     c.cdw11 = (uint32_t)(lba >> 32);
@@ -711,7 +776,7 @@ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
     int st = submit(io_, c, nullptr);
     if (st == 0) {
         if (!write) {
-            IOFlushProcessorCache(kernel_task, (IOVirtualAddress)bounce_.va, bytes);
+            IOFlushProcessorCache(kernel_task, (IOVirtualAddress)data.va, bytes);
             __builtin_arm_dsb(0xf);
             read_ops_++;
         } else {
@@ -933,8 +998,11 @@ X1ENVMeBlock::free()
 {
     bounce_.release();
     prp_list_.release();
+    panic_buf_.release();
+    panic_prp_.release();
     io_.release();
     admin_.release();
+    cfg_.release();
     bar_.release();
     if (io_lock_) {
         IOLockFree(io_lock_);
