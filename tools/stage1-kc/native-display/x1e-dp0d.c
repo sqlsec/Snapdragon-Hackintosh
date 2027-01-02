@@ -2,6 +2,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef sysctlbyname
 #include <sys/sysctl.h>
@@ -57,7 +58,13 @@ static bool plugged(int orientation, int policy, int changes)
            readValue(changesKey) == changes;
 }
 
-static bool connectDisplay(int orientation, int policy, int changes)
+static bool watchdogDelegated(void)
+{
+    const char *v = getenv("X1E_DP0D_NO_WDOG");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+static bool connectDisplay(int orientation, int policy, int changes, bool noWdog)
 {
     if (!plugged(orientation, policy, changes) || !control(2)) return false;
     sleep(1);
@@ -65,7 +72,7 @@ static bool connectDisplay(int orientation, int policy, int changes)
     const int rates[] = {4, 4, 4, 5, 4, 5};
     const int modes[] = {18, 17, 17, 16, 16, 16};
     for (size_t index = policy == 3 ? 0 : policy == 2 ? 1 : 3; index < sizeof(rates) / sizeof(rates[0]); ++index) {
-        if (!plugged(orientation, policy, changes) || !writeValue(heartbeatKey, 20)) break;
+        if (!plugged(orientation, policy, changes) || (!noWdog && !writeValue(heartbeatKey, 20))) break;
         if (control(3)) {
             usleep(250000);
             if (plugged(orientation, policy, changes) && control(rates[index]) && plugged(orientation, policy, changes) &&
@@ -81,28 +88,33 @@ static bool connectDisplay(int orientation, int policy, int changes)
     return false;
 }
 
-static bool guardedChange(int orientation, int policy, int changes, bool recoverUSB)
+static bool guardedChange(int orientation, int policy, int changes, bool recoverUSB, bool noWdog)
 {
-    if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
-    if (!writeValue(heartbeatKey, 20)) return false;
-    bool armed = writeValue(hardwareKey, 1);
+    bool armed = false;
+    if (!noWdog) {
+        if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
+        if (!writeValue(heartbeatKey, 20)) return false;
+        armed = writeValue(hardwareKey, 1);
+    }
     bool passed = false;
-    if (armed && readValue(hardwareKey) == 1) {
+    if (noWdog || (armed && readValue(hardwareKey) == 1)) {
         if (recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");
-        } else if (orientation && connectDisplay(orientation, policy, changes)) {
+        } else if (orientation && connectDisplay(orientation, policy, changes, noWdog)) {
             passed = true;
         } else {
             bool released = control(14) && control(19);
             passed = !orientation && released;
         }
     }
-    if (armed && (!writeValue(hardwareKey, 0) || readValue(hardwareKey) != 0)) {
-        fprintf(stderr, "dp0 cannot disarm hardware timer, leaving heartbeat armed\n");
-        return false;
+    if (!noWdog) {
+        if (armed && (!writeValue(hardwareKey, 0) || readValue(hardwareKey) != 0)) {
+            fprintf(stderr, "dp0 cannot disarm hardware timer, leaving heartbeat armed\n");
+            return false;
+        }
+        if (!writeValue(heartbeatKey, 0)) return false;
     }
-    if (!writeValue(heartbeatKey, 0)) return false;
     return passed;
 }
 
@@ -113,6 +125,7 @@ int main(void)
     int candidate = 0, connected = 0, failures = 0, delay = 0;
     int candidateChanges = -1, connectedChanges = -1;
     int pollCount = 0, recoveries = 0;
+    const bool noWdog = watchdogDelegated();
     bool managed = false;
     int bootWait = 0;
     bool waitForADSP = readValue(touchKey) == 2 && readValue("debug.x1e_boot_wdog") == 1;
@@ -146,7 +159,7 @@ int main(void)
                 managed = true;
             }
             if (failedRate || !request || request != connected || changes != connectedChanges) {
-                if (guardedChange(0, policy, changes, false)) {
+                if (guardedChange(0, policy, changes, false, noWdog)) {
                     managed = false;
                     connected = 0;
                 }
@@ -154,9 +167,9 @@ int main(void)
                 ++pollCount;
                 const int state = readValue(usbKey);
                 if (pollCount >= 5 && state > 0 && (state & 0x1203fb) == 0x202e1 &&
-                    readValue(heartbeatKey) == 0 && readValue(hardwareKey) == 0) {
+                    (noWdog || (readValue(heartbeatKey) == 0 && readValue(hardwareKey) == 0))) {
                     ++recoveries;
-                    guardedChange(orientation, policy, changes, true);
+                    guardedChange(orientation, policy, changes, true, noWdog);
                 }
             }
         } else if (request && failures < 3) {
@@ -164,8 +177,8 @@ int main(void)
                 --delay;
                 continue;
             }
-            if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) continue;
-            managed = guardedChange(orientation, policy, changes, false);
+            if (!noWdog && (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0)) continue;
+            managed = guardedChange(orientation, policy, changes, false, noWdog);
             connected = managed ? request : 0;
             connectedChanges = changes;
             if (managed) failures = 0;

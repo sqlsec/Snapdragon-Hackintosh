@@ -22,19 +22,19 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, delegatedWdog };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
     int starts, releases, probes, attempts, activations, retrains, mode;
-    int recoveries;
+    int recoveries, wdogArms, wdogDisarms;
 } sim;
 
 static unsigned simulatedSleep(unsigned seconds)
 {
     assert(seconds == 1);
-    if (sim.armed) return 0;
-    assert(sim.heartbeat == 0 || sim.scenario == otherOwner);
+    if (sim.armed && sim.scenario != delegatedWdog) return 0;
+    assert(sim.heartbeat == 0 || sim.scenario == otherOwner || sim.scenario == delegatedWdog);
     ++sim.tick;
     if (sim.scenario == bootADSP && sim.tick == 10) {
         sim.port = 0;
@@ -65,7 +65,7 @@ static unsigned simulatedSleep(unsigned seconds)
 
 static int simulatedDelay(unsigned microseconds)
 {
-    assert(sim.armed && sim.heartbeat == 20 && microseconds > 0);
+    assert(sim.armed && (sim.heartbeat == 20 || (sim.scenario == delegatedWdog && sim.heartbeat == 60)) && microseconds > 0);
     return 0;
 }
 
@@ -90,7 +90,8 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
         return 0;
     }
     if (!strcmp(name, "debug.x1e_dp0_ctrl")) {
-        assert(in && size == sizeof(int) && sim.armed && sim.heartbeat == 20);
+        assert(in && size == sizeof(int) && sim.armed &&
+               (sim.heartbeat == 20 || (sim.scenario == delegatedWdog && sim.heartbeat == 60)));
         switch (*(int *)in) {
         case 2:
             if (sim.scenario == bootADSP) assert(sim.tick >= 14 && sim.port == 6);
@@ -148,9 +149,14 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
     if (!strcmp(name, heartbeatKey)) slot = &sim.heartbeat;
     if (!strcmp(name, hardwareKey)) slot = &sim.armed;
     assert(slot);
+    if (sim.scenario == delegatedWdog) assert(slot != &sim.armed && slot != &sim.heartbeat);
     if (in) {
         assert(size == sizeof(int));
-        if (slot == &sim.armed) assert(sim.heartbeat == 20);
+        if (slot == &sim.armed) {
+            assert(sim.heartbeat == 20);
+            if (*(int *)in) ++sim.wdogArms;
+            else ++sim.wdogDisarms;
+        }
         if (slot == &sim.heartbeat && !*(int *)in) assert(!sim.armed);
         *slot = *(int *)in;
     } else {
@@ -160,7 +166,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
     return 0;
 }
 
-static void simulate(enum Scenario scenario)
+static void simulateWithEnv(enum Scenario scenario, const char *noWdogEnv)
 {
     memset(&sim, 0, sizeof(sim));
     sim.scenario = scenario;
@@ -180,9 +186,29 @@ static void simulate(enum Scenario scenario)
         sim.changes = 4;
         sim.mode = 16;
     }
+    if (scenario == delegatedWdog) {
+        sim.policy = 3;
+        sim.armed = 1;
+        sim.heartbeat = 60;
+    }
+    if (noWdogEnv) {
+        assert(setenv("X1E_DP0D_NO_WDOG", noWdogEnv, 1) == 0);
+    } else {
+        assert(unsetenv("X1E_DP0D_NO_WDOG") == 0);
+    }
     stopping = 0;
     assert(runDaemon() == 0);
-    assert(!sim.armed && sim.heartbeat == (scenario == otherOwner ? 135 : 0));
+    assert(unsetenv("X1E_DP0D_NO_WDOG") == 0);
+    if (scenario == delegatedWdog) {
+        assert(sim.armed == 1 && sim.heartbeat == 60);
+    } else {
+        assert(!sim.armed && sim.heartbeat == (scenario == otherOwner ? 135 : 0));
+    }
+}
+
+static void simulate(enum Scenario scenario)
+{
+    simulateWithEnv(scenario, scenario == delegatedWdog ? "1" : NULL);
 }
 
 int main(void)
@@ -225,6 +251,14 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 1);
     simulate(overcurrentUSB);
     assert(sim.recoveries == 0 && sim.activations == 1);
+    simulate(delegatedWdog);
+    assert(sim.starts == 1 && sim.releases == 0 && sim.activations == 1 && sim.mode == 18 &&
+           !sim.wdogArms && !sim.wdogDisarms);
+    simulateWithEnv(fastest, "0");
+    assert(sim.starts == 1 && sim.activations == 1 && sim.mode == 18 &&
+           sim.wdogArms == 1 && sim.wdogDisarms == 1);
+    simulateWithEnv(otherOwner, "0");
+    assert(!sim.starts && !sim.activations && !sim.wdogArms && !sim.wdogDisarms);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }
