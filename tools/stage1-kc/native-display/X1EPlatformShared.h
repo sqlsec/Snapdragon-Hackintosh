@@ -55,6 +55,10 @@ struct X1EPlatformShared {
 
     // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
     void (*volatile ecHaltResetFn)(void);
+
+    // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)
+    void (*volatile wifiPreSleepFn)(void);
+    void (*volatile wifiPostWakeFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
