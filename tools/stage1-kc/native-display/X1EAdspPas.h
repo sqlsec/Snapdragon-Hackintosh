@@ -26,6 +26,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -164,6 +166,8 @@ struct Window {
 
 struct Image {
     void *file = nullptr;
+    IOMemoryMap *addonMap = nullptr;
+    const uint8_t *memBuf = nullptr;
     uint64_t size = 0;
     QcomMdtImage mdt{};
     IOBufferMemoryDescriptor *meta = nullptr;
@@ -282,9 +286,9 @@ static inline bool scmOk(const ScmRet &r) { return r.x0 == 0 && r.x1 == 0; }
 static void setFail(int32_t st, int32_t err, const char *cls, const char *msg)
 {
     gPas.lastErr = err;
-    gPas.stage = -st;
     strlcpy(gPas.errClass, cls ? cls : "ERR", sizeof(gPas.errClass));
     strlcpy(gPas.detail, msg ? msg : "", sizeof(gPas.detail));
+    __atomic_store_n(&gPas.stage, -st, __ATOMIC_RELEASE);
     IOLog("[x1e-adsp-pas] FAIL stage=%d err=%d class=%s detail=%s\n",
           st, err, gPas.errClass, gPas.detail);
 }
@@ -344,9 +348,20 @@ static bool mapBaseWindows()
            gRscW.open(kRscDrv2Phys, kRscSize);
 }
 
+static int imgReadBytes(const Image *img, uint64_t off, void *to, size_t len)
+{
+    if (!img) return -22;
+    if (img->memBuf) {
+        if (off > img->size || len > img->size - off) return -5;
+        memcpy(to, img->memBuf + off, len);
+        return 0;
+    }
+    return x1e_adsp_fw_read(img->file, off, to, len);
+}
+
 static int fwReadCb(void *ctx, uint64_t off, void *to, size_t len)
 {
-    return x1e_adsp_fw_read(ctx, off, to, len);
+    return imgReadBytes(static_cast<const Image *>(ctx), off, to, len);
 }
 
 static void releaseImage(Image &img)
@@ -355,6 +370,11 @@ static void releaseImage(Image &img)
         x1e_adsp_fw_close(img.file);
         img.file = nullptr;
     }
+    if (img.addonMap) {
+        img.addonMap->release();
+        img.addonMap = nullptr;
+    }
+    img.memBuf = nullptr;
     if (img.meta) {
         img.meta->release();
         img.meta = nullptr;
@@ -362,13 +382,70 @@ static void releaseImage(Image &img)
     img.size = 0;
 }
 
+static bool openFromGpuAddon(Image &img, const char *path)
+{
+    const char *base = path;
+    for (const char *s = path; s && *s; ++s)
+        if (*s == '/') base = s + 1;
+    if (!base || !*base || strlen(base) >= 48u) return false;
+    IORegistryEntry *node = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    if (!node) return false;
+    OSData *data = OSDynamicCast(OSData, node->getProperty("GpuAddon"));
+    uint64_t range[2] = {};
+    if (data && data->getLength() == sizeof(range))
+        memcpy(range, data->getBytesNoCopy(), sizeof(range));
+    node->release();
+    if (!range[0] || range[1] < 24u || range[1] > (64u << 20)) return false;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(range[0], range[1], kIODirectionIn);
+    if (!md) return false;
+    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    md->release();
+    if (!map || !map->getVirtualAddress() || map->getLength() != range[1]) {
+        if (map) map->release();
+        return false;
+    }
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
+    const uint64_t n = range[1];
+    uint32_t count = 0;
+    uint64_t total = 0;
+    memcpy(&count, p + 12, 4);
+    memcpy(&total, p + 16, 8);
+    if (memcmp(p, "NGPUADD2X1EW", 12) == 0 && total == n && count <= 16u && 24ULL + 64ULL * count <= n) {
+        char want[48] = {};
+        strlcpy(want, base, sizeof(want));
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t *e = p + 24u + i * 64u;
+            uint64_t off = 0, sz = 0;
+            memcpy(&off, e + 48u, 8);
+            memcpy(&sz, e + 56u, 8);
+            if (memcmp(e, want, 48u) == 0 && sz > 0 && off >= 24ULL + 64ULL * count && off <= n && sz <= n - off) {
+                img.addonMap = map;
+                img.memBuf = p + off;
+                img.size = sz;
+                IOLog("[x1e-adsp-pas] loaded %s from GpuAddon (%llu bytes)\n", base, static_cast<unsigned long long>(sz));
+                return true;
+            }
+        }
+    }
+    map->release();
+    return false;
+}
+
+static volatile bool gAddonOnly = false;
+
 static int openAndParseImage(Image &img, const char *path)
 {
     releaseImage(img);
-    int rc = x1e_adsp_fw_open(path, &img.file, &img.size);
-    if (rc != 0)
-        return rc;
-    int prc = qcom_mdt_parse(&img.mdt, img.size, fwReadCb, img.file);
+    if (__atomic_load_n(&gAddonOnly, __ATOMIC_ACQUIRE)) {
+        if (!openFromGpuAddon(img, path))
+            return ENOENT;
+    } else {
+        /* Prefer VFS when available so explicit adsp-fw= overrides win; fall back to GpuAddon. */
+        int rc = x1e_adsp_fw_open(path, &img.file, &img.size);
+        if (rc != 0 && !openFromGpuAddon(img, path))
+            return rc;
+    }
+    int prc = qcom_mdt_parse(&img.mdt, img.size, fwReadCb, &img);
     if (prc != 0) {
         releaseImage(img);
         return 1000 - prc;
@@ -509,7 +586,7 @@ static int authenticateHeader(Image &img, uint32_t pasId, uint64_t base, ScmRet 
         ncMap->release();
         return -12;
     }
-    int mrc = qcom_mdt_metadata(&img.mdt, fwReadCb, img.file, tmp, rawBytes);
+    int mrc = qcom_mdt_metadata(&img.mdt, fwReadCb, &img, tmp, rawBytes);
     if (mrc != 0) {
         IOFree(tmp, static_cast<size_t>(rawBytes));
         ncMap->release();
@@ -560,7 +637,7 @@ static int loadSegments(Image &img, uint64_t base, uint64_t size)
         volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = (s.file_size - done < kChunk) ? static_cast<size_t>(s.file_size - done) : kChunk;
-            if (x1e_adsp_fw_read(img.file, s.file_offset + done, bounce, n) != 0) {
+            if (imgReadBytes(&img, s.file_offset + done, bounce, n) != 0) {
                 rc = -5;
                 break;
             }
@@ -671,7 +748,7 @@ static int runSurveyOnly()
                  gPas.dtbSize, gPas.dtbSegs, gPas.adspSize, gPas.adspSegs);
         gPas.lastErr = 0;
     }
-    gPas.stage = StSurveyed;
+    __atomic_store_n(&gPas.stage, StSurveyed, __ATOMIC_RELEASE);
     IOLog("[x1e-adsp-pas] Survey done: smem=%#x slave=%d aoss=%#x rsc=%#x lcx=%#x/%u lmx=%#x/%u %s\n",
           gPas.smemBits, gPas.preSlaveBits, gPas.aossInfo, gPas.rscVer,
           gPas.lcxAddr, gPas.lcxLvl, gPas.lmxAddr, gPas.lmxLvl, gPas.detail);
@@ -703,7 +780,7 @@ static int runSurveyOnly()
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return;
     }
-    gPas.stage = StFirmware;
+    __atomic_store_n(&gPas.stage, StFirmware, __ATOMIC_RELEASE);
 
     // 2. Pause existing GLINK polling (UEFI lite ADSP) cleanly before touching SMEM/PAS
     if (gPas.pauseCb)
@@ -750,7 +827,7 @@ static int runSurveyOnly()
             kickSmp2p();
     }
     kickSmp2p();
-    gPas.stage = StSmp2p;
+    __atomic_store_n(&gPas.stage, StSmp2p, __ATOMIC_RELEASE);
 
     // 4. AOSS QMP load_state "adsp" = on
     QcomQmp qmp{};
@@ -767,7 +844,7 @@ static int runSurveyOnly()
     } else {
         IOLog("[x1e-adsp-pas] WARNING: AOSS QMP state=%d (continuing carefully)\n", qmp.state);
     }
-    gPas.stage = StQmp;
+    __atomic_store_n(&gPas.stage, StQmp, __ATOMIC_RELEASE);
 
     // 5. RPMh proxy votes for lcx.lvl & lmx.lvl
     const QcomRscLayout rscLayout = qcom_rsc_layout(gRscW.rd32(0));
@@ -779,7 +856,7 @@ static int runSurveyOnly()
     } else {
         IOLog("[x1e-adsp-pas] WARNING: lcx.lvl/lmx.lvl lookup failed in cmd-db\n");
     }
-    gPas.stage = StRails;
+    __atomic_store_n(&gPas.stage, StRails, __ATOMIC_RELEASE);
 
     // Helper: stop UEFI lite ADSP in reverse order (main PAS 31, then DTB PAS 41).
     auto stopLiteIfNeeded = [&]() {
@@ -822,7 +899,7 @@ static int runSurveyOnly()
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return;
     }
-    gPas.stage = StDtbLoad;
+    __atomic_store_n(&gPas.stage, StDtbLoad, __ATOMIC_RELEASE);
 
     rc = authenticateHeader(gAdspImg, kPasAdspFull, kAdspBase, &scmR);
     if (rc != 0 && !gPas.liteStopped) {
@@ -854,11 +931,11 @@ static int runSurveyOnly()
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return;
     }
-    gPas.stage = StAdspLoad;
+    __atomic_store_n(&gPas.stage, StAdspLoad, __ATOMIC_RELEASE);
 
     // 7. Stop UEFI lite ADSP right before AUTH_AND_RESET of full ADSP (qebspil order)
     stopLiteIfNeeded();
-    gPas.stage = StLiteStop;
+    __atomic_store_n(&gPas.stage, StLiteStop, __ATOMIC_RELEASE);
 
     // 8. Authenticate & reset DTB (PAS 36), then main ADSP (PAS 1)
     ScmRet rDtb = scmCall(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtbFull, 0, 0);
@@ -873,7 +950,7 @@ static int runSurveyOnly()
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return;
     }
-    gPas.stage = StDtbAuth;
+    __atomic_store_n(&gPas.stage, StDtbAuth, __ATOMIC_RELEASE);
 
     const uint64_t tBoot = mach_absolute_time();
     ScmRet rAdsp = scmCall(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdspFull, 0, 0);
@@ -887,7 +964,7 @@ static int runSurveyOnly()
         __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
         return;
     }
-    gPas.stage = StAdspAuth;
+    __atomic_store_n(&gPas.stage, StAdspAuth, __ATOMIC_RELEASE);
 
     // Metadata buffers may be freed once TZ has authenticated both images
     releaseImage(gDtbImg);
@@ -960,7 +1037,7 @@ static int runSurveyOnly()
         gPas.handedOver = 1u;
         (void)voteRails(rscLayout, lcx, lmx, 0, 0);
     }
-    gPas.stage = StReady;
+    __atomic_store_n(&gPas.stage, StReady, __ATOMIC_RELEASE);
 
     // 10. Rebuild GLINK + deferred-intent IPCRTR + SERVLOC(0x40) + PMIC battery + AudioReach
     if (gPas.resumeCb) {
@@ -976,7 +1053,7 @@ static int runSurveyOnly()
     strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
     snprintf(gPas.detail, sizeof(gPas.detail), "full_adsp_up readyMs=%u slave=0x%x ssrAcks=%u",
              gPas.readyMs, slaveVal, gPas.ssrAcks);
-    gPas.stage = StGlinkUp;
+    __atomic_store_n(&gPas.stage, StGlinkUp, __ATOMIC_RELEASE);
     IOLog("[x1e-adsp-pas] *** FULL ADSP BRINGUP COMPLETE: %s ***\n", gPas.detail);
     __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
 }
@@ -1014,7 +1091,7 @@ static int runIsolatedStep(int step)
         snprintf(gPas.detail, sizeof(gPas.detail), "step10_smp2p out=%d magic=0x%x ver=0x%x flags=0x%x",
                  outItem != nullptr ? 1 : 0, magic, ver, flags);
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
-        gPas.stage = StSmp2p;
+        __atomic_store_n(&gPas.stage, StSmp2p, __ATOMIC_RELEASE);
         gPas.lastErr = 0;
         return 0;
     }
@@ -1036,7 +1113,7 @@ static int runIsolatedStep(int step)
         }
         snprintf(gPas.detail, sizeof(gPas.detail), "step11_qmp state=%d sendRc=%d", qmp.state, sendRc);
         strlcpy(gPas.errClass, qmp.state == QcomQmpOpen ? "OK" : "QMP_WARN", sizeof(gPas.errClass));
-        gPas.stage = StQmp;
+        __atomic_store_n(&gPas.stage, StQmp, __ATOMIC_RELEASE);
         gPas.lastErr = 0;
         return 0;
     }
@@ -1055,7 +1132,7 @@ static int runIsolatedStep(int step)
         snprintf(gPas.detail, sizeof(gPas.detail), "step12_rsc rc=%d voteDone=%u lcx=%u lmx=%u",
                  vrc, gPas.voteDone, lcxIdx, lmxIdx);
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
-        gPas.stage = StRails;
+        __atomic_store_n(&gPas.stage, StRails, __ATOMIC_RELEASE);
         gPas.lastErr = 0;
         return 0;
     }
@@ -1075,7 +1152,7 @@ static int runIsolatedStep(int step)
         snprintf(gPas.detail, sizeof(gPas.detail), "step13_dtb_loaded ok (PAS 36 @ 0x%llx)",
                  static_cast<unsigned long long>(kDtbBase));
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
-        gPas.stage = StDtbLoad;
+        __atomic_store_n(&gPas.stage, StDtbLoad, __ATOMIC_RELEASE);
         gPas.lastErr = 0;
         return 0;
     }
@@ -1095,7 +1172,7 @@ static int runIsolatedStep(int step)
         snprintf(gPas.detail, sizeof(gPas.detail), "step14_adsp_loaded ok (PAS 1 @ 0x%llx)",
                  static_cast<unsigned long long>(kAdspBase));
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
-        gPas.stage = StAdspLoad;
+        __atomic_store_n(&gPas.stage, StAdspLoad, __ATOMIC_RELEASE);
         gPas.lastErr = 0;
         return 0;
     }
@@ -1144,7 +1221,7 @@ static int runIsolatedStep(int step)
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasDtbLite, 0, 0);
         gPas.liteStopped = 1u;
         IOSleep(20);
-        gPas.stage = StLiteStop;
+        __atomic_store_n(&gPas.stage, StLiteStop, __ATOMIC_RELEASE);
 
         // Clear stale UEFI lite GLINK FIFO pointers (desc[0..3]) & clear stale slave-kernel bits
         if (volatile uint8_t *descItem = findSmemItem(&smem, &part, kItemGlinkDesc, nullptr)) {
@@ -1166,7 +1243,7 @@ static int runIsolatedStep(int step)
             releaseImage(gDtbImg); releaseImage(gAdspImg);
             return EIO;
         }
-        gPas.stage = StDtbAuth;
+        __atomic_store_n(&gPas.stage, StDtbAuth, __ATOMIC_RELEASE);
 
         const uint64_t tBoot = mach_absolute_time();
         ScmRet rAdsp = scmCall(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdspFull, 0, 0);
@@ -1177,7 +1254,7 @@ static int runIsolatedStep(int step)
             if (haveRails) (void)voteRails(rscLayout, lcx, lmx, 0, 0);
             return EIO;
         }
-        gPas.stage = StAdspAuth;
+        __atomic_store_n(&gPas.stage, StAdspAuth, __ATOMIC_RELEASE);
 
         uint32_t slaveVal = 0, lastSsrAck = p2p.ssr_acked;
         uint32_t preFlags = p2p.in ? p2p.in[4] : 0u;
@@ -1233,7 +1310,7 @@ static int runIsolatedStep(int step)
                     gPas.crashText[0] ? gPas.crashText : "step15 not ready");
             return EIO;
         }
-        gPas.stage = StReady;
+        __atomic_store_n(&gPas.stage, StReady, __ATOMIC_RELEASE);
         if (gPas.resumeCb) {
             int grc = gPas.resumeCb(gPas.cbCtx, true);
             if (grc != 0) {
@@ -1245,10 +1322,36 @@ static int runIsolatedStep(int step)
         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
         snprintf(gPas.detail, sizeof(gPas.detail), "step15_full_up readyMs=%u slave=0x%x ssrAcks=%u trans=%u",
                  gPas.readyMs, slaveVal, gPas.ssrAcks, sawTrans ? 1u : 0u);
-        gPas.stage = StGlinkUp;
+        __atomic_store_n(&gPas.stage, StGlinkUp, __ATOMIC_RELEASE);
         return 0;
     }
     return EINVAL;
+}
+
+static inline int runEarlyBringupSync(bool addonOnly = true)
+{
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gPas.running, &expected, 1, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return EBUSY;
+    __atomic_store_n(&gAddonOnly, addonOnly, __ATOMIC_RELEASE);
+    (void)runSurveyOnly();
+    int rc = 0;
+    const int seq[5] = { 10, 11, 13, 14, 15 };
+    for (unsigned i = 0; i < 5u; ++i) {
+        rc = runIsolatedStep(seq[i]);
+        if (rc != 0)
+            break;
+    }
+    if (rc != 0) {
+        releaseImage(gDtbImg);
+        releaseImage(gAdspImg);
+    }
+    __atomic_store_n(&gAddonOnly, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPas.running, 0, __ATOMIC_RELEASE);
+    IOLog("[x1e-adsp-pas] early sync bringup rc=%d stage=%d class=%s detail=%s\n",
+          rc, static_cast<int>(__atomic_load_n(&gPas.stage, __ATOMIC_ACQUIRE)), gPas.errClass, gPas.detail);
+    return rc;
 }
 
 static inline int triggerMode(int mode)

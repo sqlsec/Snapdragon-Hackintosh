@@ -1640,9 +1640,25 @@ bool X1EUsbManager::start(IOService *provider)
         }
     }
     uint32_t enableSmmu = 1;
+    uint32_t adspEarly = 0;
     PE_parse_boot_argn("x1e-usb-host", &enableHost, sizeof(enableHost));
     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
-    IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
+    PE_parse_boot_argn("x1e-adsp-early", &adspEarly, sizeof(adspEarly));
+    IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u x1e-adsp-early=%u)\n", enableHost, enableSmmu, adspEarly);
+    if (adspEarly >= 1u) {
+        uint32_t done = 0u;
+        uint32_t waited = 0u;
+        for (; waited < 15000u; waited += 20u) {
+            if (auto *sh = x1ePlatformShared()) {
+                done = __atomic_load_n(&sh->adspEarlyDone, __ATOMIC_ACQUIRE);
+                if (done != 0u) break;
+            }
+            IOSleep(20);
+        }
+        IOLog("[x1e-usb] early ADSP barrier done=%u waited=%ums\n", done, waited);
+        if (done == 1u)
+            IOSleep(1200);
+    }
 
     bool validMask[3] = { false, false, false };
     bool connectedMask[3] = { false, false, false };

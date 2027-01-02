@@ -2781,8 +2781,8 @@ static void x1eAudioRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint
 }
 bool x1eAudioGlinkIsUp()
 {
-    return (x1e_adsp_pas::gPas.stage >= 12) && gX1EBattRunning && gX1EAudioUp &&
-           (gX1EAudioChan != nullptr);
+    return (__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12) &&
+           gX1EBattRunning && gX1EAudioUp && (gX1EAudioChan != nullptr);
 }
 bool x1eAudioGlinkSend(const uint8_t *data, uint32_t len)
 {
@@ -4992,6 +4992,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
         __atomic_store_n(&shared->ecHaltResetFn, x1eEcHaltResetNoLock, __ATOMIC_RELEASE);
     }
+    if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
+    {
+        uint32_t typecPan = 0;
+        PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
+        if (typecPan > 3u) typecPan = 2u;
+        if (gX1EBattLock) IOLockLock(gX1EBattLock);
+        gX1EUcsiDeferred = (typecPan == 3u) &&
+                           (__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) < 12);
+        __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
+        if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
@@ -5037,13 +5048,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
-    {
-        uint32_t typecPan = 0;
-        PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
-        if (typecPan > 3u) typecPan = 2u;
-        gX1EUcsiDeferred = typecPan == 3u;
-        __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
-    }
     x1e_vtpv::publish();
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
@@ -5068,10 +5072,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
         __atomic_store_n(&gX1EQrtrServloc, qrtrServloc ? 1 : 0, __ATOMIC_RELEASE);
         x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
-        if (qrtrProbe >= 1u) {
+        const bool earlyAdspReady = __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12;
+        if (qrtrProbe >= 1u || earlyAdspReady) {
             gX1EQrtrEnabled = true;
         }
-        if (battMode >= 1u || qrtrProbe >= 1u) {
+        if (battMode >= 1u || qrtrProbe >= 1u || (earlyAdspReady && adspPas == 2u)) {
             if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
             if (gX1EBattLock) IOLockLock(gX1EBattLock);
             int brc = x1eBattStartLocked();
@@ -5086,7 +5091,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
                 thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
             }
         }
-        if (adspPas == 1u || adspPas == 2u) {
+        if ((adspPas == 1u || adspPas == 2u) && __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) < 12) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
             IOLog("[x1e-adsp-pas] boot-init mode=%u rc=%d\n", adspPas, prc);
         }
@@ -5213,7 +5218,18 @@ bool XnuDisplay::start(IOService *provider)
         setProperty("X1EUsb4DisplayReservedMask", (unsigned long long)gX1EDpConnectors.reservedMask, 32);
     }
 #endif
-    (void)x1ePlatformSharedInit();
+    if (X1EPlatformShared *sh = x1ePlatformSharedInit()) {
+        uint32_t adspEarly = 0;
+        PE_parse_boot_argn("x1e-adsp-early", &adspEarly, sizeof(adspEarly));
+        if (adspEarly >= 1u) {
+            int prc = x1e_adsp_pas::runEarlyBringupSync(true /* addonOnly */);
+            __atomic_store_n(&sh->adspEarlyDone,
+                             (prc == 0 && __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12) ? 1u : 2u,
+                             __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&sh->adspEarlyDone, 2u, __ATOMIC_RELEASE);
+        }
+    }
     fRefreshHz = 90;
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)

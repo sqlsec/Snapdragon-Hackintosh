@@ -49,6 +49,7 @@ def main():
     ap.add_argument("--bundle", type=Path, default=ROOT / "build/stage5-wifi/bundle")
     ap.add_argument("--join", type=Path, default=ROOT / "build/stage5-wifi/join.txt")
     ap.add_argument("--usb4-uc", action="store_true", help="include verified local build/usb4/x1e-usb4-uc.bin")
+    ap.add_argument("--adsp-fw-dir", type=Path, default=None, help="include local 83ED qcadsp8380.mbn + adsp_dtbs.elf for early ADSP PAS")
     ap.add_argument("output", type=Path)
     a = ap.parse_args()
     blobs = [(n, read_firmware(a.fw_dir, n)) for n in FILES]
@@ -74,6 +75,12 @@ def main():
             blobs.append((DEST.name, verified(DEST.read_bytes())))
         except (OSError, ValueError) as exc:
             ap.error(f"USB4 firmware unavailable: {exc}")
+    if a.adsp_fw_dir is not None:
+        for n in ("qcadsp8380.mbn", "adsp_dtbs.elf"):
+            try:
+                blobs.append((n, read_firmware(a.adsp_fw_dir, n)))
+            except (OSError, ValueError) as exc:
+                ap.error(f"ADSP firmware unavailable ({n}): {exc}")
     if len(blobs) > 16:
         ap.error("exceeds X1EWifi addon blob limit (16)")
     header = 24 + 64 * len(blobs)
@@ -88,7 +95,8 @@ def main():
     out += b"".join(entries)
     out += bytes(at - len(out))
     out += body
-    assert len(out) == total and total <= 64 << 20
+    if len(out) != total or total > (64 << 20):
+        ap.error(f"addon size {total} exceeds 64 MiB limit (len={len(out)})")
     a.output.write_bytes(out)
     print(f"wrote {a.output}: {total} bytes, " + ", ".join(f"{n} {len(d)}" for n, d in blobs if n != "join.txt")
           + (", join.txt (contents not shown)" if any(n == "join.txt" for n, _ in blobs) else ""))

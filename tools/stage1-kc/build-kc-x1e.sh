@@ -1150,10 +1150,16 @@ if [[ -n "${X1E_SOC:-}" ]]; then
   ADT_SOC=(--soc "$X1E_SOC")
 fi
 rm -f "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
+if [[ -n "${X1E_ADSP_FW_DIR:-}" && "${WIFI_ADDON:-1}" != "1" ]]; then
+  echo 'X1E_ADSP_FW_DIR requires WIFI_ADDON=1' >&2
+  exit 1
+fi
 if [ "${WIFI_ADDON:-1}" = "1" ]; then
   # W5: wpa_supplicant + launchd job + install script ride in the addon (served by X1EWifi as sysctl debug.x1e_wifi_*)
   bash "$ROOT/tools/stage5-wifi/build-supplicant-macos.sh" > "$WORK/supplicant-build.log" 2>&1 || { cat "$WORK/supplicant-build.log"; exit 1; }
-  python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "${USB4_ADDON[@]}" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
+  ADSP_ADDON=()
+  if [[ -n "${X1E_ADSP_FW_DIR:-}" ]]; then ADSP_ADDON=(--adsp-fw-dir "$X1E_ADSP_FW_DIR"); fi
+  python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "${USB4_ADDON[@]}" "${ADSP_ADDON[@]}" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
   ADT_ADDON=(--addon)
 fi
 # X1E_ADT_GAMUT=sRGB is a workaround for systems where WindowServer asks for a 10-bit two-plane (b3a8)

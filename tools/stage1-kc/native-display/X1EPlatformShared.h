@@ -55,6 +55,9 @@ struct X1EPlatformShared {
 
     // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
     void (*volatile ecHaltResetFn)(void);
+
+    // Early pre-USB ADSP PAS bring-up barrier: 0=pending, 1=full ADSP up, 2=skipped/failed
+    volatile uint32_t adspEarlyDone;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

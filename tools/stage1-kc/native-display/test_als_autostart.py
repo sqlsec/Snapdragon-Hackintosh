@@ -10,8 +10,10 @@ FRPC = Path(__file__).with_name("X1EFastRpcStd.h").read_text()
 
 class AlsAutostartTests(unittest.TestCase):
     def test_startup_schedules_fastrpc_after_qrtr_bringup(self):
-        startup = DISPLAY[DISPLAY.index('if (battMode >= 1u || qrtrProbe >= 1u)'):]
-        startup = startup[:startup.index('        if (adspPas ==')]
+        startup = DISPLAY[
+            DISPLAY.index('if (battMode >= 1u || qrtrProbe >= 1u || (earlyAdspReady && adspPas == 2u))'):
+        ]
+        startup = startup[:startup.index('        if ((adspPas == 1u || adspPas == 2u)')]
         self.assertIn("gFrpc.autoStartEnabled = true", startup)
         self.assertIn("thread_call_enter_delayed", startup)
         self.assertIn("clock_interval_to_deadline(3000", startup)
