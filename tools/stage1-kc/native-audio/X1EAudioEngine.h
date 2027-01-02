@@ -46,6 +46,9 @@ extern void x1eAudioGlinkPoll();
 // Forward declarations for IOService / IOUserClient
 class X1EAudio;
 class X1EAudioUserClient;
+#if X1E_DP_AUDIO
+static bool dpSoundSwitch(uint32_t link, bool on);         // native-display/X1EGopDisplay.cpp
+#endif
 
 namespace x1e_audio {
 
@@ -546,6 +549,12 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
     IOLockUnlock(gEng.lock);
 }
 
+#if X1E_DP_AUDIO
+static bool screenBusy();
+static void screenFill();
+static bool screenAnswer(const X1EArAnswer &a);
+static void screenShare();
+#endif
 static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot = UINT32_MAX)
 {
     const uint64_t deadline = nowMs() + timeoutMs;
@@ -1599,6 +1608,9 @@ static void fillPeriods()
         ++gEng.playNext;
     while (gEng.micRunning && gEng.capture.count < kInFlight && submitCapPeriod(gEng.capAsked))
         ++gEng.capAsked;
+#if X1E_DP_AUDIO
+    screenFill();
+#endif
 }
 
 static void haltOutput()
@@ -1797,6 +1809,12 @@ static void handleCaptureAnswer(const X1EArAnswer &a)
 
 static bool handlePeriodAnswer(const X1EArAnswer &answer)
 {
+#if X1E_DP_AUDIO
+    if (screenAnswer(answer)) {
+        fillPeriods();
+        return true;
+    }
+#endif
     if (answer.opcode == X1E_AR_OP_WRITE_DONE) {
         if (!gEng.spkRunning || !gEng.playback.finish(answer.token))
             return true;
@@ -1860,6 +1878,9 @@ static bool allocSharedRings()
     if (gEng.spkGraphOk) st |= X1EAudioOutputReady;
     if (gEng.micGraphOk) st |= X1EAudioInputReady;
     gEng.ctl->state = st;
+#if X1E_DP_AUDIO
+    screenShare();
+#endif
     return true;
 }
 
@@ -1942,6 +1963,10 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+#if X1E_DP_AUDIO
+#include "X1EScreenSound.h"
+#endif
+
 static void workerThread(void *, wait_result_t)
 {
     IOLog("X1EAudio: thread started (x1e-audio=%d, zero-MMIO until full ADSP PAS ready)\n", gEng.bootMode);
@@ -1979,6 +2004,9 @@ static void workerThread(void *, wait_result_t)
             cancelDout();
             stopOutputPath();
             stopInputPath();
+#if X1E_DP_AUDIO
+            screenStop();
+#endif
             continue;
         }
         if (sreq == 61u) {
@@ -2033,8 +2061,14 @@ static void workerThread(void *, wait_result_t)
         if ((want & 2u) && !gEng.micRunning) startInputPath();
         else if (!(want & 2u) && gEng.micRunning) stopInputPath();
 
+#if X1E_DP_AUDIO
+        screenService();
+        const bool busy = gEng.spkRunning || gEng.micRunning || screenBusy();
+#else
+        const bool busy = gEng.spkRunning || gEng.micRunning;
+#endif
         X1EArAnswer answer;
-        if (popAnswer(answer, (gEng.spkRunning || gEng.micRunning) ? 10u : 100u, hal))
+        if (popAnswer(answer, busy ? 10u : 100u, hal))
             handlePeriodAnswer(answer);
         else
             fillPeriods();
@@ -2174,6 +2208,9 @@ static inline void startIfEnabled()
 class X1EAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(X1EAudioUserClient)
     volatile uint32_t fClosed = 0u;
+#if X1E_DP_AUDIO
+    volatile uint32_t fScreenWant = 0u; // taken back when this client goes away
+#endif
 public:
     bool initWithTask(task_t, void *, UInt32, OSDictionary *) override { return IOUserClient::init(); }
     bool start(IOService *provider) override {
@@ -2183,6 +2220,9 @@ public:
         return true;
     }
     IOReturn clientClose() override {
+#if X1E_DP_AUDIO
+        if (__atomic_exchange_n(&fScreenWant, 0u, __ATOMIC_ACQ_REL)) __atomic_and_fetch(&x1e_audio::gEng.halWant, ~16u, __ATOMIC_ACQ_REL);
+#endif
         if (x1e_audio::AudioClientRefcount::releaseClient(
                 fClosed, x1e_audio::gEng.halClients, x1e_audio::gEng.halWant) &&
             x1e_audio::gEng.lock) {
@@ -2198,19 +2238,35 @@ public:
         if (type == X1EAudioMemoryControl) d = x1e_audio::gEng.ctlDesc;
         else if (type == X1EAudioMemoryOutput) d = x1e_audio::gEng.outDesc;
         else if (type == X1EAudioMemoryInput) d = x1e_audio::gEng.inDesc;
+#if X1E_DP_AUDIO
+        else if (type == X1EAudioMemoryScreenOutput) d = x1e_audio::gScreenDesc;
+#endif
         if (!d) return kIOReturnNoMemory;
         d->retain();
         *memory = d;
         *options = 0;
         return kIOReturnSuccess;
     }
-    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *,
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
+        (void)args;
         switch (selector) {
         case X1EAudioStartOutput: __atomic_or_fetch(&x1e_audio::gEng.halWant, 1u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStopOutput:  __atomic_and_fetch(&x1e_audio::gEng.halWant, ~1u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStartInput:  __atomic_or_fetch(&x1e_audio::gEng.halWant, 2u, __ATOMIC_ACQ_REL); break;
         case X1EAudioStopInput:   __atomic_and_fetch(&x1e_audio::gEng.halWant, ~2u, __ATOMIC_ACQ_REL); break;
+#if X1E_DP_AUDIO
+        case X1EAudioStartScreenOutput:
+            __atomic_store_n(&fScreenWant, 1u, __ATOMIC_RELEASE);
+            __atomic_or_fetch(&x1e_audio::gEng.halWant, 16u, __ATOMIC_ACQ_REL);
+            break;
+        case X1EAudioStopScreenOutput:
+            __atomic_store_n(&fScreenWant, 0u, __ATOMIC_RELEASE);
+            __atomic_and_fetch(&x1e_audio::gEng.halWant, ~16u, __ATOMIC_ACQ_REL);
+            break;
+        case X1EAudioWaitScreen:
+            return args && args->scalarInputCount == 1u ? x1e_audio::screenWait(uint32_t(args->scalarInput[0])) : kIOReturnBadArgument;
+#endif
         default: return kIOReturnBadArgument;
         }
         if (x1e_audio::gEng.lock) {

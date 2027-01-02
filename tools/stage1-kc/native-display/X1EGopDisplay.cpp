@@ -5008,6 +5008,10 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+#if X1E_DP_AUDIO
+    extern struct sysctl_oid sysctl__debug_x1e_dp_audio;
+    sysctl_register_oid(&sysctl__debug_x1e_dp_audio);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
     sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
     x1e_audio::startIfEnabled();
@@ -9897,6 +9901,50 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
 
 
 // 5.43: DP0 mirror through the second DPU path. Requires 5.42 ctrl=2,3,4,7 (link trained, MSA/TU programmed, stream on).
+#if X1E_DP_AUDIO
+#include "X1EDpSound.h"
+// Sound of the external screen: tells native-audio/X1EScreenSound.h which connector carries a screen with loudspeakers.
+static void dpSoundWrite(x1e_typec_dp::Dp0State *st, bool on)         // st->lock is held and the link clock runs
+{
+    volatile uint8_t *dp = nullptr;
+    IOMemoryMap *map = x1e_typec_dp::mapPhys(st->hardware().dpBase, x1e_typec_dp::kDpPhysSize, &dp);
+    if (!map) return;
+    x1e_typec_dp::KernMmioCtx ctx{dp};
+    const x1e_typec_dp::MmioOps io{&ctx, x1e_typec_dp::kernRd32, x1e_typec_dp::kernWr32, x1e_typec_dp::kernDelayUs};
+    if (on) x1e_typec_dp::dpSoundOn(io, st->linkMbps, st->linkLanes, 2u);
+    else x1e_typec_dp::dpSoundOff(io);
+    map->release();
+}
+static void dpSoundOnline(x1e_typec_dp::Dp0State *st)
+{
+    if (!x1e_typec_dp::edidHasSound(st->edid, st->edidLen)) return;
+    x1e_typec_dp::ExternalIdentity id{};
+    if (!x1e_typec_dp::externalIdentity(st->edid, st->edidLen, id)) id.name[0] = 0;
+    x1e_audio::screenLink(st->portIndex + 1u, id.name[0] ? id.name : "USB-C Display");
+}
+static void dpSoundOffline(x1e_typec_dp::Dp0State *st)                // the sound has to stop before its clock goes away
+{
+    x1e_audio::screenLink(0u, "");
+    dpSoundWrite(st, false);
+}
+// From the sound thread. It never waits for the display, which may be waiting for it.
+static bool dpSoundSwitch(uint32_t link, bool on)
+{
+    auto *st = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !IOLockTryLock(st->lock)) return false;
+    const bool live = st->pipeActive && st->linkTrained && st->portIndex + 1u == link;
+    if (live) dpSoundWrite(st, on);
+    IOLockUnlock(st->lock);
+    return live;
+}
+static int x1eDpAudioSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char t[256];
+    x1e_audio::screenText(t, sizeof(t));
+    return SYSCTL_OUT(req, t, strlen(t) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_audio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, x1eDpAudioSysctl, "A", "Sound of the external screen");
+#endif
 int XnuDisplay::dp0MirrorCtl(int cmd)
 {
     using namespace x1e_typec_dp;
@@ -9939,6 +9987,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     };
     auto detach = [&]() {
         if (!st->pipeActive) return;
+#if X1E_DP_AUDIO
+        dpSoundOffline(st);
+#endif
         if (fExternalHead && fExternalHead->fDpuRefreshGate &&
             __atomic_load_n(&fExternalHead->fExternalOnline, __ATOMIC_ACQUIRE))
             fExternalHead->fDpuRefreshGate->runAction(externalLinkGated);
@@ -10049,6 +10100,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
                 else
                     IOLog("X1EExternal: link notification failed %#x, keeping mirror\n", result);
             }
+#if X1E_DP_AUDIO
+            if (valid) dpSoundOnline(st);
+#endif
         }
     }
     st->lastCtrl = cmd;

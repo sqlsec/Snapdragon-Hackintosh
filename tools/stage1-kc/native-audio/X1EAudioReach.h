@@ -116,6 +116,18 @@ uint32_t x1e_ar_prm_clock(uint8_t *out, uint32_t cap, uint32_t port, uint32_t to
 uint32_t x1e_ar_prm_vote(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                          uint32_t block, int enable);
 
+#if X1E_DP_AUDIO
+/* Sound of an external screen (HDMI or USB-C) */
+#define X1E_AR_SG_SCREEN_STREAM     0x4008u
+#define X1E_AR_SG_SCREEN            0x4009u
+uint32_t x1e_ar_open_screen_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_screen_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f, uint32_t source);
+uint32_t x1e_ar_open_screen_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
+uint32_t x1e_ar_config_screen_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f);
+uint32_t x1e_ar_config_screen_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f);
+uint32_t x1e_ar_write_screen(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+#endif
+
 typedef struct {
     uint32_t opcode, token, src_port;
     uint32_t result_opcode, status;

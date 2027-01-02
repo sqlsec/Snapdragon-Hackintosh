@@ -63,4 +63,23 @@ typedef struct {
     volatile int32_t  host_clock_result;
 } X1EAudioDiag;
 
+/* Sound of an external screen: opt-in kernel build X1E_DP_AUDIO=1, only there if magic is set. plug_seq grows with every change; the name is written before it. */
+enum { X1EAudioMemoryScreenOutput = 5 };
+enum { X1EAudioStartScreenOutput = 8, X1EAudioStopScreenOutput = 9 };
+enum { X1EAudioScreenNothing = 0, X1EAudioScreenUsbC = 1, X1EAudioScreenHdmi = 3 };
+/* Returns when plug_seq differs from the given number, after a minute at the latest */
+enum { X1EAudioWaitScreen = 10 };
+#define X1E_AUDIO_SCREEN_OFFSET  3328u
+#define X1E_AUDIO_SCREEN_MAGIC   0x58534352u
+#define X1E_AUDIO_SCREEN_VERSION 1u
+typedef struct {
+    volatile uint32_t magic;
+    uint32_t version;
+    volatile uint32_t plug, plug_seq;
+    volatile uint32_t loads, shown_seq; /* written by the plug-in */
+    volatile uint64_t out_written;
+    volatile uint32_t out_offset;       /* distance from "now" in frames */
+    char name[20];
+} X1EAudioScreen;
+
 #endif

@@ -511,3 +511,89 @@ int x1e_ar_parse(const uint8_t *in, uint32_t length, X1EArAnswer *a)
         return X1EArUnknown;
     }
 }
+
+#if X1E_DP_AUDIO
+/* Sound of an external screen: DisplayPort sink, own subgraphs 0x4008 (stream) and 0x4009 (device). source: 0 = USB-C, 2 = HDMI */
+#define X1E_AR_MOD_DISPLAY_PORT_SINK 0x07001069u
+#define PARAM_DISPLAY_PORT_INTF      0x08001154u
+uint32_t x1e_ar_open_screen_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { X1E_AR_SG_SCREEN, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK };
+    const Container c = { X1E_AR_SG_SCREEN, POS_STREAM };
+    const Module m[1] = { { X1E_AR_MOD_DISPLAY_PORT_SINK, 0x6073u, 1, 0 } };
+    return graph_open(out, cap, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t x1e_ar_config_screen_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f, uint32_t source)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, 0x6073u, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1u); /* DATA_FORMAT_FIXED_POINT */
+    param_end(&w, at);
+    at = param_begin(&w, 0x6073u, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1u);
+    param_end(&w, at);
+    at = param_begin(&w, 0x6073u, PARAM_DISPLAY_PORT_INTF);
+    put32(&w, 0u); /* channel allocation: front left and right */
+    put32(&w, 0u); /* stream of a multi-stream link */
+    put32(&w, source);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_open_screen_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token)
+{
+    const Sg sg = { X1E_AR_SG_SCREEN_STREAM, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
+    const Container c = { X1E_AR_SG_SCREEN_STREAM, POS_STREAM };
+    const Module m[3] = {
+        { X1E_AR_MOD_WR_SHMEM, 0x6070u, 0, 1 },
+        { X1E_AR_MOD_PCM_DEC,  0x6071u, 1, 1 },
+        { X1E_AR_MOD_PCM_CNV,  0x6072u, 1, 1 },
+    };
+    const Link l[3] = { { 0x6070u, 0x6071u }, { 0x6071u, 0x6072u }, { 0x6072u, 0x6073u } };
+    return graph_open(out, cap, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t x1e_ar_config_screen_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, 0x6071u, f, INTERLEAVED);
+    pcm_output(&w, 0x6072u, f, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_config_screen_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const X1EArFormat *f)
+{
+    W w;
+    begin(&w, out, cap, port, 0x6070u, token, X1E_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, 0x6070u, PARAM_MEDIA_FORMAT);
+    put32(&w, 1u); put32(&w, MEDIA_PCM); put32(&w, 16u + (uint32_t)f->channels);
+    put32(&w, f->rate);
+    put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
+    put16(&w, f->channels);
+    channel_map(&w, f->channels);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t x1e_ar_write_screen(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, cap, port, 0x6070u, token, X1E_AR_OP_WRITE);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle); put32(&w, bytes);
+    for (int i = 0; i < 7; ++i) put32(&w, 0);
+    return finish(&w);
+}
+#endif

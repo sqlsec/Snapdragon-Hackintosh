@@ -405,7 +405,9 @@ if port2_observer:
 disp_flags = handoff_flags.copy()
 if os.environ.get("X1E_KC_PROFILE") == "26C60":
     disp_flags.append("-DX1E_IOMFB_26C60=1")
-compile_obj(disp_src, disp_obj, extra_flags=disp_flags)
+# Opt-in: sound of an external screen (native-audio/X1EScreenSound.h).
+dp_audio_flags = ["-DX1E_DP_AUDIO=1"] if os.environ.get("X1E_DP_AUDIO") == "1" else []
+compile_obj(disp_src, disp_obj, extra_flags=disp_flags + dp_audio_flags)
 disp_objs = [str(disp_obj)]
 for c_name in ("QcomGlink.c", "QcomMdt.c", "QcomQmp.c", "QcomRpmh.c", "QcomSmem.c", "QcomSmp2p.c", "QcomQrtr.c", "X1EAdspFw.c", "X1EFastRpcCore.c"):
     c_src = disp_src.parent / c_name
@@ -415,7 +417,7 @@ for c_name in ("QcomGlink.c", "QcomMdt.c", "QcomQmp.c", "QcomRpmh.c", "QcomSmem.
 for c_name in ("X1EGpr.c", "X1EAudioReach.c"):
     c_src = disp_src.parent.parent / "native-audio" / c_name
     c_obj = disp_out / (Path(c_name).stem + ".o")
-    compile_obj(c_src, c_obj, is_c=True)
+    compile_obj(c_src, c_obj, extra_flags=dp_audio_flags or None, is_c=True)
     disp_objs.append(str(c_obj))
 for c_name in ("X1EVpu33Hfi.c",):
     c_src = disp_src.parent.parent / "native-video" / c_name
