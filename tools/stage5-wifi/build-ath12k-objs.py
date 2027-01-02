@@ -38,6 +38,7 @@ resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).st
 FLAGS = [
     "--target=arm64e-apple-ios26.0", "-mkernel", "-march=armv8.5a+crypto", "-O2",
     "-fno-builtin", "-fno-common", "-fno-strict-aliasing", "-fwrapv", "-ffunction-sections",
+    "-fptrauth-calls", "-fptrauth-returns",
     "-fptrauth-function-pointer-type-discrimination",
     "-nostdinc", "-isystem", str(SRC / "shim/libc"), "-isystem", f"{resource}/include",
     "-std=gnu11", "-w", "-g0", "-Wno-incompatible-pointer-types", "-Wno-pointer-sign", "-Wno-macro-redefined",
