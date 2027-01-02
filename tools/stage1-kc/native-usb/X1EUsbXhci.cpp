@@ -327,25 +327,39 @@ static uint32_t gSmmuPages = 0;
 //   - USB3 (port[2], index 1): write LWS=1, PLS=0 (U0) directly
 //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-// Only the guardian advances the epoch. A busy root or a gap longer than
-// three guardian intervals ends the current uninterrupted idle interval.
+// Only the guardian advances each port's epoch. A busy root or a gap longer
+// than three guardian intervals ends that port's uninterrupted idle interval.
 namespace p0Root
 {
-static uint64_t lastSample = 0;
-static uint32_t epoch = 1, published = 0;
-static void p0Idle(bool idle)
+struct PortIdle {
+    uint64_t lastSample = 0;
+    uint32_t epoch = 1, published = 0;
+};
+static PortIdle ports[3]{};
+
+static int portForController(uint32_t busNum, uint64_t phys)
 {
+    if (busNum == 2u && phys == 0x0a600000ULL) return 0; // Port 0 -> usb-host1
+    if (busNum == 3u && phys == 0x0a800000ULL) return 1; // Port 1 -> usb-host2
+    if (busNum == 1u && phys == 0x0a000000ULL) return 2; // Port 2 -> usb-host0
+    return -1;
+}
+
+static void recordIdle(unsigned port, bool idle)
+{
+    if (port >= 3u) return;
+    auto &st = ports[port];
     const auto now = mach_absolute_time();
     uint64_t gap = 0;
-    absolutetime_to_nanoseconds(now - __atomic_load_n(&lastSample, __ATOMIC_RELAXED), &gap);
-    if ((!idle || gap > 15000000ULL) && __atomic_load_n(&published, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&published, 0u, __ATOMIC_RELEASE);
-        if (epoch != UINT32_MAX)
-            ++epoch;
+    absolutetime_to_nanoseconds(now - __atomic_load_n(&st.lastSample, __ATOMIC_RELAXED), &gap);
+    if ((!idle || gap > 15000000ULL) && __atomic_load_n(&st.published, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&st.published, 0u, __ATOMIC_RELEASE);
+        if (st.epoch != UINT32_MAX)
+            ++st.epoch;
     }
-    __atomic_store_n(&lastSample, now, __ATOMIC_RELEASE);
-    if (idle && epoch != UINT32_MAX)
-        __atomic_store_n(&published, epoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&st.lastSample, now, __ATOMIC_RELEASE);
+    if (idle && st.epoch != UINT32_MAX)
+        __atomic_store_n(&st.published, st.epoch, __ATOMIC_RELEASE);
 }
 } // namespace p0Root
 #endif
@@ -358,7 +372,8 @@ static void usbU3GuardianThread(void *, wait_result_t)
     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
     uint32_t wakeLogs = 0;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-    bool hasP0Pair = false;
+    int typecPort[3] = { -1, -1, -1 };
+    bool hasIdlePair[3] = { false, false, false };
 #endif
 
     for (uint32_t i = 0; i < 3u; i++) {
@@ -376,8 +391,9 @@ static void usbU3GuardianThread(void *, wait_result_t)
         bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
         capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-        if (kControllers[i].busNum == 2u && kControllers[i].phys == 0x0a600000ULL)
-            hasP0Pair = capLens[i] == 0x20u && (mmioRead32(bases[i], 0x04u) >> 24) == 2u;
+        typecPort[i] = p0Root::portForController(kControllers[i].busNum, kControllers[i].phys);
+        if (typecPort[i] >= 0)
+            hasIdlePair[i] = capLens[i] == 0x20u && (mmioRead32(bases[i], 0x04u) >> 24) == 2u;
 #endif
     }
 
@@ -388,7 +404,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
             if (!(cmd & 1u)) {
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-                if (hasP0Pair && kControllers[i].busNum == 2u) p0Root::p0Idle(false);
+                if (hasIdlePair[i]) p0Root::recordIdle(unsigned(typecPort[i]), false);
 #endif
                 usb2ResumeCountdown[i] = 0;
                 continue; // controller halted / resetting
@@ -424,8 +440,12 @@ static void usbU3GuardianThread(void *, wait_result_t)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-            if (hasP0Pair && kControllers[i].busNum == 2u)
-                p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
+            if (hasIdlePair[i]) {
+                const bool idle = (cmd & 3u) == 1u &&
+                                  !(mmioRead32(base, capLens[i] + 0x04u) & 0x1805u) &&
+                                  p1 == 0x0e0002a0u && p2 == 0x0e0002a0u;
+                p0Root::recordIdle(unsigned(typecPort[i]), idle);
+            }
 #endif
             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
@@ -1246,7 +1266,7 @@ public:
             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
         }
         // A nonzero flags argument requires the original controller factory.
-        if (!flags && speed >= 1u && speed <= 4u && hasRootHub(true)) {
+        if (!flags && speed <= 4u && hasRootHub(true)) {
             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
         }
         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
@@ -1353,12 +1373,19 @@ public:
         }
 #else
         if (name && name->isEqualTo("X1EIdleEpochV1")) {
-            if (a || !b || isInactive()) return kIOReturnBadArgument;
-            auto n = __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE);
-            auto t = __atomic_load_n(&p0Root::lastSample, __ATOMIC_ACQUIRE);
+            const uintptr_t port = reinterpret_cast<uintptr_t>(a);
+            if (port >= 3u || !b || isInactive()) return kIOReturnBadArgument;
+            const auto &st = p0Root::ports[port];
+            auto n = __atomic_load_n(&st.published, __ATOMIC_ACQUIRE);
+            auto t = __atomic_load_n(&st.lastSample, __ATOMIC_ACQUIRE);
+            if (!n || !t)
+                return kIOReturnNotReady;
+            const uint64_t now = mach_absolute_time();
+            if (now < t)
+                return kIOReturnNotReady;
             uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
-            if (!n || ns > 15000000ULL || n != __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE))
+            absolutetime_to_nanoseconds(now - t, &ns);
+            if (ns > 15000000ULL || n != __atomic_load_n(&st.published, __ATOMIC_ACQUIRE))
                 return kIOReturnNotReady;
             *static_cast<uint32_t *>(b) = n;
             return kIOReturnSuccess;

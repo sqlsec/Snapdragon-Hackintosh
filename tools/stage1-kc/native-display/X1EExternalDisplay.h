@@ -165,7 +165,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && (link->linkLanes == 4u || link->linkLanes == 2u) &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&

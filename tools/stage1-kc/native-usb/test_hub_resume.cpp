@@ -53,6 +53,41 @@ int main(){
   p.loc++;X1EHubResume::wake(&p);p.loc--;assert(h.writes==0);
   h.stuck=true;h.calls=0;X1EHubResume::wake(&p);assert(h.calls==6&&h.writes==1);
   X1EHubResume::wake(nullptr);X1EHubResume::wake(&d);
+
+  // Multi-tier cascaded hubs (tiers 1..5, e.g. multi-tier USB2 3-tier and USB3.1 2-tier docks).
+  const uint32_t rootBase = ss ? 0x01200000u : 0x01100000u;
+  const uint32_t tierHubs[5] = {
+      rootBase,
+      rootBase | 0x00030000u,
+      rootBase | 0x00032000u,
+      rootBase | 0x00032100u,
+      rootBase | 0x00032150u,
+  };
+  const int tierShifts[5] = {16, 12, 8, 4, 0};
+  for (unsigned t = 0; t < 5; ++t) {
+   assert(X1EHubResume::child(tierHubs[t], tierHubs[t] | (4u << tierShifts[t]), 4u, ss));
+   assert(!X1EHubResume::child(tierHubs[t], tierHubs[t] | (5u << tierShifts[t]), 4u, ss));
+   assert(!X1EHubResume::child(tierHubs[t], tierHubs[t] | (4u << tierShifts[t]), 4u, !ss));
+   h.loc = tierHubs[t]; p.loc = tierHubs[t] | (4u << tierShifts[t]);
+   h.st = ss ? 0x263 : 0x107; h.ch = 0; h.stuck = false; h.calls = h.writes = 0;
+   X1EHubResume::wake(&p);
+   assert(h.writes == 1 && h.calls == 3 && h.refs == 1 && p.refs == 1 && d.refs == 1);
+   tests++;
+  }
+  // Boundary valid bus 3 and ports 1 / 15 across tier 1 and tier 5.
+  const uint32_t bus3Base = ss ? 0x03200000u : 0x03100000u;
+  assert(X1EHubResume::child(bus3Base, bus3Base | 0x00010000u, 1u, ss));
+  assert(X1EHubResume::child(bus3Base | 0x00032150u, bus3Base | 0x0003215fu, 15u, ss));
+  // Reject tier-6 overflow (no free nibble), tier-1/mid-tier sparse gaps, bus out of range (both protocols), port 0/16.
+  assert(!X1EHubResume::child(rootBase | 0x00032154u, rootBase | 0x00032154u, 4u, ss));
+  assert(!X1EHubResume::child(rootBase | 0x00003000u, rootBase | 0x00043000u, 4u, ss));
+  assert(!X1EHubResume::child(rootBase | 0x00030200u, rootBase | 0x00034200u, 4u, ss));
+  const uint32_t bus0Base = ss ? 0x00200000u : 0x00100000u;
+  const uint32_t bus4Base = ss ? 0x04200000u : 0x04100000u;
+  assert(!X1EHubResume::child(bus0Base, bus0Base | 0x00040000u, 4u, ss));
+  assert(!X1EHubResume::child(bus4Base, bus4Base | 0x00040000u, 4u, ss));
+  assert(!X1EHubResume::child(rootBase, rootBase, 0u, ss));
+  assert(!X1EHubResume::child(rootBase, rootBase | 0x00100000u, 16u, ss));
  }
- printf("PASS %u status and change cases, both protocols, timeout/short/unrelated/detached and bounded stuck paths\n",tests);
+ printf("PASS %u status, change, and multi-tier (1..5) hub cases, both protocols, timeout/short/unrelated/detached and bounded stuck paths\n",tests);
 }

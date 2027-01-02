@@ -1424,7 +1424,7 @@ struct R1Context {
         reconnectCooldownUntilNs = monotonicNs() + 500000000ULL;
         boot.step = "detached";
         if (ringLock) IOLockUnlock(ringLock);
-        __atomic_store_n(&dockDetached, !targetPort && !disconnectRc && !retimerRc, __ATOMIC_RELEASE);
+        __atomic_store_n(&dockDetached, targetPort < 3u && !disconnectRc && !retimerRc, __ATOMIC_RELEASE);
         IOLog("[x1e-usb4-hp] detached cleanly (hpDisc=%u), waiting for re-attach\n", hotplugDisconnects);
     }
 
@@ -3395,7 +3395,7 @@ struct R1Context {
     {
         __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
         ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
-        if (targetPort || ps8830Rc || !boot.phySaved.valid || dockProfileSaved) return;
+        if (targetPort >= 3u || ps8830Rc || !boot.phySaved.valid || dockProfileSaved) return;
         if ((psBefore[0] == 0x21u || psBefore[0] == 0x23u) && psBefore[1] == 0x85u && !psBefore[2] &&
             boot.phySaved.typec == (2u | ((psBefore[0] >> 1) & 1u)))
             dockProfileSaved = (uint32_t(psBefore[0]) << 16) | (uint32_t(psBefore[1]) << 8);

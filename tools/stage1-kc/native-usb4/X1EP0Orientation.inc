@@ -1,6 +1,27 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Shared by the R1 worker and the host test with simulated register access.
-static bool disabled = false;
+static constexpr unsigned kOrientPortCount = 3u;
+struct OrientPortHw {
+    unsigned port;
+    uint64_t xhciPhys;
+    uint64_t qmpPhys;
+    uint64_t i2cPhys;
+    uint32_t offsets[11];
+};
+static constexpr OrientPortHw kOrientPortHw[kOrientPortCount] = {
+    {0u, 0x0a600000ULL, kQmpPort0Phys, 0x00b8c000ULL,
+     {0x39004u, 0x50024u, 0x39060u, 0x39064u, 0x50000u, 0x50004u,
+      0x5000cu, 0x50010u, 0x23000u, 0x23004u, 0x423b4u}},
+    {1u, 0x0a800000ULL, kQmpPort1Phys, 0x00b9c000ULL,
+     {0xa1004u, 0x2a024u, 0xa1060u, 0xa1064u, 0x2a000u, 0x2a004u,
+      0x2a00cu, 0x2a010u, 0x23000u, 0x23004u, 0x4289cu}},
+    {2u, 0x0a000000ULL, kQmpPort2Phys, 0x00b84000ULL,
+     {0xa2004u, 0xa3024u, 0xa2060u, 0xa2064u, 0xa3000u, 0xa3004u,
+      0xa300cu, 0xa3010u, 0x23000u, 0x23004u, 0x4213cu}},
+};
+static bool disabled[kOrientPortCount] = {};
+static bool isDisabled(unsigned port) { return port < kOrientPortCount && __atomic_load_n(&disabled[port], __ATOMIC_ACQUIRE); }
+static void setDisabled(unsigned port, bool v) { if (port < kOrientPortCount) __atomic_store_n(&disabled[port], v, __ATOMIC_RELEASE); }
 static uint64_t nowMs()
 {
     uint64_t ns = 0;
@@ -13,11 +34,12 @@ struct Track {
     unsigned phase = 0, ori = 0;
     uint64_t gen = 0, started = 0;
     uint32_t idleEpoch = 0;
-    bool update(const Snapshot &p, uint64_t ms, uint32_t epoch)
+    bool update(unsigned port, const Snapshot &p, uint64_t ms, uint32_t epoch)
     {
         if (!phase)
             phase = 1;
-        if (!p.valid || p.port || p.hpd || !p.generation || ms < started || p.mux >= 4 || p.mux == 2) {
+        if (port >= kOrientPortCount || !p.valid || p.port != port || p.hpd || !p.generation ||
+            ms < started || p.mux >= 4 || p.mux == 2) {
             phase = 0;
             return false;
         }
@@ -65,9 +87,9 @@ struct Track {
         return false;
     }
 };
-static Track track{};
-static unsigned trackState;
-// The complete P0 USB3 + DP handoff profile. These are byte registers
+static Track track[kOrientPortCount]{};
+static unsigned trackState[kOrientPortCount]{};
+// The complete USB3 + DP handoff profile. These are byte registers
 // replicated on read. Only the Type-C selector is allowed to vary.
 static constexpr uint32_t controls[] = {
     kQmpComOff + kComPhyModeCtrl,     kQmpComOff + kComTypecCtrl,         kQmpComOff + kComResetOvrdCtrl,
@@ -87,10 +109,10 @@ static bool profile(const uint32_t *r)
     }
     return true;
 }
-static bool active(const Snapshot &p)
+static bool active(unsigned port, const Snapshot &p)
 {
-    return p.generation && p.valid && !p.port && p.orientation < 2u && p.mux == 3u && p.pin == 4u && !p.hpd &&
-           p.ext == 4u && p.svid == 0xff01u && !p.open;
+    return port < kOrientPortCount && p.generation && p.valid && p.port == port && p.orientation < 2u &&
+           p.mux == 3u && p.pin == 4u && !p.hpd && p.ext == 4u && p.svid == 0xff01u && !p.open;
 }
 static bool powered(const uint32_t *r)
 {
@@ -100,16 +122,20 @@ static bool powered(const uint32_t *r)
     return (r[0] & 0x80000001u) == 0x80000000u && (r[1] & 0x80000001u) == 0x80000000u &&
            !((r[2] | r[3]) & 0x80000000u) && !((r[4] | r[5] | r[6] | r[7]) & 1u);
 }
-// The auto worker holds the P0 reservation until its own claim is returned.
+// The auto worker holds each port's reservation until its own claim is returned.
 // A failed release must not turn into a free pass for the next caller.
-static bool releasePending = false;
-static bool retryRelease(x1e_usb4_r1::R1Context &c)
+static bool releasePending[kOrientPortCount] = {};
+static bool isReleasePending(unsigned port) { return port < kOrientPortCount && __atomic_load_n(&releasePending[port], __ATOMIC_ACQUIRE); }
+static void setReleasePending(unsigned port, bool v) { if (port < kOrientPortCount) __atomic_store_n(&releasePending[port], v, __ATOMIC_RELEASE); }
+static bool retryRelease(unsigned port, x1e_usb4_r1::R1Context &c)
 {
-    if (!releasePending)
-        return true;
-    if (c.targetPort || !c.claimPort(false) || c.portClaimed)
+    if (port >= kOrientPortCount)
         return false;
-    releasePending = false;
+    if (!isReleasePending(port))
+        return true;
+    if (c.targetPort != port || !c.claimPort(false) || c.portClaimed)
+        return false;
+    setReleasePending(port, false);
     return true;
 }
 static bool awake()
@@ -117,18 +143,21 @@ static bool awake()
     return gAllowedMask == 7u && !__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE) &&
            !x1e_usb4_r1::R1Context::isSystemSleeping();
 }
-static bool ready(const x1e_usb4_r1::R1Context &c, bool claimed = false)
+static bool ready(unsigned port, const x1e_usb4_r1::R1Context &c, bool claimed = false)
 {
-    return awake() && !releasePending && !c.targetPort && c.portClaimed == claimed &&
-           !c.treeValid && !c.hotplugMonitorEnabled && !c.dockTraffic() &&
+    return port < kOrientPortCount && awake() && !isReleasePending(port) && c.targetPort == port &&
+           c.portClaimed == claimed && !c.treeValid && !c.hotplugMonitorEnabled && !c.dockTraffic() &&
            !c.boot.powered && !c.boot.mcuRunning && !c.boot.phyOn && !c.boot.connected;
 }
-static bool matches(IOService *d, IOService *usb, Snapshot &p)
+static bool matches(unsigned port, IOService *d, IOService *usb, Snapshot &p)
 {
+    if (port >= kOrientPortCount)
+        return false;
     uint32_t epoch = 0;
-    return track.phase == 5 && pan(d, p) && active(p) && p.generation == track.gen &&
-           p.orientation == track.ori && isIdle(usb, epoch) && epoch == track.idleEpoch &&
-           nowMs() - track.started <= 1000u;
+    const auto &tr = track[port];
+    return tr.phase == 5 && pan(d, port, p) && active(port, p) && p.generation == tr.gen &&
+           p.orientation == tr.ori && isIdle(usb, port, epoch) && epoch == tr.idleEpoch &&
+           nowMs() - tr.started <= 1000u;
 }
 static bool idleNow(IO &io, Capture &s)
 {
@@ -139,47 +168,50 @@ static bool idleNow(IO &io, Capture &s)
     return (s.cmd & 3u) == 1u && !(s.sts & 0x1805u) && io.root.rd(0xc120u) == 0x33313130u &&
            s.usb2 == 0x0e0002a0u && s.usb3 == 0x0e0002a0u;
 }
-static constexpr uint32_t offsets[] = {0x39004, 0x50024, 0x39060, 0x39064, 0x50000, 0x50004,
-                                       0x5000c, 0x50010, 0x23000, 0x23004, 0x423b4};
-static bool rootsBeforeShutdown(Capture &s)
+static bool rootsBeforeShutdown(unsigned port, Capture &s)
 {
+    if (port >= kOrientPortCount)
+        return false;
+    const auto &hw = kOrientPortHw[port];
     IO io{};
     if (!io.gcc.open(kGccPhys, kGccSize, true))
         return false;
     for (unsigned i = 0; i < 8; ++i)
-        s.clocks[i] = io.gcc.rd(offsets[i]);
-    return powered(s.clocks) && io.root.open(0x0a600000ULL, 0x10000u, true) && idleNow(io, s);
+        s.clocks[i] = io.gcc.rd(hw.offsets[i]);
+    return powered(s.clocks) && io.root.open(hw.xhciPhys, 0x10000u, true) && idleNow(io, s);
 }
-static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOService *usb,
-                              uint32_t saved)
+static unsigned sampleClaimed(unsigned port, Capture &s, IOService *d, x1e_usb4_r1::R1Context &c,
+                              IOService *usb, uint32_t saved)
 {
-    if (!ready(c, true))
+    if (port >= kOrientPortCount || !ready(port, c, true))
         return 2;
-    if (disabled)
+    if (isDisabled(port))
         return 41;
-    if (track.phase != 5 || !pan(d, s.port) || !active(s.port) || track.gen != s.port.generation ||
-        s.port.orientation != track.ori)
+    const auto &hw = kOrientPortHw[port];
+    const auto &tr = track[port];
+    if (tr.phase != 5 || !pan(d, port, s.port) || !active(port, s.port) || tr.gen != s.port.generation ||
+        s.port.orientation != tr.ori)
         return 42;
     IO io{};
     if (!io.gcc.open(kGccPhys, kGccSize, true))
         return 4;
     for (unsigned i = 0; i < 11; ++i)
-        s.clocks[i] = io.gcc.rd(offsets[i]);
+        s.clocks[i] = io.gcc.rd(hw.offsets[i]);
     if (!powered(s.clocks))
         return 5;
-    if (!io.root.open(0x0a600000ULL, 0x10000u, true) || !io.qmp.open(kQmpPort0Phys, kQmpSize, false))
+    if (!io.root.open(hw.xhciPhys, 0x10000u, true) || !io.qmp.open(hw.qmpPhys, kQmpSize, false))
         return 6;
     auto stable = [&]() {
         Snapshot p{};
-        if (!ready(c, true) || !pan(d, p) || !active(p) || p.generation != s.port.generation ||
-            p.orientation != s.port.orientation)
+        if (!ready(port, c, true) || !pan(d, port, p) || !active(port, p) ||
+            p.generation != s.port.generation || p.orientation != s.port.orientation)
             return false;
         uint32_t e = 0;
-        if (!isIdle(usb, e) || e != track.idleEpoch || nowMs() - track.started > 1000u)
+        if (!isIdle(usb, port, e) || e != tr.idleEpoch || nowMs() - tr.started > 1000u)
             return false;
         uint32_t g[8]{};
         for (unsigned i = 0; i < 8; ++i)
-            g[i] = io.gcc.rd(offsets[i]);
+            g[i] = io.gcc.rd(hw.offsets[i]);
         if (!powered(g))
             return false;
         return idleNow(io, s);
@@ -211,10 +243,10 @@ static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &
         return 47;
     if ((s.clocks[8] | s.clocks[9] | s.clocks[10]) & 0x80000000u)
         return 12;
-    if (!io.se.open(0x00b8c000ULL, kGeniI2cSize))
+    if (!io.se.open(hw.i2cPhys, kGeniI2cSize))
         return 13;
     for (unsigned i = 8; i < 11; ++i)
-        if (io.gcc.rd(offsets[i]) & 0x80000000u)
+        if (io.gcc.rd(hw.offsets[i]) & 0x80000000u)
             return 14;
     s.fw = io.i2cRd(kGeniFwRevRoOff);
     s.busy = io.i2cRd(kGeniStatusOff);
@@ -243,7 +275,7 @@ static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &
             return 25;
     const uint8_t target = uint8_t(0x21u | (flip << 1));
     for (unsigned i = 8; i < 11; ++i)
-        if (io.gcc.rd(offsets[i]) & 0x80000000u)
+        if (io.gcc.rd(hw.offsets[i]) & 0x80000000u)
             return 30;
     if (io.i2cRd(kGeniStatusOff) & 3u)
         return 31;
@@ -251,7 +283,7 @@ static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &
         return 27;
     // Fail closed after a partial change. A second write or rollback
     // could race link training if the idle epoch has ended.
-    disabled = true;
+    setDisabled(port, true);
     // Keep the observed shared reset, DP, power, clock and TX/RX choices.
     if (changeQmp) {
         io.qmp.wr(kComTypecCtrl, 2u | flip);
@@ -289,18 +321,21 @@ static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &
     for (unsigned i = 0; i < controlCount; ++i)
         if (io.qmp.rd(controls[i]) != s.com[i])
             return 37;
-    disabled = false;
+    setDisabled(port, false);
     return 40;
 }
-// Called under the P0 and hardware-init locks. The R1 claim of a
+// Called under the per-port and hardware-init locks. The R1 claim of a
 // dormant tree belongs to that tree, never to the orientation operation.
-static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOService *usb = nullptr)
+static unsigned sample(unsigned port, Capture &s, IOService *d, x1e_usb4_r1::R1Context &c,
+                       IOService *usb = nullptr)
 {
-    if (disabled)
-        return 41;
-    if (releasePending || !awake() || c.targetPort)
+    if (port >= kOrientPortCount)
         return 2;
-    if (!matches(d, usb, s.port))
+    if (isDisabled(port))
+        return 41;
+    if (isReleasePending(port) || !awake() || c.targetPort != port)
+        return 2;
+    if (!matches(port, d, usb, s.port))
         return 42;
     uint32_t saved = 0;
     if (c.treeValid) {
@@ -308,8 +343,8 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
             c.boot.connected || c.dockTraffic() || !c.retimerIdle())
             return 2;
         saved = c.dockProfileSaved;
-        if ((saved != 0x218500u && saved != 0x238500u) || !rootsBeforeShutdown(s) ||
-            !matches(d, usb, s.port) || !awake())
+        if ((saved != 0x218500u && saved != 0x238500u) || !rootsBeforeShutdown(port, s) ||
+            !matches(port, d, usb, s.port) || !awake())
             return 47;
         // Only the existing R1 shutdown path may restore the shared PHY.
         // Do not tear down standby on open CC, normal USB4 retries or DP.
@@ -317,34 +352,41 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
         // QMP is now restored but the retimer is still in Safe. On
         // failure do not let a later equal selector report false success.
         if (c.portClaimed) {
-            releasePending = true;
-            disabled = true;
+            setReleasePending(port, true);
+            setDisabled(port, true);
             return 46;
         }
-        if (c.boot.restored < 0 || !ready(c) || !matches(d, usb, s.port)) {
-            disabled = true;
+        if (c.boot.restored < 0 || !ready(port, c) || !matches(port, d, usb, s.port)) {
+            setDisabled(port, true);
             return 47;
         }
     }
-    if (!ready(c)) {
-        disabled = saved != 0;
+    if (!ready(port, c)) {
+        setDisabled(port, saved != 0);
         return 2;
     }
     if (!c.claimPort(true)) {
-        disabled = saved != 0;
+        setDisabled(port, saved != 0);
         return 45;
     }
     // X1EUsb4PortClaimV1 checks the DP candidate, live pipe, saved route
     // and saved retimer under the display driver's locks. Check PAN and
     // both roots again inside the claim, including after every sleep.
-    const unsigned rc = sampleClaimed(s, d, c, usb, saved);
+    const unsigned rc = sampleClaimed(port, s, d, c, usb, saved);
     if (saved && rc != 40)
-        disabled = true;
-    releasePending = true;
-    return retryRelease(c) ? rc : 46;
+        setDisabled(port, true);
+    setReleasePending(port, true);
+    return retryRelease(port, c) ? rc : 46;
 }
-static void resetTrack()
+static void resetTrack(unsigned port)
 {
-    track = Track{};
-    __atomic_store_n(&trackState, 0u, __ATOMIC_RELEASE);
+    if (port >= kOrientPortCount)
+        return;
+    track[port] = Track{};
+    __atomic_store_n(&trackState[port], 0u, __ATOMIC_RELEASE);
+}
+static void resetAllTracks()
+{
+    for (unsigned p = 0; p < kOrientPortCount; ++p)
+        resetTrack(p);
 }

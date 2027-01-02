@@ -1640,6 +1640,21 @@ static constexpr uint32_t kX1EOppKhz[13] = {
     2976000u, 3206400u, 3417600u
 };
 static volatile int gX1ECpuGovSleeping = 0;
+static volatile int gX1EFastOrientStopped = 0;
+static volatile uint32_t gX1EFastOrientMask = 0u;
+static thread_call_t gX1EFastOrientCall = nullptr;
+static void x1eFastOrientWorker(thread_call_param_t, thread_call_param_t)
+{
+    const uint32_t mask = __atomic_exchange_n(&gX1EFastOrientMask, 0u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gX1EFastOrientStopped, __ATOMIC_ACQUIRE)) return;
+    for (uint32_t p = 0u; p < x1e_typec_dp::kPortCount; ++p) {
+        if ((mask & (1u << p)) == 0u) continue;
+        if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gX1EFastOrientStopped, __ATOMIC_ACQUIRE)) break;
+        x1e_typec_dp::fastAlignUsb3Orientation(p, gX1EDpConnectors);
+    }
+}
 
 static uint32_t x1eCpuLevelToKhz(uint32_t lvl)
 {
@@ -3081,9 +3096,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     if (hdr.owner == x1e_batt::kOwnerAltmode) {
         if (auto *tp = x1eTypecState()) {
             tp->rxTotal++;
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
             // Polling may receive a late response before the timeout check.
             const bool panExpired = tp->panReplyDeadline && mach_absolute_time() >= tp->panReplyDeadline;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
             if (panExpired || (hdr.opcode & 0xffu) == 0x13u ||
                 ((hdr.opcode & 0xffu) == x1e_batt::kOpPanNotif &&
                  (len != sizeof(x1e_batt::PanNotifMsg) || data[12] >= 3u)))
@@ -3168,7 +3183,19 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                         pm.svid == svid && !pm.ext[0] && !pm.ext[1];
                     gTypecSnapshots.notify(port,pm.orientation,pm.mux,svid,pm.flags,snapshotOK);
 #endif
+                    const uint32_t prevWord = __atomic_load_n(&gX1EDpConnectors.words[port], __ATOMIC_ACQUIRE);
                     gX1EDpConnectors.update(port, packed, restarting);
+                    if (packed != prevWord && !panExpired && !restarting && gX1EPmicUp &&
+                        !__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gX1EFastOrientStopped, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12 &&
+                        pm.type == 2u && !pm.reserved && !(hdr.opcode & 0xff00u) && pm.svid == svid &&
+                        !gX1EDpConnectors.excludes(port) &&
+                        x1e_typec_dp::shouldFastAlignUsb3(x1e_typec_dp::unpackPort(packed))) {
+                        __atomic_fetch_or(&gX1EFastOrientMask, 1u << port, __ATOMIC_ACQ_REL);
+                        if (thread_call_t call = __atomic_load_n(&gX1EFastOrientCall, __ATOMIC_ACQUIRE))
+                            thread_call_enter(call);
+                    }
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -3635,6 +3662,12 @@ static int x1eBattStartLocked()
     if (!gX1EPmicChan)
         return ENOMEM;
 
+    (void)x1e_typec_dp::dp0State();
+    if (!__atomic_load_n(&gX1EFastOrientStopped, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gX1EFastOrientCall, __ATOMIC_ACQUIRE)) {
+        thread_call_t call = thread_call_allocate(x1eFastOrientWorker, nullptr);
+        __atomic_store_n(&gX1EFastOrientCall, call, __ATOMIC_RELEASE);
+    }
     x1eBattInvalidateTelemetryLocked();
     gX1EBattRunning = true;
     x1eBattPollStepLocked();
@@ -4708,7 +4741,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
+            nullptr, 0, x1eDp0PortSysctl, "I", "DP Alt Mode request (Pin C/E 4-lane or Pin D/F 2-lane; 1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
 
 static int x1eDp0ChangesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -4875,7 +4908,14 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                 gpuFn();
         }
+        thread_call_t fastOrientCall = nullptr;
+        if (gX1EBattLock) IOLockLock(gX1EBattLock);
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EFastOrientMask, 0u, __ATOMIC_RELEASE);
+        fastOrientCall = __atomic_load_n(&gX1EFastOrientCall, __ATOMIC_ACQUIRE);
+        if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+        if (fastOrientCall)
+            thread_call_cancel_wait(fastOrientCall);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
         x1eInvalidateTypecSnapshotsForPower();
 #endif
@@ -5509,6 +5549,18 @@ void XnuDisplay::stop(IOService *provider)
         if (gX1ESleepNotifier) {
             gX1ESleepNotifier->remove();
             gX1ESleepNotifier = nullptr;
+        }
+        {
+            thread_call_t fastOrientCall = nullptr;
+            if (gX1EBattLock) IOLockLock(gX1EBattLock);
+            __atomic_store_n(&gX1EFastOrientStopped, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1EFastOrientMask, 0u, __ATOMIC_RELEASE);
+            fastOrientCall = __atomic_exchange_n(&gX1EFastOrientCall, (thread_call_t)nullptr, __ATOMIC_ACQ_REL);
+            if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+            if (fastOrientCall) {
+                thread_call_cancel_wait(fastOrientCall);
+                thread_call_free(fastOrientCall);
+            }
         }
         if (X1EPlatformShared *shared = x1ePlatformShared()) {
             __atomic_store_n(&shared->ecHaltResetFn, (void (*)(void))nullptr, __ATOMIC_RELEASE);
@@ -10039,7 +10091,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             snapshot(true);
             IOLog("XnuDisplay: DP0 %s\n", st->status);
             if (!valid) {
-                if (externalIsFast(st->mode)) st->failFast();
+                if (externalIsFast(st->mode) || st->linkMbps == 8100u) st->failFast();
                 detach();
                 rc = EIO;
             } else if (extend) {

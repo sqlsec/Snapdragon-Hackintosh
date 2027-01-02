@@ -191,10 +191,45 @@ static constexpr uint8_t  kAuxNativeWr            = 0x8u;
 static constexpr uint8_t  kAuxNativeRd            = 0x9u;
 static constexpr uint8_t  kEdidI2cAddr            = 0x50u;
 
+static inline bool isComboDpPort(const PanPortInfo &port)
+{
+    return port.valid && port.mux == 3u && port.svid == 0xff01u &&
+           (port.pinAssign == 4u || port.pinAssign == 6u);
+}
+
 static inline bool desktopPort(const PanPortInfo &port)
 {
-    return port.valid && port.mux == 2u && port.svid == 0xff01u && port.hpd &&
-           (port.pinAssign == 3u || port.pinAssign == 5u);
+    if (!port.valid || port.svid != 0xff01u || !port.hpd) return false;
+    if (port.mux == 2u && (port.pinAssign == 3u || port.pinAssign == 5u)) return true;
+    return isComboDpPort(port);
+}
+
+static inline bool shouldFastAlignUsb3(const PanPortInfo &port)
+{
+    return port.valid && (port.mux == 1u || port.mux == 3u) && port.orientation <= 1u;
+}
+
+static inline bool fastAlignPs8830Target(const PanPortInfo &port, const uint8_t before[3], uint8_t outRegs[3],
+                                         bool comboPhyMode = true)
+{
+    if (!outRegs || !shouldFastAlignUsb3(port)) return false;
+    /* Never touch a retimer in USB4/TBT3 mode (reg[2] != 0) or Safe Mode (00.00.00,
+     * which belongs to USB4 standby handback in X1EP0Orientation). */
+    if (!before || before[2] != 0x00u) return false;
+    if (before[0] == 0x00u && before[1] == 0x00u) return false;
+    const uint8_t wantReg0 = static_cast<uint8_t>(((port.orientation == 1u) ? 0x03u : 0x01u) | 0x20u);
+    uint8_t wantReg1 = 0x00u;
+    if (isComboDpPort(port)) {
+        /* Preserve 0x87 if DP HPD is already armed, otherwise use standard 0x85 Pin D/F profile. */
+        wantReg1 = (before[1] == 0x87u && port.hpd) ? 0x87u : 0x85u;
+    } else if (port.mux == 1u && comboPhyMode && before[1] == 0x85u) {
+        /* Pin D docks send mux=1 350-900 ms before mux=3; keep 0x85 so orientation/USB4 invariants stay intact. */
+        wantReg1 = 0x85u;
+    }
+    outRegs[0] = wantReg0;
+    outRegs[1] = wantReg1;
+    outRegs[2] = 0x00u;
+    return true;
 }
 
 struct DpConnectors {
@@ -333,6 +368,52 @@ static inline bool ps8830Encode(uint8_t orientation, uint8_t mux, uint8_t pinAss
     outRegs[0] = static_cast<uint8_t>(base | 0x20u);
     outRegs[1] = 0x00u;
     outRegs[2] = 0x00u;
+    return true;
+}
+
+static inline bool ps8830SelectRestoreTarget(const PanPortInfo &p0, const uint8_t saved[3], uint8_t outRegs[3],
+                                             uint8_t qmpComboOri = 0xFFu)
+{
+    if (!outRegs) return false;
+    if (p0.valid && p0.mux == 1u)
+        return ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, outRegs);
+    if (p0.valid && p0.mux == 3u) {
+        const uint8_t wantUsb3 = static_cast<uint8_t>(((p0.orientation == 1u) ? 0x03u : 0x01u) | 0x20u);
+        if (saved && saved[0] == wantUsb3 && saved[2] == 0x00u) {
+            outRegs[0] = saved[0];
+            outRegs[1] = static_cast<uint8_t>(saved[1] & ~0x02u);
+            outRegs[2] = 0x00u;
+        } else {
+            outRegs[0] = wantUsb3;
+            outRegs[1] = (p0.pinAssign == 4u || p0.pinAssign == 6u) ? 0x85u : 0x00u;
+            outRegs[2] = 0x00u;
+        }
+        return true;
+    }
+    const bool savedIsSafe = saved && saved[0] == 0x00u && saved[1] == 0x00u && saved[2] == 0x00u;
+    if (qmpComboOri <= 1u && (!p0.valid || p0.mux == 0u)) {
+        /* Detach (mux=0 or open-CC !valid) after a combo USB3+DP session:
+         * - If saved was Safe Mode (e.g. after USB4 standby handback) or missing, restore a
+         *   healthy 21/23.85.00 profile matching QMP orientation instead of 00.00.00.
+         * - If saved is healthy, restore it with HPD cleared (0x87 -> 0x85) without ever
+         *   falling through to ps8830Encode(mux=0) -> 00.00.00. */
+        if (!saved || savedIsSafe) {
+            outRegs[0] = (qmpComboOri == 1u) ? 0x23u : 0x21u;
+            outRegs[1] = 0x85u;
+            outRegs[2] = 0x00u;
+            return true;
+        }
+        outRegs[0] = saved[0];
+        outRegs[1] = (saved[0] & 0x21u) == 0x21u && saved[1] == 0x87u ? 0x85u : saved[1];
+        outRegs[2] = saved[2];
+        return true;
+    }
+    if (p0.valid && p0.mux == 0u && (!saved || savedIsSafe))
+        return ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, outRegs);
+    if (!saved) return false;
+    outRegs[0] = saved[0];
+    outRegs[1] = (!p0.valid || !p0.hpd) && (saved[0] & 0x21u) == 0x21u && saved[1] == 0x87u ? 0x85u : saved[1];
+    outRegs[2] = saved[2];
     return true;
 }
 
@@ -542,6 +623,36 @@ static inline int geniI2cXfer(const MmioOps &io, uint8_t addr,
 
     io.wr32(io.ctx, kGeniMIrqEn, savedEn);
     return rc;
+}
+
+/* Program PS8830 registers 0..2. For same-orientation live USB3+DP combo
+ * (e.g. 21/23.85.00 <-> 21/23.87.00), update reg[1] in place without touching
+ * reg[0] (CONNECTION_PRESENT|USB3_EN) or reg[2] so active USB 3.0 devices never drop. */
+static inline int ps8830WriteRegs(const MmioOps &io, const uint8_t before[3], const uint8_t target[3],
+                                  bool *outChanged = nullptr)
+{
+    if (!before || !target) return -22;
+    const bool enteringSafe = (target[0] == 0x00u && target[1] == 0x00u && target[2] == 0x00u);
+    const bool inPlaceCombo = !enteringSafe &&
+                              (before[0] & 0x21u) == 0x21u && before[0] == target[0] &&
+                              before[2] == 0x00u && target[2] == 0x00u;
+    if (inPlaceCombo) {
+        if (before[1] == target[1]) {
+            if (outChanged) *outChanged = false;
+            return 0;
+        }
+        uint8_t pkt[2] = { 1u, target[1] };
+        const int wrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+        if (outChanged) *outChanged = (wrc == 0);
+        return wrc;
+    }
+    int wrc = 0;
+    for (uint32_t r = 0; r < 3u && wrc == 0; ++r) {
+        uint8_t pkt[2] = { static_cast<uint8_t>(r), target[r] };
+        wrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+    }
+    if (outChanged) *outChanged = (wrc == 0);
+    return wrc;
 }
 
 static inline void dpAuxClearPhyIntr(const MmioOps &io)
@@ -788,17 +899,31 @@ static inline bool phyPoll(const MmioOps &io, uint32_t off, uint32_t bit, uint32
     return false;
 }
 
+/* In 2-lane combo USB3+DP mode, normal orientation (!flipped) routes USB3 to TXA
+ * and DP to TXB (PD_CTL=0x75, bias1=0x3F); flipped swaps them (PD_CTL=0x6D, bias0=0x3F). */
+static inline uint32_t qmpDpTxBlockFor(bool flipped)
+{
+    return flipped ? kQmpTxaOff : kQmpTxbOff;
+}
+
 /* Swing/pre-emphasis for the active lanes (qmp_combo_configure_dp_swing). */
-static inline bool qmpDpSetSwing(const MmioOps &io, uint16_t mbps, uint8_t v, uint8_t p)
+static inline bool qmpDpSetSwing(const MmioOps &io, uint16_t mbps, uint8_t v, uint8_t p,
+                                 bool comboUsb3 = false, bool flipped = false)
 {
     if (v > 3u || p > 3u) return false;
     const bool hi = mbps > 2700u;
     const uint8_t sw = hi ? kDpSwingHi[v][p] : kDpSwingLo[v][p];
     const uint8_t pe = hi ? kDpPreHi[v][p] : kDpPreLo[v][p];
     if (sw == 0xFFu || pe == 0xFFu) return false;
-    for (uint32_t tx : kQmpDpTxBlocks) {
+    if (comboUsb3) {
+        const uint32_t tx = qmpDpTxBlockFor(flipped);
         io.wr32(io.ctx, tx + kQmpTxDrvLvl, uint32_t(sw) | 0x20u);
         io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, uint32_t(pe) | 0x20u);
+    } else {
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, uint32_t(sw) | 0x20u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, uint32_t(pe) | 0x20u);
+        }
     }
     return true;
 }
@@ -808,29 +933,39 @@ struct PhyBringUp {
     uint32_t cReady = 0u, cmn = 0u, status = 0u;
 };
 
-/* DP main-link power-on for 4 lanes, normal or flipped orientation
+/* DP main-link power-on for 1/2/4 lanes, normal or flipped orientation
  * (qmp_combo_dp_power_on -> serdes_init, tx tables, v4 configure_dp_tx,
  * v4 configure_dp_phy incl. v3 configure_dp_clocks). COM must already be in
- * DP mode and AUX initialised (ctrl=3). */
-static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uint8_t lanes, bool flipped)
+ * DP or combo USB3+DP mode and AUX initialised (ctrl=3).
+ * When comboUsb3 && lanes <= 2u, only the DP TX block is programmed so live USB3 is untouched. */
+static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uint8_t lanes, bool flipped,
+                                         bool comboUsb3 = false)
 {
     PhyBringUp res{};
     const uint32_t S = kQmpDpSerdesOff, P = kQmpDpPhyOff;
+    const bool singleTx = comboUsb3 && lanes <= 2u;
+    const uint32_t dpTx = qmpDpTxBlockFor(flipped);
+
     phyWriteTbl(io, S, kQmpV6N4DpSerdes, sizeof(kQmpV6N4DpSerdes) / sizeof(RegVal));
     if (r.mbps == 1620) phyWriteTbl(io, S, kQmpV6N4DpSerdesRbr, 14);
     else if (r.mbps == 2700) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr, 14);
     else if (r.mbps == 5400) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr2, 14);
     else if (r.mbps == 8100) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr3, 14);
     else { res.err = kPhyErrRate; return res; }
-    phyWriteTbl(io, kQmpTxaOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
-    phyWriteTbl(io, kQmpTxbOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
-
-    /* configure_dp_tx: defaults, then swing level 0/0 */
-    for (uint32_t tx : kQmpDpTxBlocks) {
-        io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
-        io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+    if (singleTx) {
+        phyWriteTbl(io, dpTx, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        io.wr32(io.ctx, dpTx + kQmpTxDrvLvl, 0x27u);
+        io.wr32(io.ctx, dpTx + kQmpTxEmpPost1Lvl, 0x20u);
+    } else {
+        phyWriteTbl(io, kQmpTxaOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        phyWriteTbl(io, kQmpTxbOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        /* configure_dp_tx: defaults, then swing level 0/0 */
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+        }
     }
-    (void)qmpDpSetSwing(io, r.mbps, 0u, 0u);
+    (void)qmpDpSetSwing(io, r.mbps, 0u, 0u, singleTx, flipped);
 
     /* configure_dp_phy_common */
     io.wr32(io.ctx, P + kQmpDpPhyCfg1, 0x0Fu);
@@ -861,18 +996,29 @@ static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uin
         bias0 = flipped ? 0x3Eu : 0x15u; bias1 = flipped ? 0x15u : 0x3Eu;
         drvr0 = flipped ? 0x13u : 0x10u; drvr1 = flipped ? 0x10u : 0x13u;
     }
-    io.wr32(io.ctx, kQmpTxaOff + kQmpTxHighzDrvrEn, drvr0);
-    io.wr32(io.ctx, kQmpTxaOff + kQmpTxTransceiverBiasEn, bias0);
-    io.wr32(io.ctx, kQmpTxbOff + kQmpTxHighzDrvrEn, drvr1);
-    io.wr32(io.ctx, kQmpTxbOff + kQmpTxTransceiverBiasEn, bias1);
+    if (singleTx) {
+        io.wr32(io.ctx, dpTx + kQmpTxHighzDrvrEn, flipped ? drvr0 : drvr1);
+        io.wr32(io.ctx, dpTx + kQmpTxTransceiverBiasEn, flipped ? bias0 : bias1);
+    } else {
+        io.wr32(io.ctx, kQmpTxaOff + kQmpTxHighzDrvrEn, drvr0);
+        io.wr32(io.ctx, kQmpTxaOff + kQmpTxTransceiverBiasEn, bias0);
+        io.wr32(io.ctx, kQmpTxbOff + kQmpTxHighzDrvrEn, drvr1);
+        io.wr32(io.ctx, kQmpTxbOff + kQmpTxTransceiverBiasEn, bias1);
+    }
     io.wr32(io.ctx, P + kQmpDpPhyCfg, 0x18u);
     io.delayUs(io.ctx, 2000u);
     io.wr32(io.ctx, P + kQmpDpPhyCfg, 0x19u);
     if (!phyPoll(io, P + kQmpDpPhyStatus, 2u, 10000u, &res.status)) { res.err = kPhyErrFinal; return res; }
-    for (uint32_t tx : kQmpDpTxBlocks) {
-        io.wr32(io.ctx, tx + kQmpTxPolInv, 0x0Au);
-        io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
-        io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+    if (singleTx) {
+        io.wr32(io.ctx, dpTx + kQmpTxPolInv, 0x0Au);
+        io.wr32(io.ctx, dpTx + kQmpTxDrvLvl, 0x27u);
+        io.wr32(io.ctx, dpTx + kQmpTxEmpPost1Lvl, 0x20u);
+    } else {
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxPolInv, 0x0Au);
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+        }
     }
     return res;
 }
@@ -1102,9 +1248,10 @@ static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, u
 
 static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
                                uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
-                               uint32_t patternReg, bool fromSource)
+                               uint32_t patternReg, bool fromSource,
+                               bool comboUsb3 = false, bool flipped = false)
 {
-    if (fromSource) (void)qmpDpSetSwing(phy, mbps, v, p); /* else a repeater drives this segment */
+    if (fromSource) (void)qmpDpSetSwing(phy, mbps, v, p, comboUsb3 && lanes <= 2u, flipped); /* else a repeater drives this segment */
     uint8_t b[5] = {};
     uint32_t off = 0;
     if (withPattern) b[off++] = pattern;
@@ -1170,12 +1317,14 @@ static inline int dpReadLaneStatus(const MmioOps &dp, const TrainSegment &seg, u
 
 /* Clock recovery (TPS1), then equalisation (TPS4, TPS3 or TPS2) on one segment. */
 static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, const DpRate &r, uint8_t lanes, uint8_t tps,
-                                     const TrainSegment &seg, LinkTrainResult &res)
+                                     const TrainSegment &seg, LinkTrainResult &res,
+                                     bool comboUsb3 = false, bool flipped = false)
 {
     res.rc = -1;
     res.segment = seg.repeater;
     auto apply = [&](uint8_t pattern, uint8_t v, uint8_t p, bool withPattern) {
-        return dpApplyVxPx(dp, phy, r.mbps, lanes, pattern, v, p, withPattern, seg.pattern(), seg.fromSource);
+        return dpApplyVxPx(dp, phy, r.mbps, lanes, pattern, v, p, withPattern, seg.pattern(), seg.fromSource,
+                           comboUsb3, flipped);
     };
     res.stage = 1;
     if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return; }
@@ -1230,7 +1379,8 @@ static inline uint32_t dpTrainInterval(uint8_t raw, uint32_t none)
 
 /* Link training. Assumes PHY and link clocks are up. With repeaters, the one next to us goes first and the sink last. */
 static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters,
+                                          bool comboUsb3 = false, bool flipped = false)
 {
     LinkTrainResult res{};
     res.repeaters = repeaters;
@@ -1258,7 +1408,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
         uint8_t interval = 0u;
         (void)dpcdR(dp, lttprBase(n) + 0x10u, &interval, 1u);
         const TrainSegment seg{n, n == repeaters, 100u, dpTrainInterval(interval, 400u)};
-        dpTrainOneSegment(dp, phy, r, lanes, tps, seg, res);
+        dpTrainOneSegment(dp, phy, r, lanes, tps, seg, res, comboUsb3, flipped);
         uint8_t off = 0u;
         if (!dpcdW(dp, seg.pattern(), &off, 1u) && !res.rc) res.rc = -5;
         if (res.rc != 0) return res;
@@ -1267,12 +1417,13 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     /* From DPCD 1.4 on the sink's interval only covers equalisation; clock recovery is read after 100 us. */
     const TrainSegment sink{0u, repeaters == 0u, caps[0] < 0x14u ? dpTrainInterval(caps[14], 100u) : 100u,
                             dpTrainInterval(caps[14], 400u)};
-    dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res);
+    dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res, comboUsb3, flipped);
     return res;
 }
 
 static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy, const DpRate &rate,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u,
+                                          bool comboUsb3 = false, bool flipped = false)
 {
     if (!validSinkCaps(caps) || (lanes != 1u && lanes != 2u && lanes != 4u) ||
         lanes > (caps[2] & 0x1fu) || rate.bwCode > caps[1]) {
@@ -1280,7 +1431,7 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
         invalid.rc = -22;
         return invalid;
     }
-    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters);
+    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters, comboUsb3, flipped);
     uint8_t disable = 0u;
     if (!dpcdW(dp, 0x102u, &disable, 1u) && !result.rc) result.rc = -5;
     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
@@ -1402,7 +1553,8 @@ static inline uint32_t modeMilliHz(const VideoMode &mode)
     return total ? (uint64_t(mode.pclkKhz) * 1000000u + total / 2u) / total : 0u;
 }
 
-static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow);
+static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow,
+                                      uint32_t lanes = 4u);
 
 struct ExternalTimings {
     VideoMode modes[3]{};
@@ -1414,7 +1566,7 @@ struct ExternalTimings {
     {
         count = 1;
         modes[0] = active;
-        if (mbps == 8100u && lanes == 4u && externalSlowTiming(active, edid, length, modes[1])) count = 2;
+        if (mbps == 8100u && (lanes == 4u || lanes == 2u) && externalSlowTiming(active, edid, length, modes[1], lanes)) count = 2;
         if (mbps != 5400u || lanes != 4u || !edid || length < 128u) return;
         EdidSummary summary{};
         VideoMode normal{}, fast{}, highest{};
@@ -1701,16 +1853,29 @@ static inline bool externalWantsHbr3(const uint8_t *edid, uint32_t length, uint3
 {
     EdidSummary summary{};
     VideoMode now{}, fast{};
-    if (!edid || length < 128u || lanes != 4u || !parseEdidBlock0(edid, summary) || isCysPanel(summary)) return false;
-    return bestExternalMode(edid, length, 8100u, lanes, 240u, fast) && externalIsFast(fast) &&
-           (!bestExternalMode(edid, length, 5400u, lanes, 240u, now) ||
-            uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
+    if (!edid || length < 128u || (lanes != 4u && lanes != 2u) || !parseEdidBlock0(edid, summary) || isCysPanel(summary))
+        return false;
+    if (lanes == 4u) {
+        return bestExternalMode(edid, length, 8100u, 4u, 240u, fast) && externalIsFast(fast) &&
+               (!bestExternalMode(edid, length, 5400u, 4u, 240u, now) ||
+                uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
+    }
+    if (!bestExternalMode(edid, length, 8100u, 2u, 240u, fast)) return false;
+    if (!bestExternalMode(edid, length, 5400u, 2u, 240u, now)) return true;
+    const bool fastNative = fast.hdisplay == summary.hActive && fast.vdisplay == summary.vActive;
+    const bool nowNative  = now.hdisplay == summary.hActive && now.vdisplay == summary.vActive;
+    if (fastNative != nowNative) return fastNative;
+    const uint64_t fastArea = uint64_t(fast.hdisplay) * fast.vdisplay;
+    const uint64_t nowArea  = uint64_t(now.hdisplay) * now.vdisplay;
+    if (fastArea != nowArea) return fastArea > nowArea;
+    return modeMilliHz(fast) > modeMilliHz(now);
 }
 
 /* The second refresh rate to publish next to a fast mode: same picture, at most 60 Hz. */
-static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow)
+static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow,
+                                      uint32_t lanes)
 {
-    return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, 4u, 60u, slow) && !externalIsFast(slow) &&
+    return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, lanes, 60u, slow) && !externalIsFast(slow) &&
            slow.hdisplay == fast.hdisplay && slow.vdisplay == fast.vdisplay;
 }
 
@@ -2418,6 +2583,9 @@ static constexpr uint32_t kSharedComFields[] = {
 };
 struct PortRouting {
     bool saved = false;
+    bool comboUsb3 = false;
+    bool flipped = false;
+    bool txTouched = true; /* Default true for host tests; kernel clears on ctrl=3 and sets on ctrl=4 */
     uint32_t common[sizeof(kSharedComFields) / sizeof(uint32_t)] = {};
     uint32_t tx[2][sizeof(kQmpV6N4DpTx) / sizeof(RegVal) + sizeof(kSharedTxFields) / sizeof(uint32_t)] = {};
     uint32_t power = 0;
@@ -2438,9 +2606,13 @@ static inline void dpControllerOff(const MmioOps &dp)
     (void)dp.rd32(dp.ctx, kDpAuxCtrl);
 }
 
-static inline void savePortRouting(const MmioOps &io, PortRouting &route)
+static inline void savePortRouting(const MmioOps &io, PortRouting &route,
+                                   bool comboUsb3 = false, bool flipped = false, bool txTouched = true)
 {
     if (route.saved) return;
+    route.comboUsb3 = comboUsb3;
+    route.flipped = flipped;
+    route.txTouched = txTouched;
     uint32_t index = 0;
     for (uint32_t offset : kSharedComFields) route.common[index++] = io.rd32(io.ctx, offset);
     for (uint32_t lane = 0; lane < 2; ++lane) {
@@ -2453,9 +2625,44 @@ static inline void savePortRouting(const MmioOps &io, PortRouting &route)
     route.saved = true;
 }
 
-static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
+static inline bool restorePortRouting(const MmioOps &io, PortRouting &route, bool fullDetach = false,
+                                      int8_t resyncOri = -1)
 {
     if (!route.saved) return true;
+    if (route.comboUsb3) {
+        const uint32_t mode = io.rd32(io.ctx, kQmpComPhyModeCtrl);
+        if (mode == 0xFFFFFFFFu || (mode & 0x0Fu) != 3u) return false;
+        if (route.txTouched) {
+            const uint32_t dpLane = route.flipped ? 0u : 1u; /* TXA when flipped, TXB when normal */
+            const uint32_t base = kQmpDpTxBlocks[dpLane];
+            uint32_t index = 0;
+            for (const auto &field : kQmpV6N4DpTx) io.wr32(io.ctx, base + field.off, route.tx[dpLane][index++] & 0xFFu);
+            for (uint32_t offset : kSharedTxFields) io.wr32(io.ctx, base + offset, route.tx[dpLane][index++] & 0xFFu);
+        }
+        io.wr32(io.ctx, kQmpDpPhyOff + kQmpDpPhyPdCtl, route.power & 0xFFu);
+        if (resyncOri == 0 || resyncOri == 1) {
+            /* Direct swap from combo DP to pure USB3 (mux=1) on the opposite orientation:
+             * resync TYPEC_CTRL so QMP and PS8830 (21/23.00.00) stay strictly in sync. */
+            const uint32_t wantTypec = (resyncOri == 1) ? 0x03u : 0x02u;
+            const uint32_t curTypec  = io.rd32(io.ctx, kQmpComTypecCtrl);
+            if (curTypec != 0xFFFFFFFFu && (curTypec & 3u) != wantTypec) {
+                io.wr32(io.ctx, kQmpComTypecCtrl, wantTypec);
+                (void)io.rd32(io.ctx, kQmpComTypecCtrl);
+            }
+        } else if (fullDetach) {
+            /* Entire dock detached (no live USB 3.0): resync TYPEC_CTRL to the pre-DP
+             * orientation saved in route.common[0] so QMP and restored st->retimer match. */
+            const uint32_t savedTypec = route.common[0] & 0xFFu;
+            const uint32_t curTypec   = io.rd32(io.ctx, kQmpComTypecCtrl);
+            if ((savedTypec == 0x02u || savedTypec == 0x03u) &&
+                curTypec != 0xFFFFFFFFu && (curTypec & 3u) != (savedTypec & 3u)) {
+                io.wr32(io.ctx, kQmpComTypecCtrl, savedTypec);
+                (void)io.rd32(io.ctx, kQmpComTypecCtrl);
+            }
+        }
+        route.saved = false;
+        return true;
+    }
     if ((io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != 2u) return false;
     io.wr32(io.ctx, kQmpComResetOvrdCtrl, io.rd32(io.ctx, kQmpComResetOvrdCtrl) | 0x3fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
@@ -2476,32 +2683,68 @@ static inline bool qmpComInitDp(const MmioOps &io, uint8_t orientation, bool com
 {
     if (!io.rd32 || !io.wr32) return false;
 
+    const uint32_t wantTypec = (orientation == 1u) ? 0x03u : 0x02u;
     const uint32_t pd = io.rd32(io.ctx, kQmpComPowerDownCtrl);
-    io.wr32(io.ctx, kQmpComPowerDownCtrl, pd | 0x01u);
+    if (pd == 0xFFFFFFFFu) return false;
+
+    if (comboUsb3) {
+        const uint32_t phyMode = io.rd32(io.ctx, kQmpComPhyModeCtrl);
+        const uint32_t typec   = io.rd32(io.ctx, kQmpComTypecCtrl);
+        const uint32_t rstOvrd = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
+        const uint32_t swRst   = io.rd32(io.ctx, kQmpComSwReset);
+        if (pd == 0xFFFFFFFFu || phyMode == 0xFFFFFFFFu || typec == 0xFFFFFFFFu ||
+            rstOvrd == 0xFFFFFFFFu || swRst == 0xFFFFFFFFu) {
+            return false;
+        }
+        const uint32_t modeLow = phyMode & 0x0Fu;
+        if ((modeLow == 3u || modeLow == 1u) && (typec & 3u) == wantTypec &&
+            (pd & 1u) != 0u && (swRst & 1u) == 0u) {
+            /* Live USB3 or USB3+DP on matching orientation: never assert
+             * RESET_OVRD_CTRL=0x3F or touch SW_RESET / USB3 reset bits. */
+            if (modeLow != 3u) {
+                io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x03u);
+                (void)io.rd32(io.ctx, kQmpComPhyModeCtrl);
+            }
+            if ((rstOvrd & 0x02u) != 0u) {
+                io.wr32(io.ctx, kQmpComResetOvrdCtrl, (rstOvrd & 0xFFu) & ~0x02u);
+                (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
+            }
+            const uint32_t swi = io.rd32(io.ctx, kQmpComSwiCtrl);
+            if ((swi & 0x03u) != 0u) {
+                io.wr32(io.ctx, kQmpComSwiCtrl, (swi & 0xFFu) & ~0x03u);
+                (void)io.rd32(io.ctx, kQmpComSwiCtrl);
+            }
+            return true;
+        }
+    }
+
+    io.wr32(io.ctx, kQmpComPowerDownCtrl, (pd & 0xFFu) | 0x01u);
     (void)io.rd32(io.ctx, kQmpComPowerDownCtrl);
 
     const uint32_t rstOvrd = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-    io.wr32(io.ctx, kQmpComResetOvrdCtrl, rstOvrd | 0x3Fu);
+    io.wr32(io.ctx, kQmpComResetOvrdCtrl, (rstOvrd & 0xFFu) | 0x3Fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
 
-    io.wr32(io.ctx, kQmpComTypecCtrl, (orientation == 1u) ? 0x03u : 0x02u);
+    io.wr32(io.ctx, kQmpComTypecCtrl, wantTypec);
 
     if (comboUsb3) {
         io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x03u);
+        /* Clear all three *_RST_MUX override bits (0x2A -> steady-state 0x15)
+         * so USB4_RST_MUX is never left latched at 0x30 (which breaks orientation checks). */
         const uint32_t r = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-        io.wr32(io.ctx, kQmpComResetOvrdCtrl, r & ~0x0Fu);
+        io.wr32(io.ctx, kQmpComResetOvrdCtrl, (r & 0xFFu) & ~0x2Au);
     } else {
         io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x02u);
         const uint32_t r = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-        io.wr32(io.ctx, kQmpComResetOvrdCtrl, r & ~0x03u);
+        io.wr32(io.ctx, kQmpComResetOvrdCtrl, (r & 0xFFu) & ~0x03u);
     }
 
     const uint32_t swi = io.rd32(io.ctx, kQmpComSwiCtrl);
-    io.wr32(io.ctx, kQmpComSwiCtrl, swi & ~0x03u);
+    io.wr32(io.ctx, kQmpComSwiCtrl, (swi & 0xFFu) & ~0x03u);
     (void)io.rd32(io.ctx, kQmpComSwiCtrl);
 
     const uint32_t swRst = io.rd32(io.ctx, kQmpComSwReset);
-    io.wr32(io.ctx, kQmpComSwReset, swRst & ~0x01u);
+    io.wr32(io.ctx, kQmpComSwReset, (swRst & 0xFFu) & ~0x01u);
     (void)io.rd32(io.ctx, kQmpComSwReset);
     return true;
 }
@@ -2869,9 +3112,10 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
     return (dRc != 0 && d.gatedOff) ? dRc : 0;
 }
 
-static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
+static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false,
+                                 uint8_t qmpComboOri = 0xFFu)
 {
-    if (!readOnly && p0.valid && p0.mux >= 3u) {
+    if (!readOnly && p0.valid && p0.mux >= 4u) {
         snprintf(st->status, sizeof(st->status), "ps8830 err=usb4_busy");
         return EBUSY;
     }
@@ -2917,27 +3161,28 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
         return (r0 != 0) ? EIO : 0;
     }
 
-    if (restore && !(p0.valid && p0.mux == 1u)) {
-        memcpy(target, st->retimer, sizeof(target));
+    if (restore) {
+        if (!ps8830SelectRestoreTarget(p0, st->retimer, target, qmpComboOri)) {
+            mI2c4->release();
+            return EBUSY;
+        }
     } else {
         if (!ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target)) {
             mI2c4->release();
             return EBUSY;
         }
-        if (!restore && r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
+        if (r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
             memcpy(st->retimer, before, sizeof(before));
             st->retimerSaved = true;
         }
     }
     int wrc = 0, r1 = 0;
     if (r0 == 0) {
-        for (uint32_t r = 0; r < 3u && wrc == 0; ++r) {
-            uint8_t pkt[2] = { static_cast<uint8_t>(r), target[r] };
-            wrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
-        }
+        bool wrote = false;
+        wrc = ps8830WriteRegs(io, before, target, &wrote);
         if (wrc == 0) {
             if (!restore && desktopPort(p0)) st->retimerUsedForDp[st->portIndex] = true;
-            IOSleep(30u);
+            if (wrote) IOSleep(30u);
             r1 = geniI2cXfer(io, kPs8830I2cAddr, &regIdx, 1u, after, 3u);
         }
     }
@@ -2986,7 +3231,19 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
     st->edidLen = 0;
     st->edidSum = {};
     st->linkMbps = st->linkLanes = 0;
-    const bool other = port.valid && port.mux >= 3u; /* USB4 waits for this release, so the PHY is still ours to restore */
+    const bool other = port.valid && port.mux >= 4u; /* USB4 waits for this release, so the PHY is still ours to restore */
+    const bool fullDetach = !port.valid || port.mux == 0u;
+    const int8_t resyncOri = (port.valid && port.mux == 1u && port.orientation <= 1u)
+                                 ? static_cast<int8_t>(port.orientation)
+                                 : static_cast<int8_t>(-1);
+    uint8_t qmpComboOri = 0xFFu;
+    if (st->route.saved && st->route.comboUsb3) {
+        const uint32_t savedTypec = st->route.common[0] & 0xFFu;
+        if (fullDetach && (savedTypec == 0x02u || savedTypec == 0x03u))
+            qmpComboOri = static_cast<uint8_t>(savedTypec & 1u);
+        else
+            qmpComboOri = st->route.flipped ? 1u : 0u;
+    }
     if (st->route.saved) quiesceDpLocked(st);
     if (st->route.saved) {
         volatile uint8_t *gcc = nullptr, *phy = nullptr;
@@ -3005,7 +3262,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         if (!mapping) return ENOMEM;
         KernMmioCtx context{phy};
         MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
-        const bool restored = restorePortRouting(io, st->route);
+        const bool restored = restorePortRouting(io, st->route, fullDetach, resyncOri);
         mapping->release();
         if (!restored && !other) {
             snprintf(st->status, sizeof(st->status), "mirror off, PHY mode changed");
@@ -3019,7 +3276,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         return 0;
     }
     if (st->retimerSaved) {
-        const int error = ctrlPs8830Impl(st, port, false, true);
+        const int error = ctrlPs8830Impl(st, port, false, true, qmpComboOri);
         if (error) return error;
         st->retimerSaved = false;
     }
@@ -3032,7 +3289,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
     st->edidLen = 0;
     st->edidSum = {};
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xff01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
         return ENODEV;
     }
@@ -3105,13 +3362,27 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     const uint32_t dpVer         = mmioRd32(dp0, kDpAhbHwVer);
     const uint32_t comModeBefore = mmioRd32(phy0, kQmpComPhyModeCtrl);
     const uint32_t phyPdBefore   = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
+    if (comModeBefore == 0xFFFFFFFFu) {
+        mDp0->release();
+        mPhy0->release();
+        snprintf(st->status, sizeof(st->status), "ctrl=3 err=phy_unclocked");
+        return EIO;
+    }
 
     KernMmioCtx pc{phy0};
     MmioOps pio{&pc, kernRd32, kernWr32, kernDelayUs};
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
-    const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
-    if (desktopPort(p0)) savePortRouting(pio, st->route);
-    (void)qmpComInitDp(pio, orient, comboUsb3);
+    const bool flipped     = (orient == 1u);
+    const bool comboUsb3   = isComboDpPort(p0);
+    const bool hadSavedRoute = st->route.saved;
+    if (desktopPort(p0)) savePortRouting(pio, st->route, comboUsb3, flipped, /*txTouched=*/false);
+    if (!qmpComInitDp(pio, orient, comboUsb3)) {
+        if (!hadSavedRoute) st->route.saved = false;
+        mDp0->release();
+        mPhy0->release();
+        snprintf(st->status, sizeof(st->status), "ctrl=3 err=qmp_com_init");
+        return EIO;
+    }
     IODelay(50u);
     qmpPhy0InitDpAux(phy0);
     IODelay(100u);
@@ -3224,9 +3495,9 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=need_ctrl3 (run ctrl=2 then ctrl=3 first)");
         return EINVAL;
     }
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xFF01u) {
-        snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,svid=0x%x)",
-                 p0.valid ? 1 : 0, p0.mux, p0.svid);
+    if (!desktopPort(p0)) {
+        snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,pin=%u,svid=0x%x)",
+                 p0.valid ? 1 : 0, p0.mux, p0.pinAssign, p0.svid);
         return EINVAL;
     }
     volatile uint8_t *gcc = nullptr, *dispcc = nullptr, *phy0 = nullptr, *dp0 = nullptr;
@@ -3285,18 +3556,20 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     uint16_t mbps = wantMbps;
     if (sinkMaxBw < 0x14u && mbps > 2700u) mbps = 2700u;
     if (sinkMaxBw < 0x0Au && mbps > 1620u) mbps = 1620u;
-    const uint8_t pinLanes = (p0.pinAssign == 4u || p0.pinAssign == 6u) ? 2u : 4u;
+    const bool comboUsb3 = isComboDpPort(p0);
+    const uint8_t pinLanes = comboUsb3 ? 2u : 4u;
     uint8_t lanes = caps[2] & 0x1Fu;
     if (lanes == 0u || lanes > pinLanes) lanes = pinLanes;
     if (rep.count && (rep.raw[4] & 0x1Fu) && lanes > (rep.raw[4] & 0x1Fu)) lanes = rep.raw[4] & 0x1Fu;
     if (lanes == 3u) lanes = 2u;
-    if (askFast && sinkMaxBw >= 0x1Eu && lanes == 4u && (caps[3] & 0x80u) &&
+    if (askFast && sinkMaxBw >= 0x1Eu && (lanes == 4u || lanes == 2u) && (caps[3] & 0x80u) &&
         externalWantsHbr3(st->edid, st->edidLen, lanes) && raiseDisplayRails()) mbps = 8100u;
     DpRate r{};
     (void)dpRateFor(mbps, r);
     const bool flipped = (p0.orientation == 1u);
 
-    const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
+    st->route.txTouched = true;
+    const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped, comboUsb3);
     if (pb.err != kPhyErrNone) {
         unmapAll();
         if (mbps == 8100u) st->failFast();
@@ -3335,7 +3608,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
 
     LinkTrainResult lt{};
     if (linkRcgOk && (cLink & kClkOffBit) == 0u) {
-        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count);
+        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count, comboUsb3, flipped);
         if (lt.rc != 0 && rep.count) {
             /* Repeater refused: let it follow the sink's training on its own, as before. */
             IOLog("X1EDp%u: segment training failed rc=%d stage=%u seg=%u/%u aux=%d/0x%x st=%02x.%02x.%02x.%02x.%02x\n",
@@ -3343,7 +3616,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
                   lt.status[0], lt.status[1], lt.status[2], lt.status[4], lt.status[5]);
             uint8_t mode = kLttprTransparent;
             (void)dpcdW(dio, kLttprMode, &mode, 1u);
-            lt = dpLinkTrain(dio, pio, r, lanes, caps);
+            lt = dpLinkTrain(dio, pio, r, lanes, caps, 0u, comboUsb3, flipped);
         }
     }
     else lt.rc = -19;
@@ -3759,6 +4032,173 @@ static inline void getStatus(char *out, size_t cap)
     if (st->lock) IOLockLock(st->lock);
     snprintf(out, cap, "%s", st->status);
     if (st->lock) IOLockUnlock(st->lock);
+}
+
+/* Fast-path kernel orientation alignment for USB3 / Pin D/F hotplug flips.
+ * Runs asynchronously on a thread_call within a few ms of PMIC GLINK PAN notification
+ * (well inside USB 3.1's ~360 ms SuperSpeed training timeout).
+ * Strictly serialized under Dp0State::lock (never acquires gX1EBattLock) and strictly
+ * guarded by: !excludes(port), no active/saved DP session on port, USB3 root PORTSC.CCS==0
+ * (protects external boot SSD & live USB3 devices), and QMP PHY in mode 1 or 3. */
+static inline void fastAlignUsb3Orientation(uint32_t port, const DpConnectors &connectors)
+{
+    if (port >= kPortCount) return;
+    Dp0State *st = dp0State();
+    if (!st || !st->lock) return;
+    if (connectors.excludes(port)) return;
+
+    IOLockLock(st->lock);
+    auto finish = [&]() { IOLockUnlock(st->lock); };
+
+    if (connectors.excludes(port)) { finish(); return; }
+    if (st->portIndex == port && (st->pipeActive || st->route.saved || st->retimerSaved)) { finish(); return; }
+
+    const PanPortInfo p = connectors.info(port);
+    if (!shouldFastAlignUsb3(p)) { finish(); return; }
+
+    /* Guard 1: Verify GCC USB3 GDSC, master clock, and QMP PHY clocks/resets are powered
+     * BEFORE mapping/reading xHCI or QMP MMIO (prevents unclocked AXI/NoC bus fault). */
+    const uint32_t bus = displayUsbBus(port);
+    if (bus < 1u || bus > 3u) { finish(); return; }
+    const DpHardware &hw = kDpPorts[port];
+    volatile uint8_t *gcc = nullptr;
+    IOMemoryMap *mGcc = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
+    if (!mGcc) { finish(); return; }
+    const GccSnapshot snap = readGccSnapshot(gcc, hw);
+    const uint32_t phyGdsc = mmioRd32(gcc, hw.phyReset + 0x24u);
+    const uint32_t phyMidRst = mmioRd32(gcc, hw.phyReset + 0x04u) | mmioRd32(gcc, hw.phyReset + 0x0cu);
+    const bool usbPowered = (snap.uGdsc & kGdscPwrOnBit) != 0u &&
+                            (phyGdsc & 0x80000001u) == 0x80000000u &&
+                            (snap.uMst & kClkOffBit) == 0u &&
+                            ((snap.pAux | snap.pCom) & kClkOffBit) == 0u &&
+                            ((snap.pRst0 | snap.pRst1 | phyMidRst) & 1u) == 0u;
+    if (!usbPowered) { mGcc->release(); finish(); return; }
+
+    /* Guard 2: Verify USB 3.0 root port is powered and idle in RxDetect (PP=1, OCA=0,
+     * CCS=0, PED=0, PR=0, PLS=5 -> (PORTSC & 0x3FB) == 0x2A0) and controller is running
+     * cleanly ((USBCMD & 3)==1, no HCRST/fault) so we NEVER disturb an external root SSD,
+     * live USB 3.0 link, or active link training. Keep mXhci mapped to re-check right
+     * before mutating QMP/PS8830 after Guard 4 I2C reads. */
+    static constexpr uint64_t kXhciBases[3] = {0x0A000000ULL, 0x0A600000ULL, 0x0A800000ULL};
+    volatile uint8_t *xhci = nullptr;
+    IOMemoryMap *mXhci = mapPhys(kXhciBases[bus - 1u], 4096u, &xhci);
+    if (!mXhci) { mGcc->release(); finish(); return; }
+    const uint32_t capLen = mmioRd32(xhci, 0u) & 0xFFu;
+    const uint32_t usbCmd = (capLen == 0x20u) ? mmioRd32(xhci, capLen) : 0u;
+    const uint32_t usbSts = (capLen == 0x20u) ? mmioRd32(xhci, capLen + 0x04u) : 0xFFFFFFFFu;
+    const uint32_t portSc3 = (capLen == 0x20u) ? mmioRd32(xhci, capLen + 0x410u) : 0u;
+    if (capLen != 0x20u || (usbCmd & 3u) != 1u || (usbSts & 0x1805u) != 0u ||
+        (portSc3 & 0x3FBu) != 0x2A0u) {
+        mXhci->release();
+        mGcc->release();
+        finish();
+        return;
+    }
+
+    /* Guard 3: Inspect QMP PHY state (do NOT mutate yet until PS8830 is also validated). */
+    volatile uint8_t *phy = nullptr;
+    IOMemoryMap *mPhy = mapPhys(hw.phyBase, kQmpPhysSize, &phy);
+    if (!mPhy) { mXhci->release(); mGcc->release(); finish(); return; }
+    const uint32_t pd      = mmioRd32(phy, kQmpComPowerDownCtrl);
+    const uint32_t phyMode = mmioRd32(phy, kQmpComPhyModeCtrl);
+    const uint32_t typec   = mmioRd32(phy, kQmpComTypecCtrl);
+    const uint32_t swRst   = mmioRd32(phy, kQmpComSwReset);
+    const uint32_t modeLow = phyMode & 0x0Fu;
+    const uint32_t wantTypec = (p.orientation == 1u) ? 0x03u : 0x02u;
+    const bool qmpValid = (pd != 0xFFFFFFFFu && phyMode != 0xFFFFFFFFu &&
+                           typec != 0xFFFFFFFFu && swRst != 0xFFFFFFFFu &&
+                           (pd & 1u) != 0u && (swRst & 1u) == 0u &&
+                           (modeLow == 1u || modeLow == 3u));
+    if (!qmpValid) {
+        mPhy->release();
+        mXhci->release();
+        mGcc->release();
+        finish();
+        return;
+    }
+
+    /* Guard 4: Validate QUP I2C and PS8830 state BEFORE writing QMP TYPEC_CTRL to prevent split-brain. */
+    uint32_t cbM = 0u, cbS = 0u, cb3 = 0u;
+    const bool i2cClkOk = enableRetimerClocks(gcc, hw, &cbM, &cbS, &cb3);
+    mGcc->release();
+    if (!i2cClkOk) {
+        mPhy->release();
+        mXhci->release();
+        finish();
+        return;
+    }
+
+    volatile uint8_t *i2c = nullptr;
+    IOMemoryMap *mI2c = mapPhys(hw.i2cBase, kGeniPhysSize, &i2c);
+    if (!mI2c) { mPhy->release(); mXhci->release(); finish(); return; }
+    if ((mmioRd32(i2c, kGeniStatus) & 3u) != 0u) {
+        mI2c->release();
+        mPhy->release();
+        mXhci->release();
+        finish();
+        return;
+    }
+    KernMmioCtx ic{i2c};
+    MmioOps iio{&ic, kernRd32, kernWr32, kernDelayUs};
+    uint8_t regIdx = 0u;
+    uint8_t before[3] = {}, target[3] = {}, after[3] = {};
+    const int r0 = geniI2cXfer(iio, kPs8830I2cAddr, &regIdx, 1u, before, 3u);
+    if (r0 != 0 || !fastAlignPs8830Target(p, before, target, modeLow == 3u)) {
+        mI2c->release();
+        mPhy->release();
+        mXhci->release();
+        finish();
+        return;
+    }
+    const PanPortInfo pNow = connectors.info(port);
+    const bool portStillIdle = (mmioRd32(xhci, capLen + 0x410u) & 0x3FBu) == 0x2A0u;
+    mXhci->release();
+    if (connectors.excludes(port) || !portStillIdle || !pNow.valid || pNow.mux != p.mux ||
+        pNow.orientation != p.orientation || pNow.pinAssign != p.pinAssign) {
+        mI2c->release();
+        mPhy->release();
+        finish();
+        return;
+    }
+
+    const bool qmpChanged = (typec & 3u) != wantTypec;
+    const bool psChanged  = (before[0] != target[0] || before[1] != target[1]);
+    if (psChanged && (mmioRd32(i2c, kGeniStatus) & 3u) != 0u) {
+        mI2c->release();
+        mPhy->release();
+        finish();
+        return;
+    }
+    uint32_t typecAfter = typec;
+    memcpy(after, before, sizeof(after));
+    int wrc = 0, r1 = 0;
+
+    if (qmpChanged) {
+        mmioWr32(phy, kQmpComTypecCtrl, wantTypec);
+        typecAfter = mmioRd32(phy, kQmpComTypecCtrl);
+    }
+    mPhy->release();
+
+    if (psChanged) {
+        if (before[1] != target[1]) {
+            uint8_t p1[2] = {1u, target[1]};
+            wrc = geniI2cXfer(iio, kPs8830I2cAddr, p1, 2u, nullptr, 0u);
+        }
+        if (wrc == 0 && before[0] != target[0]) {
+            uint8_t p0[2] = {0u, target[0]};
+            wrc = geniI2cXfer(iio, kPs8830I2cAddr, p0, 2u, nullptr, 0u);
+        }
+        if (wrc == 0)
+            r1 = geniI2cXfer(iio, kPs8830I2cAddr, &regIdx, 1u, after, 3u);
+    }
+    mI2c->release();
+
+    if (qmpChanged || psChanged) {
+        IOLog("X1EFastOrient: p%u ori=%u mux=%u pin=%u qmp=%x->%x ps=%02x.%02x.%02x->%02x.%02x.%02x r0=%d w=%d r1=%d\n",
+              port, p.orientation, p.mux, p.pinAssign, typec & 0xFFu, typecAfter & 0xFFu,
+              before[0], before[1], before[2], after[0], after[1], after[2], r0, wrc, r1);
+    }
+    finish();
 }
 #endif // KERNEL
 

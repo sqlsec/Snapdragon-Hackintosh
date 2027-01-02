@@ -705,7 +705,7 @@ void testQmpComInitDp()
         assert(x1e_typec_dp::qmpComInitDp(io, 1u, true));
         assert(s.regs[x1e_typec_dp::kQmpComTypecCtrl >> 2] == 0x03u);
         assert(s.regs[x1e_typec_dp::kQmpComPhyModeCtrl >> 2] == 0x03u);
-        assert(s.regs[x1e_typec_dp::kQmpComResetOvrdCtrl >> 2] == 0x30u);
+        assert(s.regs[x1e_typec_dp::kQmpComResetOvrdCtrl >> 2] == 0x15u);
         assert(s.regs[x1e_typec_dp::kQmpComSwiCtrl >> 2] == 0x00u);
         assert(s.regs[x1e_typec_dp::kQmpComSwReset >> 2] == 0x00u);
     }
@@ -1107,7 +1107,8 @@ void testFastModes()
     uint8_t edid[256];
     boeEdid(edid);
     VideoMode fast{}, slow{};
-    assert(externalWantsHbr3(edid, 256, 4) && !externalWantsHbr3(edid, 256, 2) && !externalWantsHbr3(edid, 128, 4));
+    assert(externalWantsHbr3(edid, 256, 4) && externalWantsHbr3(edid, 256, 2) &&
+           !externalWantsHbr3(edid, 256, 1) && !externalWantsHbr3(edid, 128, 4));
     assert(bestExternalMode(edid, 256, 8100, 4, 240, fast) && fast.pclkKhz == 1138377u && externalIsFast(fast));
     assert(externalSlowTiming(fast, edid, 256, slow) && slow.pclkKhz == 588000u && !externalSlowTiming(slow, edid, 256, fast));
     ExternalTimings menu{};
@@ -1529,6 +1530,582 @@ void testDpuMirror()
     }
 }
 
+void testPs8830WriteRegs()
+{
+    using namespace x1e_typec_dp;
+    struct MockPs {
+        uint8_t regs[3] = {0x21u, 0x85u, 0x00u};
+        uint8_t wrOrder[16] = {};
+        uint8_t wrVals[16] = {};
+        uint32_t wrCount = 0u;
+        uint32_t irq = 0u;
+        uint32_t txLen = 0u;
+        uint8_t txBuf[8] = {};
+        uint32_t txPos = 0u;
+    };
+    auto rd = [](void *c, uint32_t off) -> uint32_t {
+        auto *m = static_cast<MockPs *>(c);
+        if (off == kGeniFwRevisionRo) return (3u << 8);
+        if (off == kGeniMIrqStatus) return m->irq;
+        return 0u;
+    };
+    auto wr = [](void *c, uint32_t off, uint32_t val) {
+        auto *m = static_cast<MockPs *>(c);
+        if (off == kGeniMIrqClear) { m->irq &= ~val; return; }
+        if (off == kGeniTxTransLen) { m->txLen = val; m->txPos = 0u; return; }
+        if (off == kGeniTxFifo) {
+            for (uint32_t b = 0; b < 4u && m->txPos < m->txLen && m->txPos < sizeof(m->txBuf); ++b)
+                m->txBuf[m->txPos++] = static_cast<uint8_t>((val >> (8u * b)) & 0xFFu);
+            if (m->txPos >= m->txLen) {
+                if (m->txLen == 2u && m->txBuf[0] < 3u) {
+                    const uint8_t reg = m->txBuf[0];
+                    const uint8_t v = m->txBuf[1];
+                    if (m->wrCount < 16u) {
+                        m->wrOrder[m->wrCount] = reg;
+                        m->wrVals[m->wrCount] = v;
+                        m->wrCount++;
+                    }
+                    m->regs[reg] = v;
+                }
+                m->irq = 1u;
+            }
+        }
+    };
+
+    /* 1. Same-orientation live USB3 combo (21.85.00 -> 21.87.00): only reg[1] written, reg[0]/reg[2] untouched */
+    {
+        MockPs m{};
+        MmioOps io{&m, rd, wr, mockDelayUs};
+        const uint8_t bef[3] = {0x21u, 0x85u, 0x00u};
+        const uint8_t tgt[3] = {0x21u, 0x87u, 0x00u};
+        bool changed = false;
+        assert(ps8830WriteRegs(io, bef, tgt, &changed) == 0 && changed);
+        assert(m.wrCount == 1u && m.wrOrder[0] == 1u && m.wrVals[0] == 0x87u);
+        assert(m.regs[0] == 0x21u && m.regs[1] == 0x87u && m.regs[2] == 0x00u);
+
+        /* Unplug HDMI while dock stays plugged: 21.87.00 -> 21.85.00 in place (single reg[1] write) */
+        m.wrCount = 0u; changed = false;
+        assert(ps8830WriteRegs(io, tgt, bef, &changed) == 0 && changed);
+        assert(m.wrCount == 1u && m.wrOrder[0] == 1u && m.wrVals[0] == 0x85u);
+        assert(m.regs[0] == 0x21u && m.regs[1] == 0x85u && m.regs[2] == 0x00u);
+
+        /* Identical live combo target -> 0 writes, changed == false */
+        m.wrCount = 0u; changed = true;
+        assert(ps8830WriteRegs(io, bef, bef, &changed) == 0 && !changed && m.wrCount == 0u);
+    }
+
+    /* 2. Flipped live USB3 combo (23.85.00 <-> 23.87.00): single reg[1] write */
+    {
+        MockPs m{}; m.regs[0] = 0x23u; m.regs[1] = 0x85u; m.regs[2] = 0x00u;
+        MmioOps io{&m, rd, wr, mockDelayUs};
+        const uint8_t bef[3] = {0x23u, 0x85u, 0x00u};
+        const uint8_t tgt[3] = {0x23u, 0x87u, 0x00u};
+        bool changed = false;
+        assert(ps8830WriteRegs(io, bef, tgt, &changed) == 0 && changed);
+        assert(m.wrCount == 1u && m.wrOrder[0] == 1u && m.wrVals[0] == 0x87u);
+    }
+
+    /* 3. Orientation change, Safe Mode, or non-zero reg[2] writes all 3 registers {0,1,2} */
+    {
+        MockPs m{};
+        MmioOps io{&m, rd, wr, mockDelayUs};
+        const uint8_t bef[3] = {0x21u, 0x85u, 0x00u};
+        const uint8_t flipTgt[3] = {0x23u, 0x87u, 0x00u};
+        const uint8_t safeTgt[3] = {0x00u, 0x00u, 0x00u};
+        const uint8_t usb4Bef[3] = {0x21u, 0x85u, 0x04u};
+        bool changed = false;
+        assert(ps8830WriteRegs(io, bef, flipTgt, &changed) == 0 && changed);
+        assert(m.wrCount == 3u && m.wrOrder[0] == 0u && m.wrOrder[1] == 1u && m.wrOrder[2] == 2u);
+        m.wrCount = 0u;
+        assert(ps8830WriteRegs(io, flipTgt, safeTgt, &changed) == 0 && changed && m.wrCount == 3u);
+        m.wrCount = 0u;
+        assert(ps8830WriteRegs(io, usb4Bef, bef, &changed) == 0 && changed && m.wrCount == 3u);
+    }
+}
+
+void testPinDComboDp()
+{
+    using namespace x1e_typec_dp;
+
+    /* 1. Pin D / F port classification, PS8830 encode, and DpConnectors arbitration */
+    {
+        const auto pinD0 = unpackPort(packPort(0, 3, 4, 0xff01, true));
+        const auto pinD1 = unpackPort(packPort(1, 3, 4, 0xff01, true));
+        const auto pinF0 = unpackPort(packPort(0, 3, 6, 0xff01, true));
+        const auto pinF1 = unpackPort(packPort(1, 3, 6, 0xff01, true));
+        const auto pinDNoHpd = unpackPort(packPort(0, 3, 4, 0xff01, false));
+        const auto usb4Port  = unpackPort(packPort(0, 4, 0, 0xff00, true));
+        const auto usb4DpPin = unpackPort(packPort(0, 4, 4, 0xff01, true));
+        assert(isComboDpPort(pinD0) && desktopPort(pinD0));
+        assert(isComboDpPort(pinD1) && desktopPort(pinD1));
+        assert(isComboDpPort(pinF0) && desktopPort(pinF0));
+        assert(isComboDpPort(pinF1) && desktopPort(pinF1));
+        assert(isComboDpPort(pinDNoHpd) && !desktopPort(pinDNoHpd));
+        assert(!isComboDpPort(usb4Port) && !desktopPort(usb4Port));
+        assert(!isComboDpPort(usb4DpPin) && !desktopPort(usb4DpPin));
+        assert(!desktopPort(unpackPort(packPort(0, 3, 3, 0xff01, true))));
+        assert(!desktopPort(unpackPort(packPort(0, 2, 4, 0xff01, true))));
+        assert(!isComboDpPort(unpackPort(packPort(0, 2, 3, 0xff01, true))));
+
+        uint8_t regs[3] = {};
+        assert(ps8830Encode(0u, 3u, 4u, 0xff01u, true, regs));
+        assert(regs[0] == 0x21u && regs[1] == 0x87u && regs[2] == 0x00u);
+        assert(ps8830Encode(1u, 3u, 6u, 0xff01u, true, regs));
+        assert(regs[0] == 0x23u && regs[1] == 0x87u && regs[2] == 0x00u);
+        assert(!ps8830Encode(0u, 4u, 4u, 0xff01u, true, regs));
+
+        /* DpConnectors: dock attached without HPD lets USB4 claim; HPD high claims DP and blocks USB4 */
+        DpConnectors c{};
+        c.update(0, packPort(0, 3, 4, 0xff01, false));
+        assert(!c.request() && c.candidate() == kPortCount);
+        assert(c.claim(0));
+        c.release(0);
+        c.update(0, packPort(1, 3, 4, 0xff01, true));
+        assert(c.candidate() == 0 && c.request() == 2u);
+        assert(!c.claim(0));
+        c.update(0, packPort(1, 3, 4, 0xff01, false));
+        assert(!c.request() && c.candidate() == kPortCount);
+        assert(c.claim(0));
+    }
+
+    /* 2. PS8830 restore target selection on HDMI unplug while dock remains attached or full detach */
+    {
+        uint8_t out[3] = {};
+        const auto dock0 = unpackPort(packPort(0, 3, 4, 0xff01, false));
+        const auto dock1 = unpackPort(packPort(1, 3, 4, 0xff01, false));
+        const uint8_t savedDock0[3] = {0x21u, 0x85u, 0x00u};
+        const uint8_t savedDock1[3] = {0x23u, 0x85u, 0x00u};
+        const uint8_t savedUsb3Only[3] = {0x21u, 0x00u, 0x00u};
+        const uint8_t savedSafe[3] = {0x00u, 0x00u, 0x00u};
+        const uint8_t saved4Lane[3] = {0x01u, 0x87u, 0x00u};
+
+        assert(ps8830SelectRestoreTarget(dock0, savedDock0, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock1, savedDock1, out) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock0, savedUsb3Only, out) &&
+               out[0] == 0x21u && out[1] == 0x00u && out[2] == 0x00u);
+        /* Pin D/F fallback keeps USB3 + 0x85 (never drops to 00.00.00 or 21.00.00 which breaks orientation sync) */
+        assert(ps8830SelectRestoreTarget(dock0, savedSafe, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock1, savedDock0, out) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock0, saved4Lane, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        /* If saved captured 21.87.00 (booted with HDMI plugged), unplugging HDMI clears HPD bit -> 21.85.00 */
+        const uint8_t savedDock0Hpd[3] = {0x21u, 0x87u, 0x00u};
+        assert(ps8830SelectRestoreTarget(dock0, savedDock0Hpd, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        /* Exact match required for saved reuse (non-zero reg[2] or extra reg[0] bits fall back cleanly) */
+        const uint8_t savedDirty[3] = {0x21u, 0x85u, 0x04u};
+        assert(ps8830SelectRestoreTarget(dock0, savedDirty, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        /* Link training failure while dock+HDMI still attached (mux=3, hpd=1) must also keep USB3 + 0x85 */
+        const auto dock0Hpd = unpackPort(packPort(0, 3, 4, 0xff01, true));
+        assert(ps8830SelectRestoreTarget(dock0Hpd, savedSafe, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock0Hpd, savedDock0, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(dock0Hpd, savedDock0Hpd, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        /* Open-CC full detach after combo session whose saved retimer was Safe (00.00.00) restores 21/23.85.00 */
+        const PanPortInfo openCc{};
+        assert(ps8830SelectRestoreTarget(openCc, savedSafe, out, 0u) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(openCc, savedSafe, out, 1u) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(openCc, savedDock0Hpd, out, 0u) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        /* Combo detach with mux=0 and healthy saved retimer must NOT fall through to Safe Mode 00.00.00 */
+        const auto detachMux0 = unpackPort(packPort(0, 0, 0, 0, false));
+        assert(ps8830SelectRestoreTarget(detachMux0, savedDock0, out, 0u) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(detachMux0, savedDock0Hpd, out, 0u) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(detachMux0, savedSafe, out, 1u) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        /* 4-lane full detach (qmpComboOri=0xFF, mux=0): healthy saved restored; Safe/null -> 00.00.00; mux=1 -> USB3 */
+        assert(ps8830SelectRestoreTarget(detachMux0, savedDock0, out) &&
+               out[0] == 0x21u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(detachMux0, savedSafe, out) &&
+               out[0] == 0x00u && out[1] == 0x00u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(detachMux0, nullptr, out) &&
+               out[0] == 0x00u && out[1] == 0x00u && out[2] == 0x00u);
+        assert(ps8830SelectRestoreTarget(unpackPort(packPort(1, 1, 0, 0xff00, false)), savedDock0, out) &&
+               out[0] == 0x23u && out[1] == 0x00u && out[2] == 0x00u);
+    }
+
+    /* 3. qmpComInitDp comboUsb3: already-active preserves RESET_OVRD_CTRL & USB3; wrong orientation corrects TYPEC_CTRL */
+    {
+        /* 3a: Steady-state combo USB3+DP (replicated-byte board profile: mode=3, typec=2, rstOvrd=0x15, swRst=0, pd=1, swi=0) */
+        MockQmpComState s{};
+        s.regs[kQmpComPhyModeCtrl >> 2]    = 0x03030303u;
+        s.regs[kQmpComSwReset >> 2]        = 0x00000000u;
+        s.regs[kQmpComPowerDownCtrl >> 2]  = 0x01010101u;
+        s.regs[kQmpComSwiCtrl >> 2]        = 0x00000000u;
+        s.regs[kQmpComTypecCtrl >> 2]      = 0x02020202u;
+        s.regs[kQmpComResetOvrdCtrl >> 2]  = 0x15151515u;
+        MmioOps io{&s, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(qmpComInitDp(io, 0u, true));
+        assert(s.wrCnt == 0u);
+        assert(s.regs[kQmpComResetOvrdCtrl >> 2] == 0x15151515u);
+        assert(s.regs[kQmpComPhyModeCtrl >> 2] == 0x03030303u);
+
+        /* 3b: Already-active combo (flipped), but DP_RST_MUX (bit 1) is asserted -> clear ONLY bit 1 (0x17->0x15), keep USB3 bits */
+        MockQmpComState s2{};
+        s2.regs[kQmpComPhyModeCtrl >> 2]    = 0x03u;
+        s2.regs[kQmpComSwReset >> 2]        = 0x00u;
+        s2.regs[kQmpComPowerDownCtrl >> 2]  = 0x01u;
+        s2.regs[kQmpComSwiCtrl >> 2]        = 0x00u;
+        s2.regs[kQmpComTypecCtrl >> 2]      = 0x03u;
+        s2.regs[kQmpComResetOvrdCtrl >> 2]  = 0x17u; /* 0x15 | DP_RST_MUX */
+        MmioOps io2{&s2, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(qmpComInitDp(io2, 1u, true));
+        assert(s2.wrCnt == 1u);
+        assert(s2.wrOff[0] == kQmpComResetOvrdCtrl && s2.wrVal[0] == 0x15u);
+        assert(s2.regs[kQmpComSwReset >> 2] == 0x00u);
+
+        /* 3c: Wrong orientation (PHY is flipped=3, incoming o=0 wants typec=2) -> reconfigures TYPEC_CTRL=2 & combo */
+        MockQmpComState s3{};
+        s3.regs[kQmpComPhyModeCtrl >> 2]    = 0x03u;
+        s3.regs[kQmpComSwReset >> 2]        = 0x00u;
+        s3.regs[kQmpComPowerDownCtrl >> 2]  = 0x01u;
+        s3.regs[kQmpComSwiCtrl >> 2]        = 0x00u;
+        s3.regs[kQmpComTypecCtrl >> 2]      = 0x03u;
+        s3.regs[kQmpComResetOvrdCtrl >> 2]  = 0x15u;
+        MmioOps io3{&s3, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(qmpComInitDp(io3, 0u, true));
+        assert(s3.wrCnt == 7u);
+        assert(s3.regs[kQmpComTypecCtrl >> 2] == 0x02u);
+        assert(s3.regs[kQmpComPhyModeCtrl >> 2] == 0x03u);
+        assert(s3.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+        assert(s3.regs[kQmpComSwReset >> 2] == 0x00u);
+
+        /* 3d: Live USB3-only (mode=1) on matching orientation upgrades to mode=3 without asserting 0x3F */
+        MockQmpComState s4{};
+        s4.regs[kQmpComPhyModeCtrl >> 2]    = 0x01u;
+        s4.regs[kQmpComSwReset >> 2]        = 0x00u;
+        s4.regs[kQmpComPowerDownCtrl >> 2]  = 0x01u;
+        s4.regs[kQmpComSwiCtrl >> 2]        = 0x00u;
+        s4.regs[kQmpComTypecCtrl >> 2]      = 0x02u;
+        s4.regs[kQmpComResetOvrdCtrl >> 2]  = 0x15u;
+        MmioOps io4{&s4, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(qmpComInitDp(io4, 0u, true));
+        assert(s4.wrCnt == 1u && s4.wrOff[0] == kQmpComPhyModeCtrl && s4.wrVal[0] == 0x03u);
+        assert(s4.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+
+        /* 3e: Unclocked PHY (0xFFFFFFFF) rejected (combo & 4-lane); USB4 mode (0x07) does NOT hit combo fast path */
+        MockQmpComState s5{};
+        s5.regs[kQmpComPhyModeCtrl >> 2] = 0xFFFFFFFFu;
+        MmioOps io5{&s5, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(!qmpComInitDp(io5, 0u, true));
+        assert(s5.wrCnt == 0u);
+
+        MockQmpComState s5b{};
+        s5b.regs[kQmpComPowerDownCtrl >> 2] = 0xFFFFFFFFu;
+        MmioOps io5b{&s5b, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(!qmpComInitDp(io5b, 0u, false));
+        assert(s5b.wrCnt == 0u);
+
+        MockQmpComState s6{};
+        s6.regs[kQmpComPhyModeCtrl >> 2]    = 0x07u; /* USB4|USB3|DP */
+        s6.regs[kQmpComPowerDownCtrl >> 2]  = 0x01u;
+        s6.regs[kQmpComTypecCtrl >> 2]      = 0x02u;
+        s6.regs[kQmpComResetOvrdCtrl >> 2]  = 0x15u;
+        MmioOps io6{&s6, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(qmpComInitDp(io6, 0u, true));
+        assert(s6.wrCnt == 7u && s6.regs[kQmpComPhyModeCtrl >> 2] == 0x03u &&
+               s6.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+    }
+
+    /* 4. qmpDpPhyPowerOn, qmpDpSetSwing, and dpLinkTrain in comboUsb3 never touch USB3 TX block */
+    for (int flipIdx = 0; flipIdx < 2; ++flipIdx) {
+        const bool flipped = (flipIdx != 0);
+        const uint32_t dpTx   = flipped ? kQmpTxaOff : kQmpTxbOff;
+        const uint32_t usb3Tx = flipped ? kQmpTxbOff : kQmpTxaOff;
+        struct TrackedPhy {
+            MockPhy base{};
+            uint32_t usb3TxOff = 0u;
+            uint32_t usb3TxWrites = 0u;
+            uint32_t comWrites = 0u;
+        };
+        TrackedPhy tp{};
+        tp.usb3TxOff = usb3Tx;
+        for (uint32_t i = 0; i < sizeof(tp.base.regs) / sizeof(uint32_t); ++i)
+            tp.base.regs[i] = 0xA5000000u | i;
+        const MockPhy snap = tp.base;
+        auto rd = [](void *c, uint32_t off) -> uint32_t {
+            return phyRd(&static_cast<TrackedPhy *>(c)->base, off);
+        };
+        auto wr = [](void *c, uint32_t off, uint32_t v) {
+            auto *t = static_cast<TrackedPhy *>(c);
+            if (off < 0x20u) ++t->comWrites;
+            if (off >= t->usb3TxOff && off < t->usb3TxOff + 0x200u) ++t->usb3TxWrites;
+            phyWr(&t->base, off, v);
+        };
+        MmioOps pio{&tp, rd, wr, auxDelay};
+        DpRate r{};
+        assert(dpRateFor(5400u, r));
+        PhyBringUp pb = qmpDpPhyPowerOn(pio, r, 2u, flipped, true);
+        assert(pb.err == kPhyErrNone);
+        assert(tp.usb3TxWrites == 0u && tp.comWrites == 0u);
+        assert(memcmp(&tp.base.regs[usb3Tx >> 2], &snap.regs[usb3Tx >> 2], 0x200u) == 0);
+        assert(tp.base.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] == (flipped ? 0x6Du : 0x75u));
+        assert(tp.base.regs[(kQmpDpPhyOff + kQmpDpPhyMode) >> 2] == (flipped ? 0x4Cu : 0x5Cu));
+        assert(tp.base.regs[(dpTx + 0x0B0u) >> 2] == 0x40u);
+        assert(tp.base.regs[(dpTx + kQmpTxHighzDrvrEn) >> 2] == 0x10u);
+        assert(tp.base.regs[(dpTx + kQmpTxTransceiverBiasEn) >> 2] == 0x3Fu);
+        assert(tp.base.regs[(dpTx + kQmpTxPolInv) >> 2] == 0x0Au);
+
+        assert(qmpDpSetSwing(pio, 5400u, 1u, 1u, true, flipped));
+        assert(tp.usb3TxWrites == 0u);
+        assert(tp.base.regs[(dpTx + kQmpTxDrvLvl) >> 2] == (0x39u | 0x20u));
+        assert(tp.base.regs[(dpTx + kQmpTxEmpPost1Lvl) >> 2] == (0x2Eu | 0x20u));
+        assert(memcmp(&tp.base.regs[usb3Tx >> 2], &snap.regs[usb3Tx >> 2], 0x200u) == 0);
+
+        /* Full 2-lane link training in comboUsb3 mode must also keep USB3 TX untouched */
+        const uint8_t caps[16] = {0x14u, 0x1Eu, 0xC4u, 0x81u};
+        MockSink sk{};
+        MmioOps dio{&sk, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dio);
+        LinkTrainResult lt = dpLinkTrain(dio, pio, r, 2u, caps, 0u, true, flipped);
+        assert(lt.rc == 0 && lt.stage == 3u && tp.usb3TxWrites == 0u);
+        assert(memcmp(&tp.base.regs[usb3Tx >> 2], &snap.regs[usb3Tx >> 2], 0x200u) == 0);
+
+        /* 1-lane combo mode also preserves USB3 TX block */
+        assert(qmpDpPhyPowerOn(pio, r, 1u, flipped, true).err == kPhyErrNone);
+        assert(tp.usb3TxWrites == 0u);
+        assert(tp.base.regs[(dpTx + kQmpTxHighzDrvrEn) >> 2] == 0x13u);
+        assert(tp.base.regs[(dpTx + kQmpTxTransceiverBiasEn) >> 2] == 0x3Eu);
+    }
+
+    /* 5. savePortRouting / restorePortRouting in comboUsb3 mode preserves USB3 & PHY_MODE_CTRL=3 */
+    for (int flipIdx = 0; flipIdx < 2; ++flipIdx) {
+        const bool flipped = (flipIdx != 0);
+        const uint32_t dpTx   = flipped ? kQmpTxaOff : kQmpTxbOff;
+        const uint32_t usb3Tx = flipped ? kQmpTxbOff : kQmpTxaOff;
+        struct RoutePhy {
+            MockPhy base{};
+            uint32_t usb3TxOff = 0u;
+            uint32_t comWrites = 0u;
+            uint32_t usb3TxWrites = 0u;
+            bool track = false;
+        };
+        RoutePhy rp{};
+        rp.usb3TxOff = usb3Tx;
+        for (uint32_t i = 0; i < sizeof(rp.base.regs) / sizeof(uint32_t); ++i)
+            rp.base.regs[i] = (i + 7u) & 0xFFu;
+        rp.base.regs[kQmpComPhyModeCtrl >> 2]   = 0x03u;
+        rp.base.regs[kQmpComSwReset >> 2]       = 0x00u;
+        rp.base.regs[kQmpComPowerDownCtrl >> 2] = 0x01u;
+        rp.base.regs[kQmpComSwiCtrl >> 2]       = 0x00u;
+        rp.base.regs[kQmpComTypecCtrl >> 2]     = flipped ? 0x03u : 0x02u;
+        rp.base.regs[kQmpComResetOvrdCtrl >> 2] = 0x15u;
+        const MockPhy savedBefore = rp.base;
+
+        auto rd = [](void *c, uint32_t off) -> uint32_t {
+            return phyRd(&static_cast<RoutePhy *>(c)->base, off);
+        };
+        auto wr = [](void *c, uint32_t off, uint32_t v) {
+            auto *r = static_cast<RoutePhy *>(c);
+            if (r->track) {
+                if (off < 0x20u) ++r->comWrites;
+                if (off >= r->usb3TxOff && off < r->usb3TxOff + 0x200u) ++r->usb3TxWrites;
+            }
+            phyWr(&r->base, off, v);
+        };
+        MmioOps io{&rp, rd, wr, auxDelay};
+        PortRouting route{};
+        savePortRouting(io, route, true, flipped);
+        assert(route.saved && route.comboUsb3 && route.flipped == flipped);
+
+        assert(qmpComInitDp(io, flipped ? 1u : 0u, true));
+        DpRate rate{};
+        assert(dpRateFor(5400u, rate));
+        assert(qmpDpPhyPowerOn(io, rate, 2u, flipped, true).err == kPhyErrNone);
+        assert(qmpDpSetSwing(io, 5400u, 1u, 1u, true, flipped));
+
+        /* Simulate live USB3 TX change after save: restore must NEVER overwrite USB3 TX */
+        rp.base.regs[(usb3Tx + kQmpTxDrvLvl) >> 2] = 0xDEu;
+
+        /* Refuses to restore if PHY_MODE_CTRL left combo mode */
+        rp.base.regs[kQmpComPhyModeCtrl >> 2] = 0x04u;
+        const uint32_t writesBefore = rp.base.writes;
+        assert(!restorePortRouting(io, route) && rp.base.writes == writesBefore && route.saved);
+
+        rp.base.regs[kQmpComPhyModeCtrl >> 2] = 0x03u;
+        rp.track = true;
+        /* Reject unclocked 0xFFFFFFFF and USB4 mode 0x07 */
+        const uint32_t origMode = rp.base.regs[kQmpComPhyModeCtrl >> 2];
+        rp.base.regs[kQmpComPhyModeCtrl >> 2] = 0xFFFFFFFFu;
+        assert(!restorePortRouting(io, route) && route.saved);
+        rp.base.regs[kQmpComPhyModeCtrl >> 2] = 0x07u;
+        assert(!restorePortRouting(io, route) && route.saved);
+        rp.base.regs[kQmpComPhyModeCtrl >> 2] = origMode;
+        assert(restorePortRouting(io, route) && !route.saved);
+        assert(rp.comWrites == 0u && rp.usb3TxWrites == 0u);
+        assert(rp.base.regs[kQmpComPhyModeCtrl >> 2] == 0x03u);
+        assert(rp.base.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+        assert(rp.base.regs[(usb3Tx + kQmpTxDrvLvl) >> 2] == 0xDEu);
+        assert(rp.base.regs[(dpTx + kQmpTxDrvLvl) >> 2] == savedBefore.regs[(dpTx + kQmpTxDrvLvl) >> 2]);
+        assert(rp.base.regs[(dpTx + kQmpTxTransceiverBiasEn) >> 2] == savedBefore.regs[(dpTx + kQmpTxTransceiverBiasEn) >> 2]);
+        assert(rp.base.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] == savedBefore.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2]);
+    }
+
+    /* 5b. Full dock detach after flipped Pin D+HDMI session resyncs QMP TYPEC_CTRL to saved pre-DP orientation */
+    {
+        MockPhy m{};
+        m.regs[kQmpComPhyModeCtrl >> 2]   = 0x03u;
+        m.regs[kQmpComTypecCtrl >> 2]     = 0x02u; /* Booted normal orientation */
+        m.regs[kQmpComPowerDownCtrl >> 2] = 0x01u;
+        m.regs[kQmpComResetOvrdCtrl >> 2] = 0x15u;
+        m.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x00u;
+        auto rd = [](void *c, uint32_t o) -> uint32_t { return static_cast<MockPhy *>(c)->regs[o >> 2]; };
+        auto wr = [](void *c, uint32_t o, uint32_t v) { static_cast<MockPhy *>(c)->regs[o >> 2] = v; };
+        MmioOps io{&m, rd, wr, mockDelayUs};
+        PortRouting route{};
+        savePortRouting(io, route, true, true);
+        assert(qmpComInitDp(io, 1u, true)); /* Flipped dock -> TYPEC_CTRL becomes 0x03, RESET_OVRD stays 0x15 */
+        assert(m.regs[kQmpComTypecCtrl >> 2] == 0x03u && m.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+        assert(restorePortRouting(io, route, true) && !route.saved);
+        assert(m.regs[kQmpComTypecCtrl >> 2] == 0x02u); /* Back in sync with saved normal st->retimer */
+        assert(m.regs[kQmpComPhyModeCtrl >> 2] == 0x03u && m.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+    }
+
+    /* 5c. comboUsb3 restorePortRouting with txTouched=false skips all TX writes */
+    {
+        struct UntouchedTxPhy {
+            uint32_t regs[0x3000u / 4u] = {};
+            uint32_t txWrites = 0u;
+            uint32_t pdWrites = 0u;
+        };
+        UntouchedTxPhy u{};
+        u.regs[kQmpComPhyModeCtrl >> 2] = 0x03u;
+        u.regs[kQmpComTypecCtrl >> 2] = 0x02u;
+        u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x00u;
+        auto rd = [](void *c, uint32_t o) -> uint32_t { return static_cast<UntouchedTxPhy *>(c)->regs[o >> 2]; };
+        auto wr = [](void *c, uint32_t o, uint32_t v) {
+            auto *s = static_cast<UntouchedTxPhy *>(c);
+            if ((o >= kQmpTxaOff && o < kQmpTxaOff + 0x200u) || (o >= kQmpTxbOff && o < kQmpTxbOff + 0x200u))
+                s->txWrites++;
+            if (o == kQmpDpPhyOff + kQmpDpPhyPdCtl) s->pdWrites++;
+            s->regs[o >> 2] = v;
+        };
+        MmioOps io{&u, rd, wr, mockDelayUs};
+        PortRouting route{};
+        savePortRouting(io, route, /*comboUsb3=*/true, /*flipped=*/false, /*txTouched=*/false);
+        u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x67u; /* AUX init only */
+        assert(restorePortRouting(io, route, /*fullDetach=*/false) && !route.saved);
+        assert(u.txWrites == 0u && u.pdWrites == 1u);
+        assert(u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] == 0x00u);
+    }
+
+    /* 5d. Direct combo -> opposite-orientation mux=1 swap resyncs TYPEC_CTRL via resyncOri */
+    {
+        MockPhy m{};
+        m.regs[kQmpComPhyModeCtrl >> 2]   = 0x03u;
+        m.regs[kQmpComTypecCtrl >> 2]     = 0x03u; /* Flipped combo session */
+        m.regs[kQmpComPowerDownCtrl >> 2] = 0x01u;
+        m.regs[kQmpComResetOvrdCtrl >> 2] = 0x15u;
+        m.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x00u;
+        auto rd = [](void *c, uint32_t o) -> uint32_t { return static_cast<MockPhy *>(c)->regs[o >> 2]; };
+        auto wr = [](void *c, uint32_t o, uint32_t v) { static_cast<MockPhy *>(c)->regs[o >> 2] = v; };
+        MmioOps io{&m, rd, wr, mockDelayUs};
+        PortRouting route{};
+        savePortRouting(io, route, /*comboUsb3=*/true, /*flipped=*/true, /*txTouched=*/false);
+        assert(restorePortRouting(io, route, /*fullDetach=*/false, /*resyncOri=*/0) && !route.saved);
+        assert(m.regs[kQmpComTypecCtrl >> 2] == 0x02u);
+        assert(m.regs[kQmpComPhyModeCtrl >> 2] == 0x03u && m.regs[kQmpComResetOvrdCtrl >> 2] == 0x15u);
+    }
+
+    /* 6. externalWantsHbr3 for 2-lane: 4K@60 & 2K@120 want HBR3, 1080p@60 & 1440p@60 do not */
+    {
+        auto makeEdid = [](uint8_t out[128], uint16_t p1, uint16_t ha1, uint16_t hb1, uint16_t va1, uint16_t vb1,
+                           uint16_t p2 = 0u, uint16_t ha2 = 0u, uint16_t hb2 = 0u, uint16_t va2 = 0u, uint16_t vb2 = 0u) {
+            memset(out, 0, 128);
+            static const uint8_t hdr[8] = {0, 255, 255, 255, 255, 255, 255, 0};
+            memcpy(out, hdr, 8);
+            out[8] = 0x30u; out[9] = 0xAEu; /* LEN */
+            auto setSync = [](uint8_t *d) { d[8] = 48u; d[9] = 32u; d[10] = 0x35u; d[17] = 0x1Au; };
+            writeDtd(out + 54, p1, ha1, hb1, va1, vb1);
+            setSync(out + 54);
+            if (p2) { writeDtd(out + 72, p2, ha2, hb2, va2, vb2); setSync(out + 72); }
+            fillEdidChecksum(out);
+        };
+
+        /* 4K@60 (533.25 MHz) + 1080p@60 (148.5 MHz): 2-lane HBR3 unlocks larger area (4K vs 1080p) */
+        uint8_t edid4k1080[128];
+        makeEdid(edid4k1080, 53325u, 3840u, 160u, 2160u, 62u, 14850u, 1920u, 280u, 1080u, 45u);
+        assert(externalWantsHbr3(edid4k1080, 128u, 2u));
+        assert(!externalWantsHbr3(edid4k1080, 128u, 4u)); /* 4-lane HBR2 already carries 4K@60 */
+        assert(!externalWantsHbr3(edid4k1080, 128u, 1u));
+
+        /* 4K@60 (533.25 MHz) + 4K@30 (297 MHz): 2-lane HBR3 unlocks 60 Hz over 30 Hz */
+        uint8_t edid4k60_30[128];
+        makeEdid(edid4k60_30, 53325u, 3840u, 160u, 2160u, 62u, 29700u, 3840u, 560u, 2160u, 90u);
+        assert(externalWantsHbr3(edid4k60_30, 128u, 2u));
+
+        /* 2K@120 (497.75 MHz) + 2K@60 (241.5 MHz): 2-lane HBR3 unlocks 120 Hz at 24 bpp */
+        uint8_t edid2k120[128];
+        makeEdid(edid2k120, 49775u, 2560u, 160u, 1440u, 85u, 24150u, 2560u, 160u, 1440u, 41u);
+        assert(externalWantsHbr3(edid2k120, 128u, 2u));
+        assert(!externalWantsHbr3(edid2k120, 128u, 4u));
+
+        /* 1080p@60 only (148.5 MHz): 2-lane HBR2 already carries it at 24 bpp */
+        uint8_t edid1080p[128];
+        makeEdid(edid1080p, 14850u, 1920u, 280u, 1080u, 45u);
+        assert(!externalWantsHbr3(edid1080p, 128u, 2u));
+
+        /* 1440p@60 only (241.5 MHz): 2-lane HBR2 already carries it at 24 bpp */
+        uint8_t edid1440p[128];
+        makeEdid(edid1440p, 24150u, 2560u, 160u, 1440u, 41u);
+        assert(!externalWantsHbr3(edid1440p, 128u, 2u));
+
+        /* >650 MHz 2-lane HBR3 fast mode (2560x1440@161, 655.35 MHz @ 18 bpp) + 60 Hz slow timing */
+        uint8_t edid2kFast[128];
+        makeEdid(edid2kFast, 65535u, 2560u, 160u, 1440u, 60u, 24150u, 2560u, 160u, 1440u, 41u);
+        VideoMode fast2{}, slow2{};
+        assert(externalWantsHbr3(edid2kFast, 128u, 2u));
+        assert(bestExternalMode(edid2kFast, 128u, 8100u, 2u, 240u, fast2) && fast2.pclkKhz == 655350u && externalIsFast(fast2));
+        assert(externalBpp(fast2.pclkKhz, 8100u, 2u) == 18u);
+        assert(externalSlowTiming(fast2, edid2kFast, 128u, slow2, 2u) && slow2.pclkKhz == 241500u && !externalIsFast(slow2));
+        ExternalTimings menu2{};
+        menu2.build(fast2, edid2kFast, 128u, 8100u, 2u);
+        assert(menu2.count == 2u && menu2.hz(0) == 161u && menu2.hz(1) == 60u);
+    }
+
+    /* 7. Fast USB3 orientation alignment helpers */
+    {
+        assert(shouldFastAlignUsb3(unpackPort(packPort(0, 1, 0, 0xff00, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(1, 1, 0, 0xff00, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(0, 3, 4, 0xff01, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(1, 3, 4, 0xff01, true))));
+        assert(!shouldFastAlignUsb3(unpackPort(packPort(0, 2, 3, 0xff01, true)))); /* 4-lane DP */
+        assert(!shouldFastAlignUsb3(unpackPort(packPort(0, 4, 0, 0xff00, false)))); /* USB4 */
+        assert(!shouldFastAlignUsb3(PanPortInfo{}));
+
+        uint8_t out[3] = {};
+        const uint8_t befNorm[3] = {0x21u, 0x85u, 0x00u};
+        const uint8_t befUsb4[3] = {0x21u, 0x00u, 0x04u};
+        const uint8_t befHpd[3]  = {0x23u, 0x87u, 0x00u};
+        /* Flip Pin D dock o=0 -> o=1 -> target 23.85.00 */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befNorm, out) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        /* mux=1 in combo PHY mode preserves 0x85 (Pin D pre-transition); USB3-only PHY mode uses 0x00 */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 1, 0, 0xff00, false)), befNorm, out, true) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 1, 0, 0xff00, false)), befNorm, out, false) &&
+               out[0] == 0x23u && out[1] == 0x00u && out[2] == 0x00u);
+        /* Preserve 0x87 if HPD already armed */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, true)), befHpd, out) &&
+               out[0] == 0x23u && out[1] == 0x87u && out[2] == 0x00u);
+        /* Reject USB4 retimer state (reg[2] != 0) and Safe Mode (00.00.00, reserved for USB4 standby handback) */
+        const uint8_t befSafe[3] = {0x00u, 0x00u, 0x00u};
+        assert(!fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befUsb4, out));
+        assert(!fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befSafe, out));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1565,6 +2142,8 @@ int main()
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();
+    testPs8830WriteRegs();
+    testPinDComboDp();
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
 }

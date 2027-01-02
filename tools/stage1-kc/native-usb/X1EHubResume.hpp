@@ -14,8 +14,16 @@ static constexpr bool active(bool ss, uint16_t s)
 }
 static constexpr bool child(uint32_t root, uint32_t loc, uint32_t p, bool ss)
 {
-    return (root >> 24) >= 1u && (root >> 24) <= 3u && p >= 1u && p <= 15u &&
-           (root & 0xffffffu) == (ss ? 0x200000u : 0x100000u) && loc == (root | (p << 16));
+    if ((root >> 24) < 1u || (root >> 24) > 3u || p < 1u || p > 15u) return false;
+    if (((root >> 20) & 0xfu) != (ss ? 2u : 1u)) return false;
+    // macOS locationID layout: 0xBB_R_T1_T2_T3_T4_T5 (1..5 hub tiers below root port R).
+    for (int shift = 16; shift >= 0; shift -= 4) {
+        if (((root >> shift) & 0xfu) == 0u) {
+            const uint32_t lowMask = (1u << (shift + 4)) - 1u;
+            return (root & lowMask) == 0u && loc == (root | (p << shift));
+        }
+    }
+    return false;
 }
 static uint32_t reports;
 
@@ -43,7 +51,8 @@ static void wake(IOService *port)
     if (data && data->getLength() == sizeof(p) && data->getBytesNoCopy())
         memcpy(&p, data->getBytesNoCopy(), sizeof(p));
     OSSafeReleaseNULL(obj);
-    if (!child(usbProperty(hub, "locationID"), usbProperty(port, "locationID"), p, ss)) return;
+    const uint32_t loc = usbProperty(port, "locationID");
+    if (!child(usbProperty(hub, "locationID"), loc, p, ss)) return;
     const uint16_t index = static_cast<uint16_t>(p);
     StandardUSB::DeviceRequest get{0xa3, 0, 0, index, 4};
     uint8_t bytes[4] = {};
@@ -74,7 +83,8 @@ static void wake(IOService *port)
         }
     }
     if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 48u)
-        IOLog("X1EHubResume ss=%u p=%u before=%x change=%x wake=%u after=%x rc=%x\n",
-              unsigned(ss), p, unsigned(before), unsigned(change), unsigned(attempt), unsigned(after), unsigned(rc));
+        IOLog("X1EHubResume loc=%x ss=%u p=%u before=%x change=%x wake=%u after=%x rc=%x\n",
+              loc, unsigned(ss), p, unsigned(before), unsigned(change),
+              unsigned(attempt), unsigned(after), unsigned(rc));
 }
 } // namespace X1EHubResume
