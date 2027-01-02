@@ -2423,12 +2423,35 @@ struct PortRouting {
     uint32_t power = 0;
 };
 
-/* Leaves a DP controller the way a port that never had a display has it: no pattern, main link off, AUX off. The AUX pair is
- * also the USB4 sideband, so a controller that keeps it stops the next USB4 device from being found. */
-static inline void dpControllerOff(const MmioOps &dp)
+struct DpClockState {
+    bool powered = false;
+    bool auxOn   = false;
+    bool linkOn  = false;
+    bool pixelOn = false;
+};
+
+static inline DpClockState readDpClockState(const MmioOps &dispcc, const DpHardware &hw)
 {
-    dp.wr32(dp.ctx, kDpStateCtrl, 0u);
-    dp.wr32(dp.ctx, kDpMainlinkCtrl, dp.rd32(dp.ctx, kDpMainlinkCtrl) & ~0x1u);
+    DpClockState s{};
+    s.powered = (dispcc.rd32(dispcc.ctx, kDispCcMdssGdscr) & kGdscPwrOnBit) != 0u &&
+                (dispcc.rd32(dispcc.ctx, kDispCcAhbCbcr) & kClkOffBit) == 0u;
+    if (!s.powered) return s;
+    s.auxOn   = (dispcc.rd32(dispcc.ctx, hw.auxCbcr) & kClkOffBit) == 0u;
+    s.linkOn  = (dispcc.rd32(dispcc.ctx, hw.linkCbcr) & kClkOffBit) == 0u;
+    s.pixelOn = (dispcc.rd32(dispcc.ctx, hw.pixelCbcr) & kClkOffBit) == 0u;
+    return s;
+}
+
+/* Leaves a DP controller the way a port that never had a display has it: no pattern, main link off, AUX off. The AUX pair is
+ * also the USB4 sideband, so a controller that keeps it stops the next USB4 device from being found.
+ * CRITICAL: kDpStateCtrl (0x404) and kDpMainlinkCtrl (0x400) live in the DPTX link clock domain; accessing them while
+ * DISP_CC_MDSS_DPTX*_LINK_CBCR is gated off triggers an MDSS NoC fault and instant SoC hardware reset. */
+static inline void dpControllerOff(const MmioOps &dp, bool linkClocked = true)
+{
+    if (linkClocked) {
+        dp.wr32(dp.ctx, kDpStateCtrl, 0u);
+        dp.wr32(dp.ctx, kDpMainlinkCtrl, dp.rd32(dp.ctx, kDpMainlinkCtrl) & ~0x1u);
+    }
     const uint32_t reset = dp.rd32(dp.ctx, 0x10u) & ~1u;
     dp.wr32(dp.ctx, 0x10u, reset | 1u);
     dp.delayUs(dp.ctx, 1000u);
@@ -2525,6 +2548,7 @@ struct Dp0State {
     uint32_t edidLen = 0u;
     EdidSummary edidSum{};
     bool     linkTrained = false;
+    bool     lttprActive = false;
     bool     desktopPrepared = false;
     bool     pipeActive = false;
     uint32_t activeOptions = 0u;
@@ -2957,22 +2981,25 @@ static inline void quiesceDpLocked(Dp0State *st)
     volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
     IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
     if (!mDisp) return;
-    const bool powered = (mmioRd32(dispcc, kDispCcMdssGdscr) & kGdscPwrOnBit) != 0u;
-    if (powered && !((mmioRd32(dispcc, hw.auxCbcr) | mmioRd32(dispcc, hw.intfCbcr)) & kClkOffBit)) {
+    KernMmioCtx dispCtx{dispcc};
+    const DpClockState clk = readDpClockState(MmioOps{&dispCtx, kernRd32, kernWr32, kernDelayUs}, hw);
+    if (clk.auxOn) {
         IOMemoryMap *mDp0 = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
         if (mDp0) {
             KernMmioCtx dc{dp0};
             MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
             uint8_t mode = kLttprTransparent; /* the retimer sits on the board, it may still listen */
-            const int rc = dpAuxTransfer(dio, kAuxNativeWr, kLttprMode, &mode, 1u, false);
-            dpControllerOff(dio);
+            const int rc = (clk.linkOn || st->lttprActive) ? dpAuxTransfer(dio, kAuxNativeWr, kLttprMode, &mode, 1u, false) : -19;
+            dpControllerOff(dio, clk.linkOn);
             mDp0->release();
             const uint32_t clocks[] = {hw.pixelCbcr, hw.linkCbcr, hw.intfCbcr, hw.auxCbcr};
-            for (uint32_t clock : clocks)
-                mmioWr32(dispcc, clock, mmioRd32(dispcc, clock) & ~kClkEnableBit);
+            for (uint32_t clock : clocks) {
+                const uint32_t v = mmioRd32(dispcc, clock);
+                if (v & kClkEnableBit) mmioWr32(dispcc, clock, v & ~kClkEnableBit);
+            }
             IODelay(50u);
-            IOLog("X1EDp%u: controller off repeater=%d clocks=%x,%x,%x,%x\n", st->portIndex, rc,
-                  mmioRd32(dispcc, hw.pixelCbcr), mmioRd32(dispcc, hw.linkCbcr),
+            IOLog("X1EDp%u: controller off link=%d repeater=%d clocks=%x,%x,%x,%x\n", st->portIndex,
+                  clk.linkOn ? 1 : 0, rc, mmioRd32(dispcc, hw.pixelCbcr), mmioRd32(dispcc, hw.linkCbcr),
                   mmioRd32(dispcc, hw.intfCbcr), mmioRd32(dispcc, hw.auxCbcr));
         }
     }
@@ -2988,6 +3015,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
     st->linkMbps = st->linkLanes = 0;
     const bool other = port.valid && port.mux >= 3u; /* USB4 waits for this release, so the PHY is still ours to restore */
     if (st->route.saved) quiesceDpLocked(st);
+    st->lttprActive = false;
     if (st->route.saved) {
         volatile uint8_t *gcc = nullptr, *phy = nullptr;
         IOMemoryMap *clocks = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
@@ -3139,7 +3167,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
 
     uint8_t edid[128] = {};
     uint32_t edidIntr = 0u, edidFailPos = 0u;
-    const int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
+    const int edidRc = (dpcdRc == 0) ? dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos) : dpcdRc;
     uint8_t edid1[128] = {};
     int edid1Rc = -1;
     if (edidRc == 0 && edid[126] != 0u)
@@ -3249,12 +3277,13 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     };
     if (!mDisp || !mPhy0 || !mDp0) { unmapAll(); return ENOMEM; }
     const uint32_t mdssGdsc = mmioRd32(dispcc, kDispCcMdssGdscr);
+    const uint32_t dAhb = mmioRd32(dispcc, kDispCcAhbCbcr);
     const uint32_t dAux = mmioRd32(dispcc, hw.auxCbcr);
     const uint32_t dIntf = mmioRd32(dispcc, hw.intfCbcr);
-    if ((mdssGdsc & kGdscPwrOnBit) == 0u || (dAux & kClkOffBit) || (dIntf & kClkOffBit)) {
+    if ((mdssGdsc & kGdscPwrOnBit) == 0u || (dAhb & kClkOffBit) || (dAux & kClkOffBit) || (dIntf & kClkOffBit)) {
         unmapAll();
-        snprintf(st->status, sizeof(st->status), "ctrl=lt err=clk_gate gdsc=0x%x aux=0x%x intf=0x%x",
-                 mdssGdsc, dAux, dIntf);
+        snprintf(st->status, sizeof(st->status), "ctrl=lt err=clk_gate gdsc=0x%x ahb=0x%x aux=0x%x intf=0x%x",
+                 mdssGdsc, dAhb, dAux, dIntf);
         return EIO;
     }
 
@@ -3267,6 +3296,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     const int pwrRc = dpAuxTransfer(dio, kAuxNativeWr, 0x600u, &d0, 1u, false);
     IOSleep(2u);
     const LttprInfo rep = dpLttprInit(dio);
+    st->lttprActive = (rep.count > 0u);
     uint8_t caps[16] = {};
     const int capRc = dpAuxTransfer(dio, kAuxNativeRd, 0x0000u, caps, 16u, false);
     if (capRc != 0 || !validSinkCaps(caps)) {
@@ -3347,8 +3377,9 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
         }
     }
     else lt.rc = -19;
-    const uint32_t ml = mmioRd32(dp0, kDpMainlinkCtrl);
-    const uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl);
+    const bool linkClocked = (cLink & kClkOffBit) == 0u;
+    const uint32_t ml = linkClocked ? mmioRd32(dp0, kDpMainlinkCtrl) : 0u;
+    const uint32_t cfg = linkClocked ? mmioRd32(dp0, kDpConfigurationCtrl) : 0u;
     unmapAll();
     st->streamReady = false;
     st->linkTrained = (lt.rc == 0) && pixRcgOk && ((cPix & kClkOffBit) == 0u);
@@ -3420,10 +3451,19 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         if (mDisp) mDisp->release();
         return ENOMEM;
     }
-    const uint32_t cPix = mmioRd32(dispcc, hw.pixelCbcr);
-    const uint32_t cLink = mmioRd32(dispcc, hw.linkCbcr);
     KernMmioCtx clockCtx{dispcc};
     MmioOps clockIo{&clockCtx, kernRd32, kernWr32, kernDelayUs};
+    const DpClockState clk = readDpClockState(clockIo, hw);
+    if (!clk.linkOn || !clk.pixelOn) {
+        const uint32_t cPix = mmioRd32(dispcc, hw.pixelCbcr);
+        const uint32_t cLink = mmioRd32(dispcc, hw.linkCbcr);
+        mDisp->release();
+        mDp0->release();
+        st->linkTrained = false;
+        snprintf(st->status, sizeof(st->status), "ctrl=tpg err=clk_off pwr=%d pix=0x%x link=0x%x",
+                 clk.powered ? 1 : 0, cPix, cLink);
+        return EIO;
+    }
     if (enable && desktop && externalIsFast(vm)) {
         MdpClock before{};
         bool changed = false;
@@ -3441,12 +3481,6 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     }
     const uint32_t mdpKhz = enable ? readMdpClock(clockIo).khz() : 0u;
     mDisp->release();
-    if ((cPix & kClkOffBit) || (cLink & kClkOffBit)) {
-        mDp0->release();
-        st->linkTrained = false;
-        snprintf(st->status, sizeof(st->status), "ctrl=tpg err=clk_off pix=0x%x link=0x%x", cPix, cLink);
-        return EIO;
-    }
     const uint32_t P = kDpP0Off;
     if (!enable) {
         mmioWr32(dp0, kDpStateCtrl, 0u);
@@ -3532,9 +3566,9 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     KernMmioCtx dc{dp0};
     MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
     uint8_t lst[6] = {};
-    const int lsRc = dpAuxTransfer(dio, kAuxNativeRd, 0x202u, lst, 6u, false);
+    const int lsRc = clk.auxOn ? dpAuxTransfer(dio, kAuxNativeRd, 0x202u, lst, 6u, false) : -19;
     uint8_t sinkCnt = 0u;
-    const int scRc = dpAuxTransfer(dio, kAuxNativeRd, 0x200u, &sinkCnt, 1u, false);
+    const int scRc = clk.auxOn ? dpAuxTransfer(dio, kAuxNativeRd, 0x200u, &sinkCnt, 1u, false) : -19;
     const uint32_t ml = mmioRd32(dp0, kDpMainlinkCtrl);
     const uint32_t stc = mmioRd32(dp0, kDpStateCtrl);
     const uint32_t intr = mmioRd32(dp0, kDpAhbIntrStatus);
@@ -3567,11 +3601,13 @@ static inline int dp0PrepDpuSourceLocked(Dp0State *st, char *err, size_t cap, ui
     IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
     if (!mDisp) return ENOMEM;
     const DpHardware &hw = st->hardware();
+    KernMmioCtx dispCtx{dispcc};
+    const DpClockState clk = readDpClockState(MmioOps{&dispCtx, kernRd32, kernWr32, kernDelayUs}, hw);
     const uint32_t cPix = mmioRd32(dispcc, hw.pixelCbcr);
     const uint32_t cLink = mmioRd32(dispcc, hw.linkCbcr);
     mDisp->release();
-    if ((cPix & kClkOffBit) || (cLink & kClkOffBit)) {
-        snprintf(err, cap, "err=clk_off pix=0x%x link=0x%x", cPix, cLink);
+    if (!clk.linkOn || !clk.pixelOn) {
+        snprintf(err, cap, "err=clk_off pwr=%d pix=0x%x link=0x%x", clk.powered ? 1 : 0, cPix, cLink);
         return EIO;
     }
     IOMemoryMap *mDp0 = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
@@ -3617,7 +3653,13 @@ static inline int dp0PrepDpuSourceLocked(Dp0State *st, char *err, size_t cap, ui
 /* DP0 registers for the 5.43 dump: AHB interrupts, link block, P0, sink status and symbol error counts */
 static inline size_t dp0RegsString(char *out, size_t cap, const DpHardware &hw)
 {
-    volatile uint8_t *dp0 = nullptr;
+    volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
+    IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (!mDisp) return static_cast<size_t>(snprintf(out, cap, "dp: nomap\n"));
+    KernMmioCtx dispCtx{dispcc};
+    const DpClockState clk = readDpClockState(MmioOps{&dispCtx, kernRd32, kernWr32, kernDelayUs}, hw);
+    mDisp->release();
+    if (!clk.powered) return static_cast<size_t>(snprintf(out, cap, "dp: mdss_off\n"));
     IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
     if (!m) return static_cast<size_t>(snprintf(out, cap, "dp: nomap\n"));
     size_t n = 0;
@@ -3629,13 +3671,16 @@ static inline size_t dp0RegsString(char *out, size_t cap, const DpHardware &hw)
         if (n + 2 < cap) { out[n++] = '\n'; out[n] = 0; }
     };
     add("dpahb", 0x000u, 0x02Cu);
-    add("dplink", 0x400u, 0x450u);
-    add("dpp0", 0x1000u, 0x1068u);
-    KernMmioCtx dc{dp0};
-    MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
+    if (clk.linkOn) add("dplink", 0x400u, 0x450u);
+    if (clk.pixelOn) add("dpp0", 0x1000u, 0x1068u);
     uint8_t a[8] = {}, e[8] = {};
-    const int ra = dpAuxTransfer(dio, kAuxNativeRd, 0x200u, a, 8u, false);
-    const int re = dpAuxTransfer(dio, kAuxNativeRd, 0x210u, e, 8u, false);
+    int ra = -19, re = -19;
+    if (clk.auxOn) {
+        KernMmioCtx dc{dp0};
+        MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
+        ra = dpAuxTransfer(dio, kAuxNativeRd, 0x200u, a, 8u, false);
+        re = dpAuxTransfer(dio, kAuxNativeRd, 0x210u, e, 8u, false);
+    }
     m->release();
     if (n + 96 < cap)
         n += static_cast<size_t>(snprintf(out + n, cap - n,
@@ -3647,7 +3692,13 @@ static inline size_t dp0RegsString(char *out, size_t cap, const DpHardware &hw)
 
 static inline void dp0WriteStateCtrl(const DpHardware &hw, uint32_t v)
 {
-    volatile uint8_t *dp0 = nullptr;
+    volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
+    IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (!mDisp) return;
+    KernMmioCtx dispCtx{dispcc};
+    const DpClockState clk = readDpClockState(MmioOps{&dispCtx, kernRd32, kernWr32, kernDelayUs}, hw);
+    mDisp->release();
+    if (!clk.linkOn) return;
     IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
     if (!m) return;
     mmioWr32(dp0, kDpStateCtrl, v);
@@ -3657,7 +3708,17 @@ static inline void dp0WriteStateCtrl(const DpHardware &hw, uint32_t v)
 /* DP0 link/stream health: MAINLINK_READY, STATE_CTRL, DPCD 0x202..0x204 */
 static inline bool dp0HealthString(char *out, size_t cap, uint8_t lanes, const DpHardware &hw)
 {
-    volatile uint8_t *dp0 = nullptr;
+    volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
+    IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (!mDisp) return false;
+    KernMmioCtx dispCtx{dispcc};
+    const DpClockState clk = readDpClockState(MmioOps{&dispCtx, kernRd32, kernWr32, kernDelayUs}, hw);
+    mDisp->release();
+    if (!clk.auxOn || !clk.linkOn || !clk.pixelOn) {
+        snprintf(out, cap, "dp(clk_off pwr=%d aux=%d link=%d pix=%d)",
+                 clk.powered ? 1 : 0, clk.auxOn ? 1 : 0, clk.linkOn ? 1 : 0, clk.pixelOn ? 1 : 0);
+        return false;
+    }
     IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
     if (!m) return false;
     KernMmioCtx dc{dp0};

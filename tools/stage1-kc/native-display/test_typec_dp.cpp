@@ -1565,6 +1565,102 @@ int main()
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();
+    /* P0 regression: dpControllerOff(linkClocked=false) must NEVER touch DP_LINK 0x400..0x4FF */
+    {
+        struct LinkGuardDp {
+            uint32_t regs[0x500u / 4u] = {};
+            uint32_t linkTouched = 0u;
+            uint32_t swResetWrites = 0u;
+            uint32_t auxCtrlWrites = 0u;
+        };
+        LinkGuardDp d{};
+        d.regs[kDpAuxCtrl >> 2] = kDpAuxCtrlEnable;
+        d.regs[kDpMainlinkCtrl >> 2] = 0x1u;
+        d.regs[kDpStateCtrl >> 2] = 0x8u;
+        auto rd = [](void *c, uint32_t o) -> uint32_t {
+            auto *s = static_cast<LinkGuardDp *>(c);
+            assert(o < sizeof(s->regs) && (o & 3u) == 0u);
+            if (o >= 0x400u && o < 0x500u) s->linkTouched++;
+            return s->regs[o >> 2];
+        };
+        auto wr = [](void *c, uint32_t o, uint32_t v) {
+            auto *s = static_cast<LinkGuardDp *>(c);
+            assert(o < sizeof(s->regs) && (o & 3u) == 0u);
+            if (o >= 0x400u && o < 0x500u) s->linkTouched++;
+            if (o == 0x10u) s->swResetWrites++;
+            if (o == kDpAuxCtrl) s->auxCtrlWrites++;
+            s->regs[o >> 2] = v;
+        };
+        MmioOps dio{&d, rd, wr, mockDelayUs};
+        dpControllerOff(dio, /*linkClocked=*/false);
+        assert(d.linkTouched == 0u);
+        assert(d.swResetWrites == 2u);
+        assert(d.auxCtrlWrites >= 1u);
+        assert((d.regs[kDpAuxCtrl >> 2] & kDpAuxCtrlEnable) == 0u);
+        assert(d.regs[kDpMainlinkCtrl >> 2] == 0x1u && d.regs[kDpStateCtrl >> 2] == 0x8u);
+
+        /* When linkClocked=true, kDpStateCtrl (0x404) and kDpMainlinkCtrl (0x400) ARE cleared */
+        dpControllerOff(dio, /*linkClocked=*/true);
+        assert(d.linkTouched >= 2u);
+        assert(d.regs[kDpStateCtrl >> 2] == 0u && (d.regs[kDpMainlinkCtrl >> 2] & 0x1u) == 0u);
+    }
+
+    /* P0 clock-domain helper: readDpClockState gates AUX/LINK/PIXEL on GDSC + AHB and per-branch CLK_OFF */
+    {
+        struct MockDispCc {
+            uint32_t regs[0x10000u / 4u] = {};
+        };
+        auto rd = [](void *c, uint32_t o) -> uint32_t {
+            auto *s = static_cast<MockDispCc *>(c);
+            assert(o < sizeof(s->regs) && (o & 3u) == 0u);
+            return s->regs[o >> 2];
+        };
+        auto wr = [](void *c, uint32_t o, uint32_t v) {
+            auto *s = static_cast<MockDispCc *>(c);
+            assert(o < sizeof(s->regs) && (o & 3u) == 0u);
+            s->regs[o >> 2] = v;
+        };
+        for (const auto &hw : kDpPorts) {
+            MockDispCc cc{};
+            MmioOps ccIo{&cc, rd, wr, mockDelayUs};
+            /* 1. MDSS GDSC off -> all domains false even if CBCR CLK_OFF bits read 0 */
+            DpClockState s = readDpClockState(ccIo, hw);
+            assert(!s.powered && !s.auxOn && !s.linkOn && !s.pixelOn);
+
+            /* 2. MDSS GDSC on, DISP_CC AHB gated off -> all domains false */
+            cc.regs[kDispCcMdssGdscr >> 2] = kGdscPwrOnBit;
+            cc.regs[kDispCcAhbCbcr >> 2] = kClkOffBit;
+            s = readDpClockState(ccIo, hw);
+            assert(!s.powered && !s.auxOn && !s.linkOn && !s.pixelOn);
+
+            /* 3. Post-ctrl=3 state: GDSC+AHB+AUX on, LINK+PIXEL gated off */
+            cc.regs[kDispCcAhbCbcr >> 2] = kClkEnableBit;
+            cc.regs[hw.auxCbcr >> 2] = kClkEnableBit;
+            cc.regs[hw.linkCbcr >> 2] = kClkOffBit;
+            cc.regs[hw.pixelCbcr >> 2] = kClkOffBit;
+            s = readDpClockState(ccIo, hw);
+            assert(s.powered && s.auxOn && !s.linkOn && !s.pixelOn);
+
+            /* 4. Asymmetric branches: AUX+PIXEL on while LINK off */
+            cc.regs[hw.pixelCbcr >> 2] = kClkEnableBit;
+            s = readDpClockState(ccIo, hw);
+            assert(s.powered && s.auxOn && !s.linkOn && s.pixelOn);
+
+            /* 5. Asymmetric branches: LINK on while AUX+PIXEL off */
+            cc.regs[hw.auxCbcr >> 2] = kClkOffBit;
+            cc.regs[hw.linkCbcr >> 2] = kClkEnableBit;
+            cc.regs[hw.pixelCbcr >> 2] = kClkOffBit;
+            s = readDpClockState(ccIo, hw);
+            assert(s.powered && !s.auxOn && s.linkOn && !s.pixelOn);
+
+            /* 6. Post-ctrl=4 trained state: all branches active */
+            cc.regs[hw.auxCbcr >> 2] = kClkEnableBit;
+            cc.regs[hw.linkCbcr >> 2] = kClkEnableBit;
+            cc.regs[hw.pixelCbcr >> 2] = kClkEnableBit;
+            s = readDpClockState(ccIo, hw);
+            assert(s.powered && s.auxOn && s.linkOn && s.pixelOn);
+        }
+    }
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
 }
